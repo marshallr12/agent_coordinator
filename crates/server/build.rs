@@ -30,6 +30,10 @@ fn main() {
         root.join("book.toml").display()
     );
     println!("cargo:rerun-if-changed={}", root.join("book/src").display());
+    println!(
+        "cargo:rerun-if-changed={}",
+        root.join("book/external-links.js").display()
+    );
     for record in ["AGENTS.md", "HANDOFF.md", "DURABLE-RECORD.md"] {
         println!("cargo:rerun-if-changed={}", root.join(record).display());
     }

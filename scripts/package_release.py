@@ -70,6 +70,7 @@ def source_entries(platform: str, server: Path | None, cli: Path, mcp_adapter: P
             mode = 0o600 if source.name == "service.env.example" else 0o644
             entries[f"deploy/{source.name}"] = (checked_file(source, "deployment file"), mode)
     entries["book.toml"] = (checked_file(ROOT / "book.toml", "book configuration"), 0o644)
+    entries["book/external-links.js"] = (checked_file(ROOT / "book/external-links.js", "book script"), 0o644)
     if not book_source.is_dir() or book_source.is_symlink():
         raise SystemExit("book/src must be a real directory")
     for source in sorted(book_source.rglob("*")):

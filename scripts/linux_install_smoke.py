@@ -36,6 +36,7 @@ REQUIRED = {
     "README.md",
     "SHA256SUMS",
     "book.toml",
+    "book/external-links.js",
     "book/src/AGENTS.md",
     "book/src/docs/agent-startup.md",
     "book/src/docs/implementation-history.md",
@@ -121,7 +122,7 @@ def extract_checked(package: Path, destination: Path) -> Path:
     assert all(
         (name.endswith(".md") and "/" not in name)
         or name in {"SHA256SUMS", "BUILD-IDENTITY.json"}
-        or name == "book.toml"
+        or name in {"book.toml", "book/external-links.js"}
         or (
             name.startswith("book/src/")
             and PurePosixPath(name).suffix.lower() == ".md"
