@@ -2255,13 +2255,15 @@ async fn s5_review_an_item_whose_candidate_is_gone_is_skipped() {
 async fn s5_review_a_result_branch_at_another_commit_is_skipped() {
     let (remote, base) = seeded_remote();
     let c0 = push_ahead_candidate(&remote, &base, "zero.txt", "zero\n");
-    let taken = format!("{base}:refs/heads/ac/results/res1");
+    // A stray branch at a commit the target does not contain: pruning keeps it.
+    let stray = push_candidate(&remote, &base, "stray.txt", "stray\n");
+    let taken = format!("{stray}:refs/heads/ac/results/res1");
     git(&remote.source, &["push", "--quiet", "origin", &taken]);
     let mut h = queued_behind(&remote, &base, ahead_item(&remote, &base, &c0)).await;
     assert_eq!(h.cycle().await, Step::Observed("published".into()));
     let published = h.peek(|m| m.observations[0]["result_id"].clone());
     assert_eq!(published, "res2", "the item behind the failed one landed");
-    assert_eq!(remote_ref(&remote, "refs/heads/ac/results/res1"), base);
+    assert_eq!(remote_ref(&remote, "refs/heads/ac/results/res1"), stray);
 }
 
 #[tokio::test]
@@ -2622,4 +2624,88 @@ async fn an_old_pass_a_failing_tip_or_another_verdict_resolves_nothing() {
             "{verdict} {started}"
         );
     }
+}
+
+const RESULT_BRANCH: &str = "refs/heads/ac/results/res1";
+
+/// Pushes `sha` to the remote as `reference`.
+fn push_ref(remote: &Remote, sha: &str, reference: &str) {
+    let refspec = format!("{sha}:{reference}");
+    git(&remote.source, &["push", "--quiet", "origin", &refspec]);
+}
+
+#[tokio::test]
+async fn a_landed_result_branch_is_pruned_once_the_target_contains_it() {
+    let (remote, base) = seeded_remote();
+    let c = push_candidate(&remote, &base, "feature.txt", "feature\n");
+    let mut h = Harness::new(item(&remote, &base, &c)).await;
+    h.checks(Some("success"), &RULES);
+    assert_eq!(h.cycle().await, Step::Observed("published".into()));
+    let r = remote_main(&remote);
+    assert_eq!(remote_ref(&remote, RESULT_BRANCH), r, "kept until observed");
+    h.mock.lock().unwrap().item = None;
+    h.watch(&remote);
+    assert_eq!(h.cycle().await, Step::Idle);
+    assert_eq!(remote_ref(&remote, RESULT_BRANCH), "", "pruned");
+    assert_eq!(remote_main(&remote), r, "the target is untouched");
+    assert_eq!(h.cycle().await, Step::Idle, "repeating is a no-op");
+}
+
+#[tokio::test]
+async fn results_that_have_not_landed_keep_their_branch() {
+    let (mut h, remote) = pinned_harness().await;
+    let r = h.latest_r();
+    assert_eq!(remote_ref(&remote, RESULT_BRANCH), r);
+    assert_eq!(h.cycle().await, Step::ChecksPending, "in flight");
+    assert_eq!(remote_ref(&remote, RESULT_BRANCH), r, "in flight is kept");
+    script_attempts(&h, &remote, &[FAIL, FAIL], &[PASS]);
+    assert_eq!(h.cycle().await, Step::ChecksPending, "first failure reruns");
+    assert_eq!(h.cycle().await, Step::Revised("check_failed".into()));
+    h.mock.lock().unwrap().item = None;
+    h.watch(&remote);
+    assert_eq!(h.cycle().await, Step::Idle);
+    assert_eq!(remote_ref(&remote, RESULT_BRANCH), r, "failed is kept");
+    assert_eq!(h.cycle().await, Step::Idle);
+    assert_eq!(remote_ref(&remote, RESULT_BRANCH), r);
+}
+
+#[tokio::test]
+async fn a_sweep_deletes_branches_a_crashed_run_left_and_only_those() {
+    let (remote, base) = seeded_remote();
+    let landed = advance_main(&remote, "landed.txt");
+    let stray = push_candidate(&remote, &base, "stray.txt", "stray\n");
+    let others = ["refs/heads/ac/results/old1", "refs/heads/ac/results/old2"];
+    push_ref(&remote, &base, others[0]);
+    push_ref(&remote, &landed, others[1]);
+    push_ref(&remote, &landed, "refs/heads/ac/results/dir/old3");
+    push_ref(&remote, &stray, "refs/heads/ac/results/unlanded");
+    push_ref(&remote, &landed, "refs/heads/elsewhere/kept");
+    let mut h = Harness::idle(&remote).await;
+    h.checks(None, &RULES);
+    assert_eq!(h.cycle().await, Step::Idle);
+    let gone = |name: &str| remote_ref(&remote, &format!("refs/heads/{name}")).is_empty();
+    assert!(gone("ac/results/old1") && gone("ac/results/old2") && gone("ac/results/dir/old3"));
+    let unlanded = remote_ref(&remote, "refs/heads/ac/results/unlanded");
+    assert_eq!(unlanded, stray, "not contained: kept");
+    assert!(!gone("elsewhere/kept"), "outside the prefix: kept");
+    assert_eq!(remote_ref(&remote, "refs/heads/main"), landed);
+    assert_eq!(h.cycle().await, Step::Idle, "repeating is a no-op");
+    assert_eq!(remote_ref(&remote, "refs/heads/ac/results/unlanded"), stray);
+}
+
+#[tokio::test]
+async fn pruning_can_be_switched_off_and_never_touches_the_target() {
+    let (remote, _) = seeded_remote();
+    let landed = advance_main(&remote, "landed.txt");
+    push_ref(&remote, &landed, RESULT_BRANCH);
+    let mut h = Harness::idle(&remote).await;
+    h.checks(None, &RULES);
+    h.integrator.config.prune_result_branches = false;
+    assert_eq!(h.cycle().await, Step::Idle);
+    assert_eq!(remote_ref(&remote, RESULT_BRANCH), landed, "switched off");
+    h.integrator.config.prune_result_branches = true;
+    h.integrator.config.result_branch_prefix = String::new();
+    assert_eq!(h.cycle().await, Step::Idle);
+    assert_eq!(remote_ref(&remote, RESULT_BRANCH), landed, "no prefix");
+    assert_eq!(remote_ref(&remote, "refs/heads/main"), landed);
 }

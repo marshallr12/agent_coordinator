@@ -38,8 +38,9 @@ impl<C: ChecksSource> Integrator<C> {
     /// target whose watch fails is logged and held as `Step::Failed`.
     pub(crate) async fn watch_targets(&mut self, project: &str, queue: &Queue) -> Result<Watched> {
         let mut watched = Vec::new();
-        for target in queue.all_targets() {
-            let status = match self.watch_target(project, &target).await {
+        let targets = queue.all_targets();
+        for target in &targets {
+            let status = match self.watch_target(project, target, &targets).await {
                 Ok(status) => status,
                 Err(error) => Err(failed(error)?),
             };
@@ -57,9 +58,13 @@ impl<C: ChecksSource> Integrator<C> {
         &mut self,
         project: &str,
         target: &Target,
+        targets: &[Target],
     ) -> Result<Result<String, Step>> {
         let rules = self.watchdog(project, target).await?;
         let tip = self.monitor_tip(project, target).await?;
+        if let (None, Ok(x)) = (&rules, &tip) {
+            self.prune_result_branches(target, x, targets);
+        }
         Ok(match rules {
             Some(frozen) => Err(frozen),
             None => tip,

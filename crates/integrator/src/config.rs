@@ -42,6 +42,10 @@ pub struct Config {
     pub refused_push_wait_seconds: u64,
     /// Prefix of the branches result commits are pushed to for checks.
     pub result_branch_prefix: String,
+    /// Delete a result branch once its commit is contained in the target
+    /// tip (a later pass also sweeps branches earlier runs left). Branches
+    /// whose result is not contained are never deleted.
+    pub prune_result_branches: bool,
     /// Check source. Defaults to `fake`: with no fake file there are no
     /// branch rules and no runs, so nothing can publish until a host is
     /// configured on purpose (`github` + an App, or a staging fake file).
@@ -79,6 +83,7 @@ impl Default for Config {
             poll_seconds: 30,
             refused_push_wait_seconds: 120,
             result_branch_prefix: "ac/results/".into(),
+            prune_result_branches: true,
             checks: ChecksKind::Fake,
             fake_checks_file: PathBuf::from("/var/lib/agentc/integrator/fake-checks.json"),
             required_rules: vec!["non_fast_forward".into(), "required_status_checks".into()],
