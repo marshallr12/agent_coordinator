@@ -106,6 +106,9 @@ pub mod run_files {
     pub const VERIFICATION: &str = "verification.json";
     pub const VERIFICATION_SESSION: &str = "verification-session.json";
     pub const CANDIDATE_SHELL: &str = "candidate-shell";
+    /// The reviewer's evidence directory: the submission's artifacts and
+    /// their `manifest.json`, placed by the supervisor and read-only.
+    pub const EVIDENCE: &str = "evidence";
 }
 
 /// Structured verdict every reviewer launch must return (plan §2.3, M5): the

@@ -277,6 +277,24 @@ defined by [PLAN.md](../PLAN.md); this document records current behavior.
   symlinks and nonregular cwd targets are refused before candidate execution,
   and the host target is checked again before resetting the tracked directory.
 
+- A reviewer launch gets the submission's artifacts. Before it starts, the
+  supervisor reads each `artifact_ids` entry with the reviewer principal's
+  client (the credential stays in the root-only verdict home), downloads
+  uploads into a root-only `<state_dir>/verdict/evidence/<session>` directory
+  (size and SHA-256 are checked, then checked again), and copies them without
+  following symlinks into `$RUN/evidence/<artifact id>`, never under the
+  artifact's display name. `$RUN/evidence/manifest.json` lists every artifact
+  with its `status`: `downloaded`, `external_link`, `unavailable` (gone, not
+  available, or a size or digest mismatch, with a `reason`) or `over_cap`
+  (at most 100 files, 16 MiB each and 64 MiB in total). None of these fails
+  the review, and no partial or mismatched file is left. The outer sandbox
+  keeps `$RUN` read-only, and `candidate-shell` binds `$RUN/evidence`
+  read-only. The prompt names the manifest, and the reviewer contract tells
+  reviewers to recompute figures from the artifacts or their own runs. No
+  credential or environment variable is added, and cleanup removes the
+  staging directory and `$RUN/evidence`. This is source behavior; it has not
+  been deployed.
+
 - The integrator has a pre-cutover shadow command and queue view, with host
   setup and local evidence gates described in the [cutover runbook](integrator-cutover.md).
   These are source behavior; the production shadow day, rulesets and ownership

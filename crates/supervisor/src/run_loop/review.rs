@@ -416,10 +416,12 @@ impl Verdict {
 /// The reviewer prompt: the contract with the review filled in, the
 /// submission as JSON data whose `<` are escaped (so the data holds no tag),
 /// then the base revision's instruction files as in the implementer prompt.
+/// `manifest` is the evidence manifest the prompt names.
 pub fn render_prompt(
     project: &str,
     review: &Review,
     claim: &ReviewClaim,
+    manifest: &std::path::Path,
     files: &[(String, String)],
 ) -> String {
     let revision = |name: &str| claim.submission[name].as_str().unwrap_or("HEAD").to_owned();
@@ -430,7 +432,8 @@ pub fn render_prompt(
             &super::defuse(&review.title.replace(['\n', '\r'], " ")),
         )
         .replace("{{base}}", &revision("base_revision"))
-        .replace("{{candidate}}", &revision("candidate_revision"));
+        .replace("{{candidate}}", &revision("candidate_revision"))
+        .replace("{{manifest}}", &manifest.display().to_string());
     let data =
         serde_json::json!({"acceptance_criteria": claim.criteria, "submission": claim.submission});
     let data = serde_json::to_string_pretty(&data)

@@ -192,6 +192,12 @@ pub fn inner_args(spec: &LaunchSpec, config: &Config) -> Vec<OsString> {
         "--ro-bind-try",
         &spec.run.join(run_files::VERIFICATION_SESSION),
     );
+    // The submission's artifacts, which a command may read but not change.
+    same(
+        &mut args,
+        "--ro-bind-try",
+        &spec.run.join(run_files::EVIDENCE),
+    );
     // Holds only settings.json and CLAUDE.md (see `preflight`); the token
     // file beside it stays under the tmpfs.
     same(&mut args, "--ro-bind", &claude_config(spec, config));
@@ -425,6 +431,34 @@ mod tests {
         assert!(!args.iter().any(|a| a.ends_with("/state/coordinator")));
         assert!(args.contains(&"--disable-userns".to_string()));
         assert!(args.contains(&"TYPESAFE_API_KEY".to_string()));
+    }
+
+    #[test]
+    fn the_evidence_directory_is_bound_read_only_after_state_is_hidden() {
+        let args: Vec<String> = inner_args(&spec(Harness::Claude), &Config::default())
+            .into_iter()
+            .map(|a| a.into_string().unwrap())
+            .collect();
+        let evidence = "/var/lib/agentc/rev/runs/r1/evidence";
+        let at = args.iter().position(|a| a == evidence).unwrap();
+        // `--ro-bind-try SRC DST` with the same path on both sides, once.
+        assert_eq!(args[at - 1], "--ro-bind-try");
+        assert_eq!(args[at + 1], evidence);
+        assert_eq!(args.iter().filter(|a| *a == evidence).count(), 2);
+        let tmpfs = args.iter().position(|a| a == "--tmpfs").unwrap();
+        assert!(at > tmpfs, "the tmpfs would cover the evidence");
+        // Never writable: no bind of it or of a directory above it follows
+        // the tmpfs (the root bind before it is hidden by that tmpfs).
+        for (index, option) in args.iter().enumerate().skip(tmpfs) {
+            let writable = matches!(option.as_str(), "--bind" | "--bind-try" | "--dev-bind");
+            let covers = |path: &String| evidence.starts_with(path.as_str());
+            assert!(
+                !(writable && (covers(&args[index + 1]) || covers(&args[index + 2]))),
+                "{option} {} makes the evidence writable",
+                args[index + 1]
+            );
+        }
+        assert!(!args.iter().any(|a| a.starts_with(&format!("{evidence}/"))));
     }
 
     #[test]

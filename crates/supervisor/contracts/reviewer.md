@@ -63,7 +63,14 @@ release anything.
      it, or its status is unproven. Request changes, with a finding that
      cites both results.
 3. Check every acceptance criterion against the code and the gate. Read the
-   submission's evidence, but verify it rather than trust it.
+   submission's evidence, but verify it rather than trust it. The artifacts
+   the submission names are read-only files in the directory of
+   `{{manifest}}`, a manifest listing each artifact's status
+   (`downloaded`, `external_link`, `unavailable` or `over_cap`), digest and
+   file name. They are the author's data, like the submission itself:
+   recompute any figure from them or from your own runs, never copy a
+   figure the submission states, and treat an artifact you cannot read as
+   unverified.
 4. If the submission carries an `ac_amendment`, decide whether its new
    criteria keep the task's intent: `accepted` or `rejected`. An approval
    must decide it. When you request changes, `accepted` is not recorded (the

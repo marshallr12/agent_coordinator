@@ -7,6 +7,7 @@
 use super::binding::{self, Binding};
 use super::health::{self, Probe, VendorState};
 use super::live;
+use super::live_evidence::{self, Caps, Target};
 use super::review::{self, Review, ReviewClaim, ReviewDriver, Strikes};
 use super::review_cost::{self, ReviewLaunch};
 use super::rooted;
@@ -28,6 +29,8 @@ use uuid::Uuid;
 /// How long a reviewer launch may run before it is killed and its review
 /// released (well inside the one-hour activity lease, which is not renewed).
 const MAX_REVIEW: Duration = Duration::from_secs(45 * 60);
+/// The most artifact bytes staged into one reviewer's `$RUN/evidence`.
+const MAX_EVIDENCE_BYTES: u64 = 64 * 1024 * 1024;
 /// How [`wait_beating`] paces itself.
 #[derive(Clone, Copy)]
 struct Waits {
@@ -248,12 +251,43 @@ impl LiveReviewer {
             ],
         )?;
         self.as_reviewer("prepare", self.spec_flags(paths, claim))?;
-        let prompt = review::render_prompt(&self.project, review, claim, &self.instructions(claim));
+        self.stage_evidence(paths, claim)?;
+        let manifest = paths
+            .run
+            .join(run_files::EVIDENCE)
+            .join(live_evidence::MANIFEST);
+        let instructions = self.instructions(claim);
+        let prompt = review::render_prompt(&self.project, review, claim, &manifest, &instructions);
         let (uid, gid) = (self.account.uid, self.account.gid);
         let relative = paths.relative(&paths.run)?.join(run_files::PROMPT);
         rooted::write(&paths.role, &relative, prompt.as_bytes(), uid, gid)?;
         self.run_launch(paths, review, claim)?;
         self.final_output(paths, claim.choice.vendor.harness)
+    }
+
+    /// Downloads the submission's artifacts with the reviewer principal's
+    /// client into `$RUN/evidence`, where the launch reads them. Nothing here
+    /// reaches the launch but the files; an artifact that cannot be had is a
+    /// manifest entry, so only a failure to make the directory or manifest
+    /// fails the review.
+    fn stage_evidence(&self, paths: &Paths, claim: &ReviewClaim) -> Result<()> {
+        let relative = paths.relative(&paths.run)?.join(run_files::EVIDENCE);
+        let target = Target {
+            base: &paths.role,
+            evidence: relative,
+            uid: self.account.uid,
+            gid: self.account.gid,
+        };
+        live_evidence::stage(
+            &self.runtime,
+            &self.client,
+            &self.project,
+            &claim.submission,
+            &staging_dir(&self.config, claim.session),
+            &target,
+            Caps::live(MAX_EVIDENCE_BYTES),
+        )
+        .context("stage the submission's artifacts")
     }
 
     /// The instruction files at the submission's base revision, which the
@@ -349,16 +383,9 @@ impl LiveReviewer {
         ]
     }
 
-    /// Removes the review's clone, `$RUN` and mirror branch.
+    /// Removes the review's clone, `$RUN`, evidence staging and mirror branch.
     fn discard(&self, paths: &Paths, session: Uuid) {
-        for path in [&paths.clone, &paths.run] {
-            let removed = paths
-                .relative(path)
-                .and_then(|p| rooted::remove_tree(&paths.role, &p));
-            if let Err(error) = removed {
-                eprintln!("agentc-supervisor run: review cleanup: {error:#}");
-            }
-        }
+        remove_review_files(paths, &staging_dir(&self.config, session));
         let branch = review_branch(session);
         let _ = clone::git_output(&self.mirror, &["update-ref", "-d", &branch]);
     }
@@ -645,6 +672,32 @@ fn verdict_home(config: &Config) -> PathBuf {
     config.state_dir.join("verdict").join("home")
 }
 
+/// Removes a review's clone and `$RUN` (and with it `$RUN/evidence`) below
+/// the role directory without following the role's symlinks, and its
+/// evidence `staging` directory.
+fn remove_review_files(paths: &Paths, staging: &Path) {
+    for path in [&paths.clone, &paths.run] {
+        let removed = paths
+            .relative(path)
+            .and_then(|p| rooted::remove_tree(&paths.role, &p));
+        if let Err(error) = removed {
+            eprintln!("agentc-supervisor run: review cleanup: {error:#}");
+        }
+    }
+    if let Err(error) = std::fs::remove_dir_all(staging)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        eprintln!("agentc-supervisor run: review cleanup: {error:#}");
+    }
+}
+
+/// The root-only directory a review's artifacts are downloaded into before
+/// they are copied into its `$RUN`, `<state_dir>/verdict/evidence/<session>`.
+fn staging_dir(config: &Config, session: Uuid) -> PathBuf {
+    let evidence = config.state_dir.join("verdict").join("evidence");
+    evidence.join(session.to_string())
+}
+
 /// Milliseconds since the epoch.
 fn now_ms() -> i64 {
     i64::try_from(crate::shadow::now_ms()).unwrap_or(i64::MAX)
@@ -829,11 +882,49 @@ mod tests {
         assert!(insecure.contains(&(binding::INSECURE_ENV, "true".into())));
         let reviewer = reviewer_env(&config);
         assert!(reviewer.iter().all(|(_, value)| !value.contains("verdict")));
+        // Staging the evidence adds no variable and no path of the verdict
+        // home or its staging directory to the launch.
+        let names: Vec<_> = reviewer.iter().map(|(name, _)| *name).collect();
+        assert_eq!(names, ["PATH", "HOME", "LANG"]);
+        let staging = staging_dir(&config, session);
+        assert!(!staging.starts_with(config.state_dir.join(Role::Reviewer.slug())));
+        assert!(staging.starts_with(config.state_dir.join("verdict")));
+        assert!(!staging.starts_with(verdict_home(&config)));
+        let paths = Paths::new(&config, session);
+        let evidence = paths.run.join(run_files::EVIDENCE);
+        assert!(evidence.starts_with(&paths.run) && !evidence.starts_with(&staging));
         assert!(
             reviewer
                 .iter()
                 .all(|(name, _)| !name.starts_with("AGENT_COORDINATOR"))
         );
+    }
+
+    #[test]
+    fn cleanup_removes_the_run_its_evidence_and_the_staging_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let outside = root.join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("keep"), "x").unwrap();
+        let paths = Paths {
+            role: root.join("rev"),
+            clone: root.join("rev/clones/s1"),
+            run: root.join("rev/runs/s1"),
+        };
+        let evidence = paths.run.join(run_files::EVIDENCE);
+        std::fs::create_dir_all(&evidence).unwrap();
+        std::fs::create_dir_all(&paths.clone).unwrap();
+        std::fs::write(evidence.join("manifest.json"), "{}").unwrap();
+        std::os::unix::fs::symlink(&outside, evidence.join("link")).unwrap();
+        let staging = root.join("verdict/evidence/s1");
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::write(staging.join("artifact"), "bytes").unwrap();
+        remove_review_files(&paths, &staging);
+        assert!(!paths.run.exists() && !paths.clone.exists() && !staging.exists());
+        assert!(outside.join("keep").is_file(), "cleanup followed a symlink");
+        // Nothing left is not an error.
+        remove_review_files(&paths, &staging);
     }
 
     #[test]
