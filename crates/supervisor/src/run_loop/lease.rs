@@ -286,7 +286,8 @@ fn backoff(lease: &Lease, failures: u32) -> i64 {
     base.saturating_mul(1 << doublings).min(cap)
 }
 
-/// Once the launch must drain (a failed gate or a stop request), asks it to
+/// Once the launch must drain (a failed gate, a stop request or the host's
+/// own reason, [`Driver::drain_reason`]), asks it to
 /// end (SIGTERM on Linux) and kills it once `drain_seconds` have passed;
 /// from then on the loop waits at most [`SETTLE_AFTER_TERMINATE`] for it.
 fn drain(
@@ -296,8 +297,8 @@ fn drain(
     settings: &RunConfig,
     now: i64,
 ) {
-    if watch.drain_reason.is_none() && driver.stopping() {
-        watch.drain_reason = Some("the host supervisor stopped".into());
+    if watch.drain_reason.is_none() {
+        watch.drain_reason = driver.drain_reason();
     }
     let Some(reason) = &watch.drain_reason else {
         return;

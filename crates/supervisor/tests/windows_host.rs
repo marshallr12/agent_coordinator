@@ -19,13 +19,31 @@ use agentc_supervisor::run_loop::record::LaunchRecord;
 use agentc_supervisor::run_loop::{Launch, Suggestion};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Plans `cmd /d /c <script>` for every launch, with its directories and
-/// log below `root`. The script comes from the launch's task id.
+/// log below `root`. The script comes from the launch's task id, and the
+/// job's bounds are whatever `limits` holds when the launch is prepared.
 struct Scripted {
     root: PathBuf,
+    limits: Arc<Mutex<Limits>>,
 }
+
+/// The bounds of a launch that is not meant to meet them.
+const ROOMY: Limits = Limits {
+    processes: 8,
+    process_memory_mb: 256,
+    job_memory_mb: 512,
+    cpu_percent: 0,
+    stop_when_exceeded: false,
+};
+/// Names a built probe fixture (`deploy/agentc/windows-probe-fixture`),
+/// whose `memhog` mode the memory-bound cases run.
+const FIXTURE: &str = "AGENTC_TEST_PROBE_FIXTURE";
+/// How often each memory case runs: Windows does not guarantee the job
+/// message the stop depends on, so one arrival proves little.
+const REPEATS: usize = 20;
 
 impl Planner for Scripted {
     fn plan(&self, launch: &Launch) -> anyhow::Result<(LaunchSpec, Command)> {
@@ -35,11 +53,7 @@ impl Planner for Scripted {
             profile: format!("agentc.test.{}", launch.session_id.simple()),
             less_privileged: true,
             capabilities: vec!["registryRead".into()],
-            limits: Limits {
-                processes: 8,
-                process_memory_mb: 256,
-                job_memory_mb: 512,
-            },
+            limits: *self.limits.lock().unwrap(),
             control: base.with_extension("control"),
             work: base.with_extension("work"),
         };
@@ -94,8 +108,10 @@ fn record(launch: &Launch, intent: &StartIntent) -> LaunchRecord {
 #[test]
 fn the_loop_interface_runs_stops_and_recovers_a_contained_launch() {
     let dir = tempfile::tempdir().unwrap();
+    let limits = Arc::new(Mutex::new(ROOMY));
     let planner = Scripted {
         root: dir.path().to_owned(),
+        limits: limits.clone(),
     };
     let mut host = WindowsHost::new(planner).unwrap();
     assert!(host.account_sid().starts_with("S-1-5-"));
@@ -118,6 +134,88 @@ fn the_loop_interface_runs_stops_and_recovers_a_contained_launch() {
     intent_names_the_launch(&intent);
     runs_to_its_exit(&mut host, &quick, &intent);
     is_stopped_and_judged(&mut host, dir.path());
+    *limits.lock().unwrap() = ROOMY;
+    survives_its_process_bound_when_not_asked_to_stop(&mut host);
+    *limits.lock().unwrap() = Limits {
+        stop_when_exceeded: true,
+        ..ROOMY
+    };
+    is_stopped_for_its_process_bound(&mut host);
+    let Some(fixture) = built_fixture() else {
+        eprintln!("{FIXTURE} is not set: the memory bounds were NOT checked");
+        return;
+    };
+    for (bound, process_mb, job_mb) in [("process_memory", 128, 1024), ("job_memory", 1024, 128)] {
+        *limits.lock().unwrap() = Limits {
+            process_memory_mb: process_mb,
+            job_memory_mb: job_mb,
+            stop_when_exceeded: true,
+            ..ROOMY
+        };
+        for round in 0..REPEATS {
+            is_stopped_for_a_memory_bound(&mut host, dir.path(), &fixture, (bound, round));
+        }
+    }
+    eprintln!("memory bounds: {REPEATS} of {REPEATS} launches stopped at each bound");
+}
+
+/// The built fixture's path; `None` when no fixture is named.
+fn built_fixture() -> Option<PathBuf> {
+    Some(PathBuf::from(std::env::var_os(FIXTURE)?))
+}
+
+/// A launch whose first command asks for far more memory than `bound`
+/// allows (the fixture's `memhog` commits 64 MiB chunks until refused and
+/// then exits) and which then spins is killed by a look, and the host
+/// names `bound` among what it ran into. The fixture is copied into the
+/// launch's own work directory, the one place the launch may run it from.
+fn is_stopped_for_a_memory_bound(
+    host: &mut WindowsHost<Scripted>,
+    root: &Path,
+    fixture: &Path,
+    (bound, round): (&str, usize),
+) {
+    let hungry = launch("fixture.exe memhog 4096 & for /l %i in () do @rem");
+    host.prepare(&hungry).unwrap();
+    let base = root.join(hungry.session_id.to_string());
+    std::fs::copy(fixture, base.with_extension("work").join("fixture.exe")).unwrap();
+    host.start(&hungry).unwrap();
+    let code = exit_code(host, &hungry, 30);
+    let exceeded = host.exceeded(&hungry);
+    let out = std::fs::read_to_string(base.with_extension("log")).unwrap_or_default();
+    let said = format!("{bound} round {round}: exit {code:?}, exceeded {exceeded:?}, log {out:?}");
+    assert_eq!(code, Some(1), "killed, not exited: {said}");
+    assert!(exceeded.iter().any(|b| b == bound), "{said}");
+    assert_eq!(host.cleanup(&hungry).unwrap(), Removed::Launch);
+}
+/// A launch that runs into its process bound without asking to be stopped
+/// goes on: the host names the bound and kills nothing, as the containment
+/// probes need. The nest of shells unwinds and the script exits by itself.
+fn survives_its_process_bound_when_not_asked_to_stop(host: &mut impl HostRuntime) {
+    let nest = "cmd /c ".repeat(10);
+    let greedy = launch(&format!("{nest}exit 0 & exit 7"));
+    host.prepare(&greedy).unwrap();
+    host.start(&greedy).unwrap();
+    assert_eq!(exit_code(host, &greedy, 30), Some(7), "its own exit");
+    assert_eq!(host.exceeded(&greedy), ["processes"]);
+    assert_eq!(host.cleanup(&greedy).unwrap(), Removed::Launch);
+}
+
+/// A launch that starts more processes than its job allows (8) is killed by
+/// the look that finds out, and the host names the bound. The script nests
+/// ten shells, then spins: Windows ends the shell past the bound, the nest
+/// unwinds, and the root would run for ever if it were not stopped.
+fn is_stopped_for_its_process_bound(host: &mut impl HostRuntime) {
+    let nest = "cmd /c ".repeat(10);
+    let greedy = launch(&format!("{nest}exit 0 & for /l %i in () do @rem"));
+    host.prepare(&greedy).unwrap();
+    assert_eq!(host.exceeded(&greedy), Vec::<String>::new());
+    host.start(&greedy).unwrap();
+    assert_eq!(host.cpu_ms(&greedy), None, "not looked at yet");
+    assert_eq!(exit_code(host, &greedy, 30), Some(1), "killed, not exited");
+    assert_eq!(host.exceeded(&greedy), ["processes"]);
+    assert!(host.cpu_ms(&greedy).is_some(), "its job's processor time");
+    assert_eq!(host.cleanup(&greedy).unwrap(), Removed::Launch);
 }
 
 /// The intent carries what identifies the launch before it starts.

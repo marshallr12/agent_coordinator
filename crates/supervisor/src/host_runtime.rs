@@ -117,6 +117,19 @@ pub trait HostRuntime {
     /// is [`Observation::Running`]: a lost observer proves nothing. A host
     /// that is told the launch no longer exists says [`Observation::Gone`].
     fn observe(&mut self, launch: &Launch) -> Observation;
+    /// The resource bounds the launch ran into, by name, as the last
+    /// [`HostRuntime::observe`] of it showed; a host that stops a launch
+    /// for one says so here. Empty on a host that sets no such bounds, and
+    /// for a launch within them.
+    fn exceeded(&mut self, _launch: &Launch) -> Vec<String> {
+        Vec::new()
+    }
+    /// The processor time the launch has used, in milliseconds, as the
+    /// last [`HostRuntime::observe`] of it showed; `None` on a host that
+    /// does not measure it.
+    fn cpu_ms(&mut self, _launch: &Launch) -> Option<u64> {
+        None
+    }
     /// Asks the launch to end by itself.
     fn request_stop(&mut self, launch: &Launch);
     /// Ends the launch and everything it started, without asking.

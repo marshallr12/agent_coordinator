@@ -253,6 +253,17 @@ pub trait Driver {
     fn pause(&mut self, duration: Duration);
     /// Whether the host asked the loop to stop (SIGTERM or SIGINT).
     fn stopping(&self) -> bool;
+    /// Why the host admits no launch now for a reason of its own (a
+    /// concurrency cap, quiet hours), given how many launches its records
+    /// still hold. A host without such rules admits.
+    fn admission(&mut self, _held: usize) -> Option<String> {
+        None
+    }
+    /// Why a running launch must drain now, if it must: a stop request,
+    /// or on a host with quiet hours, their start.
+    fn drain_reason(&mut self) -> Option<String> {
+        (self.stopping()).then(|| "the host supervisor stopped".to_owned())
+    }
     /// The reviewer side, when this host runs reviews.
     fn reviewer(&mut self) -> Option<&mut dyn review::ReviewDriver> {
         None
@@ -421,6 +432,10 @@ pub fn iterate_reporting(driver: &mut impl Driver, config: &Config) -> (Outcome,
     }
     driver.select(&main);
     if let Some(reason) = refusal(driver, &config.run) {
+        return (Outcome::Refused(reason), skipped);
+    }
+    let held = LaunchRecord::load_all(config).len();
+    if let Some(reason) = driver.admission(held) {
         return (Outcome::Refused(reason), skipped);
     }
     let (vendor, choice) = match health::admit(driver, config) {

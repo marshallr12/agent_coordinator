@@ -42,6 +42,8 @@ fn helper_mode(words: &[&str]) -> i32 {
         ["child", package_sid] => child(package_sid),
         ["sleeper", seconds] => sleeper(seconds),
         ["memhog", ceiling_mb] => memhog(ceiling_mb),
+        ["memhold", ceiling_mb] => memhold(ceiling_mb),
+        ["brood", count] => brood(count),
         ["read-handle", value] => read_handle(value),
         ["scheduler-connect"] => checks::scheduler::helper_status(),
         ["coordinator-connect", pipe] => crate::coordinator::connect_mode(pipe),
@@ -203,18 +205,54 @@ fn sleeper(seconds: &str) -> i32 {
 
 /// Commits 64 MiB chunks until refused; the exit status is the count, 255 if never refused.
 fn memhog(ceiling_mb: &str) -> i32 {
+    commit_until_refused(ceiling_mb).map_or(255, |chunks| chunks as i32)
+}
+
+/// Commits 64 MiB chunks up to `ceiling_mb`; the count committed before
+/// one was refused, or `None` when none was.
+fn commit_until_refused(ceiling_mb: &str) -> Option<usize> {
     const CHUNK: usize = 64 << 20;
     const COMMIT_AND_RESERVE: u32 = 0x3000;
     const READ_WRITE: u32 = 0x04;
     let chunks = (ceiling_mb.parse::<usize>().unwrap_or(0) / 64).min(254);
-    for committed in 0..chunks {
+    (0..chunks).find(|_| {
         // SAFETY: a null base lets the system choose; the memory is never touched or freed.
         let block = unsafe {
             ffi::VirtualAlloc(std::ptr::null_mut(), CHUNK, COMMIT_AND_RESERVE, READ_WRITE)
         };
-        if block.is_null() {
-            return committed as i32;
-        }
+        block.is_null()
+    })
+}
+
+/// How long a mode that ran into a bound stays alive for its host to find.
+const HELD: &str = "3600";
+
+/// As `memhog`, but says what happened and then stays alive, so a host
+/// that stops a launch at a memory bound finds it still running.
+fn memhold(ceiling_mb: &str) -> i32 {
+    match commit_until_refused(ceiling_mb) {
+        Some(chunks) => println!("memhold: refused after {} MiB", chunks * 64),
+        None => println!("memhold: never refused up to {ceiling_mb} MiB"),
     }
-    255
+    sleeper(HELD)
+}
+
+/// Starts `count` sleeping children, says how many started and the error
+/// of the first that did not, and stays alive with them. A launch runs
+/// this to run into its job's process bound.
+fn brood(count: &str) -> i32 {
+    let wanted = count.parse::<usize>().unwrap_or(0);
+    let mut children = Vec::new();
+    let refusal = (0..wanted).find_map(|_| {
+        let spawned = checks::process::helper(&["sleeper", HELD]).and_then(|mut c| c.spawn());
+        spawned.map(|child| children.push(child)).err()
+    });
+    match refusal {
+        Some(error) => println!(
+            "brood: started {} of {wanted}; then: {error}",
+            children.len()
+        ),
+        None => println!("brood: started all {wanted}"),
+    }
+    sleeper(HELD)
 }

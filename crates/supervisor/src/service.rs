@@ -19,6 +19,7 @@
 //! carry out what it decides.
 pub mod authority;
 pub mod broker_settings;
+pub mod caps;
 pub mod control;
 pub mod coordinator;
 pub mod drain;

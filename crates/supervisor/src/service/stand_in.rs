@@ -214,6 +214,15 @@ impl StandIn {
                           "call": {"body": {"task_id": task, "expected_task_revision": 1}}}})
     }
 
+    /// Records `event` with `fields`, something the loop did that is no
+    /// launch's own (an admission refused or resumed); a ledger that
+    /// cannot be written is reported, not fatal.
+    pub fn note(&self, event: &str, fields: Value) {
+        if let Err(error) = self.ledger.append(event, fields) {
+            eprintln!("agentc-supervisor run: ledger: {error:#}");
+        }
+    }
+
     /// Records the claim, then answers it with a lease of its own making.
     pub fn claim(&self, launch: &Launch) -> Result<Lease> {
         let attempt = format!("stand-in-{}", launch.session_id);
@@ -256,6 +265,8 @@ pub struct Recorded<H: HostRuntime> {
     ledger: Ledger,
     /// Launches whose exit was recorded, so it is recorded once.
     exited: BTreeSet<String>,
+    /// Launches whose run into a resource bound was recorded, once each.
+    exceeded: BTreeSet<String>,
 }
 
 impl<H: HostRuntime> Recorded<H> {
@@ -265,6 +276,7 @@ impl<H: HostRuntime> Recorded<H> {
             inner,
             ledger,
             exited: BTreeSet::new(),
+            exceeded: BTreeSet::new(),
         }
     }
 
@@ -308,19 +320,34 @@ impl<H: HostRuntime> HostRuntime for Recorded<H> {
     }
 
     /// The first end seen is recorded: `exited` with its code, or `gone`
-    /// for a launch the host no longer knew.
+    /// for a launch the host no longer knew. A launch the host stopped for
+    /// running into a resource bound gets a `limit_exceeded` line naming
+    /// the bounds, once, before its end.
     fn observe(&mut self, launch: &Launch) -> Observation {
         let seen = self.inner.observe(launch);
         let session = launch.session_id.to_string();
+        let exceeded = self.inner.exceeded(launch);
+        if !exceeded.is_empty() && self.exceeded.insert(session.clone()) {
+            self.note("limit_exceeded", &session, json!({"limits": exceeded}));
+        }
         let event = match seen {
             Observation::Running => return seen,
             Observation::Exited { code } => ("exited", json!({"code": code})),
             Observation::Gone => ("gone", json!({})),
         };
+        let event = (event.0, with_cpu(event.1, self.inner.cpu_ms(launch)));
         if self.exited.insert(session.clone()) {
             self.note(event.0, &session, event.1);
         }
         seen
+    }
+
+    fn exceeded(&mut self, launch: &Launch) -> Vec<String> {
+        self.inner.exceeded(launch)
+    }
+
+    fn cpu_ms(&mut self, launch: &Launch) -> Option<u64> {
+        self.inner.cpu_ms(launch)
     }
 
     fn request_stop(&mut self, launch: &Launch) {
@@ -356,6 +383,15 @@ impl<H: HostRuntime> HostRuntime for Recorded<H> {
         self.note("cleanup", &launch.session_id.to_string(), outcome);
         cleaned
     }
+}
+
+/// `fields` of a launch's end, with the processor time it used (`cpu_ms`)
+/// where the host measured it.
+fn with_cpu(mut fields: Value, cpu_ms: Option<u64>) -> Value {
+    if let Some(used) = cpu_ms {
+        fields["cpu_ms"] = json!(used);
+    }
+    fields
 }
 
 /// What [`judge`] has gathered from the ledger so far, by session.

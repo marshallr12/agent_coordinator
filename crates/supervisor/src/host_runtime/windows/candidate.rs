@@ -454,6 +454,8 @@ mod tests {
                     processes: 16,
                     process_memory_mb: 512,
                     job_memory_mb: 1024,
+                    cpu_percent: 0,
+                    stop_when_exceeded: false,
                 },
                 control: root.join("cc"),
                 work: root.join("cw"),

@@ -39,6 +39,7 @@ use crate::config::Config;
 use crate::host_runtime::{HostRuntime, Refusing};
 use crate::run_loop::Launch;
 use crate::service::authority::{AttemptReader, Authority};
+use crate::service::caps::Caps;
 use crate::service::coordinator::launch_calls::{Answerer, Judge, Live, Role, RoleAccess};
 use crate::service::coordinator::{
     Access, CoordinatorSettings, CoordinatorWork, Reader, ServiceApi,
@@ -58,12 +59,6 @@ use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 
 /// How long Windows may wait for the service to report that it started.
 const START_HINT: Duration = Duration::from_secs(30);
-/// The bounds of a stand-in launch's job.
-const FIXTURE_LIMITS: Limits = Limits {
-    processes: 16,
-    process_memory_mb: 512,
-    job_memory_mb: 1024,
-};
 
 /// Runs the supervisor as the service `[windows_supervisor] name`. From a
 /// console this fails at once saying it must be started by the service
@@ -142,10 +137,10 @@ fn with_stand_in(
     let stand_in = &settings.stand_in;
     let ledger = Ledger::at(&stand_in.ledger);
     let link = PipeLink::new(&settings.runner_pipe, &settings.runner_sid);
-    let remote = RemoteHost::new(Fixture::stand_in(stand_in), link);
+    let remote = RemoteHost::new(Fixture::stand_in(stand_in).bounded(&settings.caps), link);
     let recorded = Recorded::new(remote, ledger.clone());
     let work = StandIn::new(&stand_in.queue_dir, ledger.clone());
-    let driver = LoopDriver::new(recorded, work, pace, host.shared_signal());
+    let driver = LoopDriver::new(recorded, work, pace, host.shared_signal()).with_limits(settings);
     run_with_authority(driver, settings, Box::new(ledger), config)
 }
 
@@ -165,6 +160,7 @@ fn with_coordinator(
     let ledger = Ledger::at(&coordinator.ledger);
     let link = PipeLink::new(&settings.runner_pipe, &settings.runner_sid);
     let fixture = Fixture::coordinator(coordinator).holding(access.known_credentials());
+    let fixture = fixture.bounded(&settings.caps);
     let recorded = Recorded::new(RemoteHost::new(fixture, link), ledger.clone());
     let (project, cli) = (&coordinator.project_id, access.cli(coordinator));
     let work = CoordinatorWork::new(project, api.clone(), cli, ledger);
@@ -172,6 +168,7 @@ fn with_coordinator(
     let judge = judge(&access, coordinator, api.clone(), live.clone())?;
     let _calls = Serving::launch_calls(settings, Arc::new(judge))?;
     let driver = LoopDriver::new(recorded, work, pace, host.shared_signal()).with_live(live);
+    let driver = driver.with_limits(settings);
     let reader = Box::new(Reader::new(project, api));
     run_with_authority(driver, settings, reader, config)
 }
@@ -300,6 +297,19 @@ pub struct Fixture {
     argv: Vec<String>,
     launch_root: PathBuf,
     held_credentials: Vec<String>,
+    limits: Limits,
+}
+
+/// The bounds `caps` sets for one launch's job. A launch of the loop that
+/// runs into its process or a memory bound is stopped.
+fn limits_of(caps: &Caps) -> Limits {
+    Limits {
+        processes: caps.processes,
+        process_memory_mb: caps.process_memory_mb,
+        job_memory_mb: caps.job_memory_mb,
+        cpu_percent: caps.cpu_percent,
+        stop_when_exceeded: true,
+    }
 }
 
 impl Fixture {
@@ -309,7 +319,14 @@ impl Fixture {
             argv: settings.fixture.clone(),
             launch_root: settings.launch_root.clone(),
             held_credentials: Vec::new(),
+            limits: limits_of(&Caps::default()),
         }
+    }
+
+    /// This fixture, with every launch's job bounded by `caps`.
+    pub fn bounded(mut self, caps: &Caps) -> Self {
+        self.limits = limits_of(caps);
+        self
     }
 
     /// A coordinator project's fixture and launch root.
@@ -318,6 +335,7 @@ impl Fixture {
             argv: settings.fixture.clone(),
             launch_root: settings.launch_root.clone(),
             held_credentials: Vec::new(),
+            limits: limits_of(&Caps::default()),
         }
     }
 
@@ -345,7 +363,7 @@ impl super::Planner for Fixture {
             profile: format!("agentc.standin.{}", launch.session_id.simple()),
             less_privileged: true,
             capabilities: Vec::new(),
-            limits: FIXTURE_LIMITS,
+            limits: self.limits,
             control: self.directory(launch, "control"),
             work: work.clone(),
         };

@@ -16,6 +16,7 @@
 //! ([`super::coordinator::CoordinatorWork`], step 8a), whose launches still
 //! run a fixture until a provider harness driver exists.
 use super::authority::{ACTIVE, Authority, Held};
+use super::caps::{Caps, QuietHours};
 use super::coordinator::CoordinatorSettings;
 use super::coordinator::launch_calls::{self, Callers, Live, LiveLaunch};
 use super::lifecycle::Signal;
@@ -81,6 +82,11 @@ pub struct SupervisorSettings {
     /// The role probe of step 8b, run once instead of taking work; off by
     /// default. Never on together with the stand-in or a coordinator.
     pub probe: ProbeSettings,
+    /// The bounds of each launch and how many are admitted at once.
+    pub caps: Caps,
+    /// The span of local time in which nothing is admitted and a running
+    /// launch is drained; none by default.
+    pub quiet_hours: QuietHours,
 }
 
 impl Default for SupervisorSettings {
@@ -99,6 +105,8 @@ impl Default for SupervisorSettings {
             stand_in: StandInSettings::default(),
             coordinator: CoordinatorSettings::default(),
             probe: ProbeSettings::default(),
+            caps: Caps::default(),
+            quiet_hours: QuietHours::default(),
         }
     }
 }
@@ -117,6 +125,8 @@ impl SupervisorSettings {
         if !self.publication_broker_sid.is_empty() {
             checked_sid(&self.publication_broker_sid)?;
         }
+        self.caps.validate()?;
+        self.quiet_hours.validate()?;
         self.validate_sources()
     }
 
@@ -259,6 +269,10 @@ pub trait Work {
     }
     /// Releases `launch`'s attempt with the loop's handoff `summary`.
     fn release(&mut self, launch: &Launch, lease: &Lease, summary: &str) -> Result<()>;
+    /// Records `event` with `fields` where the source keeps its ledger:
+    /// something the loop did that is no launch's own. A source without a
+    /// ledger records nothing.
+    fn note(&mut self, _event: &str, _fields: Value) {}
 }
 
 /// The work of a host with no supported harness: none, ever.
@@ -311,6 +325,10 @@ impl Work for StandIn {
         StandIn::renew(self, lease)
     }
 
+    fn note(&mut self, event: &str, fields: Value) {
+        StandIn::note(self, event, fields);
+    }
+
     fn release(&mut self, launch: &Launch, lease: &Lease, summary: &str) -> Result<()> {
         StandIn::release(self, launch, lease, summary)
     }
@@ -325,6 +343,12 @@ pub trait Pace {
     fn pause(&mut self, duration: Duration, stopping: bool);
     /// Free bytes on the filesystem holding the state directory.
     fn free_bytes(&self) -> Result<u64>;
+    /// Minutes since midnight in the host's local time, for quiet hours.
+    fn local_minute(&self) -> u32 {
+        use chrono::Timelike;
+        let now = chrono::Local::now();
+        now.hour() * 60 + now.minute()
+    }
 }
 
 /// The loop's driver for a supervisor service.
@@ -339,6 +363,13 @@ pub struct LoopDriver<H: HostRuntime, W: Work, P: Pace> {
     /// Where the same launches are recorded for their own coordinator
     /// calls; `None` records nothing.
     live: Option<Arc<Live>>,
+    /// How many launches are admitted at once.
+    caps: Caps,
+    /// When nothing is admitted and a running launch is drained.
+    quiet_hours: QuietHours,
+    /// The admission refusal last recorded, so the ledger gets one line
+    /// when the reason changes and not one per poll.
+    refused: Option<String>,
 }
 
 impl<H: HostRuntime, W: Work, P: Pace> LoopDriver<H, W, P> {
@@ -352,7 +383,37 @@ impl<H: HostRuntime, W: Work, P: Pace> LoopDriver<H, W, P> {
             signal,
             authority: None,
             live: None,
+            caps: Caps::default(),
+            quiet_hours: QuietHours::default(),
+            refused: None,
         }
+    }
+
+    /// This driver, admitting launches within `settings`' concurrency cap
+    /// and outside its quiet hours.
+    pub fn with_limits(mut self, settings: &SupervisorSettings) -> Self {
+        self.caps = settings.caps.clone();
+        self.quiet_hours = settings.quiet_hours.clone();
+        self
+    }
+
+    /// Why nothing runs now, when the host's local time is in quiet hours.
+    fn quiet(&self) -> Option<String> {
+        self.quiet_hours.refusal(self.pace.local_minute())
+    }
+
+    /// Records in the work source's ledger that admission is now refused
+    /// for `reason`, or admitted again, when that differs from what was
+    /// last recorded.
+    fn note_admission(&mut self, reason: &Option<String>) {
+        if *reason == self.refused {
+            return;
+        }
+        match reason {
+            Some(reason) => (self.work).note("admission_refused", json!({ "reason": reason })),
+            None => self.work.note("admission_resumed", json!({})),
+        }
+        self.refused.clone_from(reason);
     }
 
     /// This driver, recording in `authority` each launch from its claim
@@ -497,6 +558,23 @@ impl<H: HostRuntime, W: Work, P: Pace> Driver for LoopDriver<H, W, P> {
         self.signal.stop_requested() || self.signal.preshutdown_requested()
     }
 
+    /// Refused in quiet hours and while the concurrency cap is reached;
+    /// the ledger gets a line when that begins, changes or ends.
+    fn admission(&mut self, held: usize) -> Option<String> {
+        let reason = self.quiet().or_else(|| self.caps.refusal(held));
+        self.note_admission(&reason);
+        reason
+    }
+
+    /// A stop request, or the start of quiet hours: the launch is asked to
+    /// stop and killed `[run] drain_seconds` later.
+    fn drain_reason(&mut self) -> Option<String> {
+        if self.stopping() {
+            return Some("the host supervisor stopped".to_owned());
+        }
+        self.quiet().map(|quiet| format!("{quiet} began"))
+    }
+
     fn harness_status(&mut self, _harness: Harness) -> Result<()> {
         self.work.available(self.pace.now_ms())
     }
@@ -550,6 +628,8 @@ mod tests {
         /// What `recover` says of every record.
         recovery: Recovery,
         cleaned: u32,
+        /// The resource bounds every launch is said to have run into.
+        exceeded: Vec<String>,
     }
 
     impl Scripted {
@@ -559,6 +639,7 @@ mod tests {
                 terminated: BTreeSet::new(),
                 recovery: Recovery::Ended,
                 cleaned: 0,
+                exceeded: Vec::new(),
             }
         }
     }
@@ -585,6 +666,10 @@ mod tests {
                 Behaviour::Runs | Behaviour::Unseen => Observation::Running,
                 Behaviour::Vanishes => Observation::Gone,
             }
+        }
+
+        fn exceeded(&mut self, _launch: &Launch) -> Vec<String> {
+            self.exceeded.clone()
         }
 
         fn request_stop(&mut self, _launch: &Launch) {}
@@ -632,6 +717,11 @@ mod tests {
 
         fn free_bytes(&self) -> Result<u64> {
             Ok(u64::MAX)
+        }
+
+        /// The virtual clock read as a time of day: it starts at 00:16:40.
+        fn local_minute(&self) -> u32 {
+            ((self.now.get() / 60_000) % (24 * 60)) as u32
         }
     }
 
@@ -1052,6 +1142,148 @@ mod tests {
             |s| s.name.clear(),
             |s| s.status_interval_seconds = 0,
             |s| s.stand_in.enabled = true,
+        ];
+        for (index, change) in broken.iter().enumerate() {
+            let mut settings = named.clone();
+            change(&mut settings);
+            assert!(settings.validate().is_err(), "case {index}");
+        }
+    }
+
+    /// Settings whose quiet hours are `window` and whose other entries are
+    /// the defaults.
+    fn quiet_during(window: &str) -> SupervisorSettings {
+        let mut settings = SupervisorSettings::default();
+        settings.quiet_hours.window = window.into();
+        settings
+    }
+
+    #[test]
+    fn quiet_hours_refuse_admission_with_one_ledger_line_until_they_end() {
+        let (dir, config) = fixture(&["item-a"]);
+        let quiet = quiet_during("00:00-00:20");
+        let mut driver = driver(dir.path(), Behaviour::Exits, None).with_limits(&quiet);
+        for _ in 0..3 {
+            let outcome = iterate(&mut driver, &config);
+            let refused = Outcome::Refused("quiet hours (00:00-00:20)".into());
+            assert_eq!(outcome, refused);
+        }
+        assert!(events(dir.path(), "claim").is_empty());
+        let refused = events(dir.path(), "admission_refused");
+        assert_eq!(refused.len(), 1, "one line, not one per poll");
+        assert_eq!(refused[0]["reason"], "quiet hours (00:00-00:20)");
+        // 00:20 is the first minute after the span.
+        driver.pace.now.set(20 * 60_000);
+        let launched = Outcome::Launched {
+            task: "item-a".into(),
+            exit_code: 0,
+        };
+        assert_eq!(iterate(&mut driver, &config), launched);
+        assert_eq!(events(dir.path(), "admission_resumed").len(), 1);
+        assert_eq!(judge(&ledger(dir.path()).events()), Vec::<String>::new());
+    }
+
+    #[test]
+    fn quiet_hours_drain_the_running_launch_by_the_drain_deadline() {
+        let (dir, mut config) = fixture(&["item-a", "item-b"]);
+        // Polled again soon after the drain, before the stop at wait 60.
+        config.run.poll_seconds = 5;
+        // The clock starts at 00:16:40; the quiet span starts 20 s later.
+        let quiet = quiet_during("00:17-01:00");
+        let mut driver = driver(dir.path(), Behaviour::Runs, Some(60)).with_limits(&quiet);
+        run(&mut driver, &config, false).unwrap();
+        let all = ledger(dir.path()).events();
+        let at = |name: &str| {
+            let found = all.iter().find(|e| e["event"] == name);
+            found.unwrap_or_else(|| panic!("no {name}"))["at_ms"].clone()
+        };
+        let _ = (at("stop_requested"), at("terminate"));
+        let released = events(dir.path(), "release");
+        assert_eq!(released.len(), 1);
+        let summary = released[0]["summary"].as_str().unwrap();
+        assert!(
+            summary.contains("quiet hours (00:17-01:00) began"),
+            "{summary}"
+        );
+        // Nothing more was admitted in quiet hours, and the ledger says why.
+        assert_eq!(events(dir.path(), "claim").len(), 1);
+        assert_eq!(events(dir.path(), "admission_refused").len(), 1);
+        assert_eq!(judge(&all), Vec::<String>::new());
+    }
+
+    #[test]
+    fn the_drain_for_quiet_hours_kills_no_earlier_than_the_drain_seconds() {
+        let (dir, config) = fixture(&["item-a"]);
+        let quiet = quiet_during("00:17-01:00");
+        let mut driver = driver(dir.path(), Behaviour::Runs, Some(60)).with_limits(&quiet);
+        let now = driver.pace.now.clone();
+        let started = now.get();
+        run(&mut driver, &config, false).unwrap();
+        // 20 s to the span, then `drain_seconds` (5) to the kill: the loop
+        // had ended the launch no earlier.
+        let waited_ms = now.get() - started;
+        assert!(waited_ms >= 25_000, "{waited_ms}");
+        assert_eq!(events(dir.path(), "terminate").len(), 1);
+    }
+
+    #[test]
+    fn a_concurrency_cap_of_none_admits_nothing_and_the_ledger_says_so() {
+        let (dir, config) = fixture(&["item-a"]);
+        let mut settings = SupervisorSettings::default();
+        settings.caps.concurrent_launches = 0;
+        let mut driver = driver(dir.path(), Behaviour::Exits, None).with_limits(&settings);
+        let outcome = iterate(&mut driver, &config);
+        assert!(
+            matches!(&outcome, Outcome::Refused(why) if why.contains("concurrency cap")),
+            "{outcome:?}"
+        );
+        iterate(&mut driver, &config);
+        assert!(events(dir.path(), "claim").is_empty());
+        assert_eq!(events(dir.path(), "admission_refused").len(), 1);
+    }
+
+    #[test]
+    fn a_launch_the_host_stopped_for_a_bound_is_recorded_before_its_exit() {
+        let (dir, config) = fixture(&["item-a"]);
+        let mut driver = driver(dir.path(), Behaviour::Exits, None);
+        let scripted = Scripted {
+            exceeded: vec!["job_memory".into()],
+            ..Scripted::new(Behaviour::Exits)
+        };
+        driver.host = Recorded::new(scripted, ledger(dir.path()));
+        iterate(&mut driver, &config);
+        let all = ledger(dir.path()).events();
+        let position = |name: &str| all.iter().position(|e| e["event"] == name).unwrap();
+        assert!(position("limit_exceeded") < position("exited"));
+        let exceeded = events(dir.path(), "limit_exceeded");
+        assert_eq!(exceeded.len(), 1);
+        assert_eq!(exceeded[0]["limits"], json!(["job_memory"]));
+        assert_eq!(judge(&all), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_launch_past_its_budget_is_drained_and_released_saying_so() {
+        let (dir, mut config) = fixture(&["item-a"]);
+        config.run.budget_minutes = 1;
+        let mut driver = driver(dir.path(), Behaviour::Runs, Some(400));
+        run(&mut driver, &config, false).unwrap();
+        assert_eq!(events(dir.path(), "terminate").len(), 1);
+        let released = events(dir.path(), "release");
+        let summary = released[0]["summary"].as_str().unwrap();
+        assert!(summary.contains("the budget is spent"), "{summary}");
+    }
+
+    #[test]
+    fn caps_and_quiet_hours_are_checked_with_the_other_settings() {
+        let named = SupervisorSettings {
+            runner_sid: "S-1-5-21-1-2-3-1001".into(),
+            ..SupervisorSettings::default()
+        };
+        named.validate().unwrap();
+        let broken: [fn(&mut SupervisorSettings); 3] = [
+            |s| s.caps.concurrent_launches = 2,
+            |s| s.caps.cpu_percent = 200,
+            |s| s.quiet_hours.window = "late".into(),
         ];
         for (index, change) in broken.iter().enumerate() {
             let mut settings = named.clone();
