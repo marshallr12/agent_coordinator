@@ -1171,7 +1171,9 @@ owning the live integration attempt, with evidence), `candidate_missing` (any
 agent, when the code submission has no durable ref), `requirements_changed` (a
 non-contributor, when the task's judged fields changed) and `author_withdraw`
 (the author). At most three agent revises per task in 24 hours; the fourth
-returns `revise_limit_reached` for a human. `unblock` needs `recovery_mode=agent`
+returns `revise_limit_reached` for a human, who may release the task at once with
+`unpark --task <id> --reason <text>` (human only; `POST .../tasks/{id}/unpark`, refused with
+`task_not_parked` when the task is not parked). `unblock` needs `recovery_mode=agent`
 and `cancel` of a human-created task needs `agent_rule_editing`; otherwise both
 are human gates. `cancel`, `archive`, `restore` and `delete` each take `--task`,
 `--expected-revision` and `--reason` (`cancel` also takes `--replacement`) and
@@ -1554,7 +1556,7 @@ or as `--id`; giving both is a usage error. Wherever a command takes a task,
 activity or submission ID, you may give a unique prefix of at least 8 characters
 of it instead of the full UUID: `tasks show e6685dbf`. That covers `--task`,
 `--submission` and `--replacement` of `claim`, `revise`, `unblock`, `cancel`,
-`archive`, `restore`, `delete` and `human-delivery`, `--task`, `--activity` and
+`archive`, `restore`, `delete`, `unpark` and `human-delivery`, `--task`, `--activity` and
 `--submission` of `reviews` and `integrations` `list`, `status` and `claim`, and
 `reviews decide`. Other commands still need the full ID.
 

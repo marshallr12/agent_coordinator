@@ -6787,6 +6787,73 @@ async fn seed_revises(f: &Fixture, i: &Caller, t: &Value, n: usize) {
     }
 }
 
+/// The `task.unparked` events recorded for task `t`.
+async fn unpark_events(f: &Fixture, t: &Value) -> Vec<(String, String)> {
+    sqlx::query_as("SELECT p.kind,e.data_json FROM events e JOIN principals p ON p.id=e.actor_id WHERE e.kind='task.unparked' AND e.record_id=? ORDER BY e.seq")
+        .bind(t["id"].as_str().unwrap()).fetch_all(&f.state.pool).await.unwrap()
+}
+
+// A human unparks a parked task: agent credentials are refused, the human's
+// action records an event and leaves the task claimable before the 24 hour
+// window lapses, and revises after it count again.
+#[tokio::test]
+async fn a_human_unparks_a_parked_task() {
+    let f = Fixture::new().await;
+    let (p, _, _, i) = integrator_task(&f, "unpark").await;
+    let (t, s) = edge_subject(&f, &i, &p, 1).await;
+    let (status, v) = conflict_revise(&f, &i, &p, &s, None).await;
+    assert_parking(status, &v, "landing_unknown");
+    assert_parked(&f, &p, &t).await;
+    let path = format!(
+        "/api/v1/projects/{p}/tasks/{}/unpark",
+        t["id"].as_str().unwrap()
+    );
+    let body = json!({"reason":"checked the conflicts by hand"});
+    // The integrator's own credential may only call the integrator API.
+    let (status, v) = f.call(&i, "POST", &path, body.clone()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{v}");
+    for agent in [&f.a, &f.b] {
+        let (status, v) = f.call(agent, "POST", &path, body.clone()).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{v}");
+        assert_eq!(v["error"]["details"]["required_actor"], "human", "{v}");
+        assert_eq!(v["error"]["details"]["gate"], "unpark", "{v}");
+    }
+    assert_parked(&f, &p, &t).await;
+    assert!(unpark_events(&f, &t).await.is_empty());
+    // Hours before the 24 hour window lapses.
+    f.clock.0.fetch_add(3_600_000, Ordering::SeqCst);
+    let (status, v) = f.call(&f.admin, "POST", &path, json!({"reason":""})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+    let (status, v) = f.call(&f.admin, "POST", &path, body.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["data"]["unparked"], true, "{v}");
+    assert_eq!(v["data"]["cleared_counted_revises_24h"], 3, "{v}");
+    assert_claimable(&f, &p, &t).await;
+    let events = unpark_events(&f, &t).await;
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0].0, "human");
+    assert!(events[0].1.contains("checked the conflicts by hand"));
+    let detail = fresh_task(&f, &p, &t).await;
+    assert_eq!(
+        detail["lifecycle_events"][0]["action"], "unparked",
+        "{detail}"
+    );
+    assert_eq!(
+        detail["lifecycle_events"][0]["reason"],
+        "checked the conflicts by hand"
+    );
+    // Nothing is parked now, so a second unpark is refused.
+    let (status, v) = f
+        .call(&f.admin, "POST", &path, json!({"reason":"again"}))
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{v}");
+    assert_eq!(v["error"]["code"], "task_not_parked", "{v}");
+    // Revises after the unpark count toward the limit again.
+    f.clock.0.fetch_add(60_000, Ordering::SeqCst);
+    seed_revises(&f, &i, &t, 3).await;
+    assert_parked(&f, &p, &t).await;
+}
+
 // P4 S4d: SERIALIZED_REVISE_CAP revises in 24 hours park the subject even
 // when every revise at the edge is serialized after a new landing.
 #[tokio::test]

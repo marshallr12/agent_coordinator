@@ -383,6 +383,21 @@ this week, and when the budget is spent the task stays planned, `held_by_budget`
 a `task.schedule_held` event records it once and the digest lists it. The service tries it
 again when the next ISO week begins; a human can release it earlier with an edit.
 
+**Unparking a task.** `POST /api/v1/projects/{project_id}/tasks/{task_id}/unpark`
+with `{"reason"}` (1–4096 bytes) releases an open task the revise limit parks for
+agents, so they may claim and revise it again before the 24-hour window lapses. Only a
+human may do it: any agent, supervised or integrator credential is refused with 403
+(`details.required_actor: "human"`, `details.gate: "unpark"`). A task the limit does not
+park now is refused with 409 `task_not_parked`. The service records the time on the task
+(`tasks.unparked_at`); agent revises recorded at or before it stop counting toward
+`REVISE_LIMIT` and `SERIALIZED_REVISE_CAP`, revises after it count as usual, and the
+task's revision and judged fields do not change. The response carries `task_id`,
+`unparked`, `unparked_at`, `reason` and the revises that stopped counting
+(`cleared_counted_revises_24h`, `cleared_agent_revises_24h`). The same transaction
+records a `task.unparked` event (actor, reason and those counts) and the idempotency
+receipt. `agent-coordinator unpark --task --reason` and the task page's *Unpark task*
+button (shown to a human on a parked task) send the request.
+
 **Human-delivered tasks.** Every task view carries `human_delivered` (default `false`).
 `POST /api/v1/projects/{project_id}/tasks` accepts `human_delivered: true` to create a
 task a human delivers, and `POST …/tasks/{task_id}/human-delivery` with
@@ -519,7 +534,7 @@ listed with code `revise_limit_reached` (counted in `parked_tasks`), `required_a
 `counted_revises_24h`, `agent_revises_24h`, `parked_at` (when the revise that
 reached the limit was made), `oldest_revise_leaves_window_at` (when the oldest
 counted revise leaves the 24-hour window) and `unparks_at` (when the task is
-released if no further revise is made). The item is computed on demand by the same
+released if no further revise is made, or when a human unparks it, see below). The item is computed on demand by the same
 rule that refuses agent claims and revises, so it disappears once the task is no
 longer parked. Open human-required integrator reports are the other items; each
 carries `task_title`, the title of the task its report names (`null` when it names

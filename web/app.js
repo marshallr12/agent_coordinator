@@ -1482,7 +1482,7 @@
   }
 
   // Task fields that the operator action buttons read; a change to any other field leaves them alone.
-  const TASK_ACTION_FIELDS = ['id', 'title', 'description', 'acceptance_criteria', 'priority', 'kind', 'lifecycle', 'work_status', 'status', 'archived_at', 'activity_kind', 'current_attempt_id', 'human_delivered', 'revision', 'blocked_reason', 'depends_on', 'dependencies', 'objective_id', 'parent_objective_id', 'origin', 'not_before', 'held_by_budget'];
+  const TASK_ACTION_FIELDS = ['id', 'title', 'description', 'acceptance_criteria', 'priority', 'kind', 'lifecycle', 'work_status', 'status', 'archived_at', 'activity_kind', 'current_attempt_id', 'human_delivered', 'revision', 'blocked_reason', 'depends_on', 'dependencies', 'objective_id', 'parent_objective_id', 'origin', 'not_before', 'held_by_budget', 'preconditions'];
   const pick = (source, fields) => Object.fromEntries(fields.filter((field) => source && field in source).map((field) => [field, source[field]]));
 
   // Created and opened sit together: a planned task has no opened time until it is admitted.
@@ -1574,7 +1574,7 @@
   function renderLifecycle(data) {
     const events = Array.isArray(data.lifecycle_events) ? data.lifecycle_events : []; const replaces = Array.isArray(data.replaces) ? data.replaces : [];
     show($('lifecycle-card'), Boolean(events.length || replaces.length));
-    const verbs = {canceled: 'Canceled', activity_canceled: 'Integration canceled', archived: 'Archived', restored: 'Restored', deleted: 'Deleted'};
+    const verbs = {canceled: 'Canceled', activity_canceled: 'Integration canceled', archived: 'Archived', restored: 'Restored', deleted: 'Deleted', unparked: 'Unparked'};
     const taskLink = (id, label) => { const link = el('button', 'button text-button', label || id); link.type = 'button'; link.addEventListener('click', () => openTask(id)); return link; };
     reconcile($('lifecycle-content'), [
       ...events.map((event, index) => ({ key: `event:${event.id ?? `${index}:${event.action}:${event.created_at}`}`, sig: sig(event), build: () => {
@@ -4303,6 +4303,7 @@
         if (['planned','canceled'].includes(task.lifecycle)) push('delete', () => actionButton('Delete task', () => taskLifecycle(task,'delete','Remove this task from task views? This is a soft delete that retains task and audit history. The service refuses if attempts, workflow, objective, or dependency history exist.')));
       }
     }
+    if (state.actor?.kind === 'human' && !task.activity_kind && !task.archived_at && task.lifecycle === 'open' && preconditionFor(task, ['revise_limit_reached'])) push('unpark', () => actionButton('Unpark task', () => taskUnpark(task)));
     if (state.actor?.kind === 'human' && task.held_by_budget && task.lifecycle === 'planned' && !task.activity_kind && !task.archived_at && !task.current_attempt_id) push('release-held', () => actionButton('Release', () => releaseHeldTask(task.id, task.title, () => loadTaskDetail())));
     if (state.actor?.kind === 'human' && !task.activity_kind && !task.archived_at && ['open','planned'].includes(task.lifecycle)) push('human-delivery', () => actionButton(task.human_delivered ? 'Return to supervisors' : 'Mark human-delivered', () => taskHumanDelivery(task)));
     if (state.actor?.kind === 'human' && !task.activity_kind && !task.archived_at && task.lifecycle === 'open' && !task.current_attempt_id && !completionPending && !activeWorkflow) push('complete-external', () => actionButton('Complete as delivered externally', () => completeExternally(task)));
@@ -4349,6 +4350,16 @@
       dialog.close();
       startMutation(`${projectPath(projectId)}/tasks/${encodeURIComponent(taskId)}`, body, 'held task release', () => reload(), 'PATCH',
         (error) => { if (error.uncertain) return; setGlobalAlert(errorMessage(error), 'error'); if (error.status === 409 && projectId === state.projectId) reload(); }, { projectId, taskId });
+    });
+  }
+  // Releases a task the revise limit parked, so agents may claim it again.
+  function taskUnpark(task) {
+    const projectId=state.projectId, taskId=task.id;
+    const view=workflowDialog('Unpark task','Agents revised this task too often in 24 hours. Unparking records your decision and lets agents claim and revise it again now; revises made so far stop counting toward the limit.');
+    view.field('reason','Why it is safe to unpark');
+    view.finish('Unpark task',(values,dialog)=>{
+      dialog.close();
+      startMutation(`${projectPath(projectId)}/tasks/${encodeURIComponent(taskId)}/unpark`,{reason:values.get('reason')},'task unpark',()=>loadTaskDetail(),'POST',null,{projectId,taskId});
     });
   }
   function taskHumanDelivery(task) {
