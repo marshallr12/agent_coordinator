@@ -63,6 +63,11 @@ heartbeat or requiring integrator ownership. It computes local R, lists missing
 rule types and privilege findings, reads checks on T0/R and logs proposed
 publication. `WouldPush` is a proposal with `authority_verified=false`; it does
 not claim approval of checks, privilege decisions or service push authority.
+A result that changes the workflow file of a roster check is logged as
+`WouldShipOutside` instead, with those paths in `roster_workflows`: the live
+loop reports it (`fix_target`, verdict `roster_workflow_changed`) and skips it,
+because it can only land through `scripts/ship.py` (see the
+[operator guide](operator-guide.md#a-change-to-a-required-checks-own-workflow-file)).
 No result, receipt, report, revision, observation, candidate push, rerun or
 publication is sent. Local mirrors/intents live under `state_dir/shadow`.
 Missing full rulesets are expected before cutover; a missing roster is an error.

@@ -638,6 +638,9 @@ fn blocked_action(kind: &Value, id: &Value, details: &Value, fix_task: &Value) -
     let text =
         |key: &str, fallback: &'static str| details[key].as_str().unwrap_or(fallback).to_owned();
     let id = id.as_str().unwrap_or_default();
+    if kind == "fix_target" && details["verdict"] == "roster_workflow_changed" {
+        return ship_outside_action(id, details);
+    }
     if kind == "fix_target" && details["verdict"] == "target_failing" {
         return format!(
             "Integration is blocked: check {} fails on target {} of {}. The fix task {} repairs \
@@ -664,6 +667,30 @@ fn blocked_action(kind: &Value, id: &Value, details: &Value, fix_task: &Value) -
          report {id} and resolve it.",
         kind.as_str().unwrap_or("integrator"),
         text("verdict", "no verdict"),
+    )
+}
+
+/// The action for a result that changes the workflow file of a check in its
+/// own roster (verdict `roster_workflow_changed`). The roster binds each
+/// check to that file's blob at the result's T0, so no run of the result can
+/// decide the check: the change can only land outside the integrator.
+fn ship_outside_action(id: &str, details: &Value) -> String {
+    let files = details["roster_workflows"].as_array().into_iter().flatten();
+    let files: Vec<&str> = files.filter_map(Value::as_str).collect();
+    format!(
+        "Integration is blocked: result {} changes the required-check workflow file {}, so \
+         the integrator can never land it. Land the change outside the integrator with \
+         scripts/ship.py: once the target branch holds it, the integrator completes this \
+         subject on its own (already contained for the exact candidate, a merge that changes \
+         nothing for a rebased copy). Resolve integrator report {id} only after that. If the \
+         subject is revised or stays blocked instead, reopen this submission and complete \
+         the task as delivered externally.",
+        details["r"].as_str().unwrap_or("(unknown revision)"),
+        if files.is_empty() {
+            "(unnamed)".to_owned()
+        } else {
+            files.join(", ")
+        },
     )
 }
 

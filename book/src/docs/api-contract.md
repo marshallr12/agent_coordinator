@@ -727,7 +727,31 @@ reports and only a human resolves one.
   hint at what changed (for example `adds_secrets`, `removes_permissions`,
   `triggers_changed`, `changed_ci_definition` or `changed_local_action`);
   the codes do not decide the gate. It pushes that result only once
-  the report shows `allowed: true`. It raises `ruleset_missing` (once per
+  the report shows `allowed: true`. A result that changes the workflow file of
+  any check in its own roster (a path that differs between the target tip and
+  the result and equals a roster `workflow_path`, compared exactly, as the
+  gate compares them for `required_check_workflow`) gets no `privilege_gate`
+  report: the roster binds every check to its workflow file's blob at `t0`, so
+  no run of the result can be a deciding run and an allow could never lead to
+  a landing. The integrator instead posts one `fix_target` report with
+  `verdict` `roster_workflow_changed`, `details.r`, `details.t0`,
+  `details.roster_workflows` (each roster workflow path the result changes),
+  `blocks_subject` and a `reason`, naming the subject, the submission and the
+  result, keyed `<submission id>:roster_workflow` so repeated cycles add
+  nothing, and skips the item while it integrates the others. This happens
+  whether or not the result also changes other gated paths. The report names
+  no `repository_url` or `target_branch`, so it blocks only its own subject,
+  and the service opens no fix task for it. Such a change can only land
+  outside the integrator: its owner ships it with `scripts/ship.py`, and once
+  the target holds it the integrator completes the subject on its own. For the
+  exact candidate the result equals the tip and is observed as already
+  contained (no push); for a rebased copy the merge of the candidate into the
+  new tip changes no path, so neither gate fires and the integrator lands a
+  merge commit whose tree equals the tip's. A human resolves the report only
+  after that, since resolving it does not unblock the item. If the subject is
+  instead revised or stays blocked, a human reopens the submission (or its
+  author revises it with `author_withdraw`) and completes the task with
+  `complete-external`. The subject's `next_actions` give that route. It raises `ruleset_missing` (once per
   freeze episode, which ends when the rules are back) and `target_rewritten`
   when it freezes a target. Its tip monitor compares each target's tip with
   the tip it recorded last: a tip that does not descend from it is

@@ -2735,7 +2735,7 @@
     add(box, el('code', '', `Job ${job.id}`));
     const button = el('button', 'button subtle', 'Show job evidence'); button.type = 'button'; button.addEventListener('click', () => showJobEvidence(job)); add(box, button);
     if (blocked) {
-      add(box, el('p', '', [`Integration blocked: report ${displayStatus(blocked.kind)}`, blocked.verdict && `verdict ${blocked.verdict}`, blocked.check_name && `check ${blocked.check_name}`, blocked.target_revision && `target revision ${blocked.target_revision}`].filter(Boolean).join(' · ')));
+      add(box, el('p', '', [`Integration blocked: report ${blockedReportKind(blocked)}`, blocked.verdict && `verdict ${blocked.verdict}`, blocked.check_name && `check ${blocked.check_name}`, blocked.target_revision && `target revision ${blocked.target_revision}`].filter(Boolean).join(' · ')));
       add(box, el('p', 'muted', `Integrator report ${blocked.report_id}`));
     }
     notes.forEach(note => add(box, el('p', 'muted', note)));
@@ -2796,7 +2796,7 @@
       items.push({ key: 'integration-blocked', sig: sig(blocked), build: () => {
         const box = el('div', 'inline-alert error');
         add(box, el('strong', '', 'Integration blocked'));
-        add(box, el('p', '', [`Report ${displayStatus(blocked.kind)}`, blocked.verdict && `verdict ${blocked.verdict}`, blocked.check_name && `check ${blocked.check_name}`, blocked.target_revision && `target revision ${blocked.target_revision}`].filter(Boolean).join(' · ')));
+        add(box, el('p', '', [`Report ${blockedReportKind(blocked)}`, blocked.verdict && `verdict ${blocked.verdict}`, blocked.check_name && `check ${blocked.check_name}`, blocked.target_revision && `target revision ${blocked.target_revision}`].filter(Boolean).join(' · ')));
         add(box, el('p', 'muted', `Integrator report ${blocked.report_id}`));
         if (blocked.fix_task) add(box, el('p', 'muted', `Open fix task ${blocked.fix_task.task_id}: ${blocked.fix_task.title || ''}`));
         return box;
@@ -3724,8 +3724,12 @@
 
   // Integrator reports: findings the integrator records; humans resolve them.
   const REPORT_KINDS = {privilege_gate:'Privilege gate', flaky:'Flaky check', fix_target:'Target needs a fix', unreviewed_landing:'Unreviewed landing', target_rewritten:'Target rewritten', ruleset_missing:'Ruleset missing'};
+  // A fix_target report saying a result changes a required check's own workflow file: no allow could land it, so it ships outside the integrator.
+  const shipsOutside = report => report.kind === 'fix_target' && report.details?.verdict === 'roster_workflow_changed';
+  // The task page's name for the report blocking integration: the ship-outside label for that finding, else its kind as before.
+  const blockedReportKind = blocked => { const report = { kind: blocked.kind, details: { verdict: blocked.verdict } }; return shipsOutside(report) ? reportKind(report) : displayStatus(blocked.kind); };
   // The display name for a report kind; unknown kinds get a readable form.
-  const reportKind = report => REPORT_KINDS[report.kind] || displayStatus(report.kind);
+  const reportKind = report => shipsOutside(report) ? 'Must ship outside the integrator' : REPORT_KINDS[report.kind] || displayStatus(report.kind);
   // Opens the reports page for the current project.
   function openReports() {
     if (!state.projectId) { setGlobalAlert('Choose a project first.'); return; }
@@ -3799,7 +3803,8 @@
   // The report's identities and any resolution as a definition list.
   function reportFacts(report) {
     const detail = name => typeof report.details?.[name] === 'string' ? report.details[name] : '';
-    return factList([['Report', report.id], ['Recorded', timeEl(report.created_at)], ['Check', detail('check_name')], ['Target branch', detail('target_branch')], ['Verdict', detail('verdict')], ['Task', report.task_id], ['Submission', report.submission_id], ['Result', report.result_id], ['Resolved', report.resolved_at && timeEl(report.resolved_at)], ['Resolved by', report.resolved_by], ['Resolution kind', report.resolution_kind], ['Resolution note', report.resolution_note]]);
+    const workflows = Array.isArray(report.details?.roster_workflows) ? report.details.roster_workflows.filter(path => typeof path === 'string').join(', ') : '';
+    return factList([['Report', report.id], ['Recorded', timeEl(report.created_at)], ['Check', detail('check_name')], ['Target branch', detail('target_branch')], ['Verdict', detail('verdict')], ['Required-check workflow files changed', workflows], ['Task', report.task_id], ['Submission', report.submission_id], ['Result', report.result_id], ['Resolved', report.resolved_at && timeEl(report.resolved_at)], ['Resolved by', report.resolved_by], ['Resolution kind', report.resolution_kind], ['Resolution note', report.resolution_note]]);
   }
   // A definition list of the [label, value] pairs that have a value.
   function factList(pairs) {
@@ -3820,6 +3825,7 @@
   // Explains what resolving this kind of report does.
   function resolveDescription(report) {
     if (report.kind === 'privilege_gate') return 'This result changes privileged repository paths, such as workflows or code owners. Allow lets the integrator push it; deny keeps it off the target branch. Inspect the result before deciding.';
+    if (shipsOutside(report)) return 'This result changes the workflow file of a required check, so the integrator can never land it and there is nothing to allow. Land the change with scripts/ship.py: once the target branch holds it, the integrator completes the task on its own (already contained for the exact candidate, a merge that changes nothing for a rebased copy). Resolve this report only after that. If the task is revised or stays blocked instead, reopen the submission and complete the task as delivered externally.';
     return 'Record what you did about this finding. Resolving closes the report; it does not change the task or the target branch.';
   }
   // Adds the allow/deny select with no preselected value; allow also needs a

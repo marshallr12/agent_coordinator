@@ -76,6 +76,28 @@ pub fn findings(mirror: &Path, x: &str, r: &str, required: &[String]) -> Result<
     Ok(found)
 }
 
+/// The roster workflow paths in `required` that differ between `x` and `r`,
+/// in roster order without repeats. Paths match exactly, as [`findings`]
+/// matches them for `required_check_workflow`, but over every changed path,
+/// so an unreadable or out-of-scope one still counts. The roster binds each
+/// check to its workflow blob at X, so a result that changes one can never
+/// get a deciding run and cannot land through the integrator.
+pub fn changed_roster_workflows(
+    mirror: &Path,
+    x: &str,
+    r: &str,
+    required: &[String],
+) -> Result<Vec<String>> {
+    let changed = git::changed_paths(mirror, x, r)?;
+    let mut found: Vec<String> = Vec::new();
+    for path in required {
+        if changed.contains(path) && !found.contains(path) {
+            found.push(path.clone());
+        }
+    }
+    Ok(found)
+}
+
 /// The fallback reason of the gated area `path` lies in; `None` when a
 /// change to it needs no decision.
 fn scope(path: &str, local: &LocalScope) -> Option<&'static str> {
@@ -332,6 +354,25 @@ mod tests {
             classify(false, fallback, Some(None), Some(None)),
             ["unreadable"]
         );
+    }
+
+    #[test]
+    fn changed_roster_workflows_match_exactly_in_roster_order_once() {
+        let remote = remote();
+        let x = commit(&remote.source, ".github/workflows/ci.yml", PLAIN);
+        commit(&remote.source, ".github/workflows/ci.yml", "on: [push]\n");
+        commit(&remote.source, ".github/workflows/Docs.yml", "on: push\n");
+        let r = commit(&remote.source, "src.txt", "x\n");
+        let roster = [".github/workflows/docs.yml", ".github/workflows/ci.yml"];
+        let required: Vec<String> = [roster[1], roster[0], roster[1]].map(str::to_owned).into();
+        let changed = changed_roster_workflows(&remote.source, &x, &r, &required).unwrap();
+        assert_eq!(
+            changed,
+            [".github/workflows/ci.yml"],
+            "case differs: Docs.yml"
+        );
+        let none = changed_roster_workflows(&remote.source, &r, &r, &required).unwrap();
+        assert!(none.is_empty());
     }
 
     /// Commits `content` at `path`; content starting with `-> ` commits a

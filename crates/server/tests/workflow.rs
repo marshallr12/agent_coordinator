@@ -6002,6 +6002,59 @@ async fn a_blocking_target_report_shows_on_the_task_until_resolved() {
     assert_unblocked(&shown_workflow(&f, &p, &t).await);
 }
 
+// A result that changes a roster check's own workflow file is reported by
+// the integrator as a `roster_workflow_changed` fix_target report naming the
+// result. It needs a human, opens no fix task, blocks the subject and tells
+// the human to ship it outside the integrator, never to allow it.
+#[tokio::test]
+async fn a_roster_workflow_change_blocks_its_subject_with_the_ship_route() {
+    let f = Fixture::new().await;
+    let (p, t, integration, i) = integrator_task(&f, "integration-blocked-roster").await;
+    let result = pinned_result(&f, &i, &p, &integration["submission_id"], T0).await;
+    let details = json!({"verdict":"roster_workflow_changed","r":R,"t0":T0,
+        "roster_workflows":[".github/workflows/ci.yml"],"blocks_subject":true,
+        "reason":"land it outside the integrator"});
+    let (status, v) = report(
+        &f,
+        &i,
+        &p,
+        "fix_target",
+        "s:roster_workflow",
+        Some(&result),
+        details,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["data"]["requires_human"], true, "{v}");
+    assert!(
+        v["data"]["fix_task_id"].is_null(),
+        "no service fix task: {v}"
+    );
+    let workflow = shown_workflow(&f, &p, &t).await;
+    let blocked = &workflow["integration_blocked"];
+    assert_eq!(blocked["verdict"], "roster_workflow_changed", "{workflow}");
+    assert_eq!(blocked["result_revision"], R);
+    let action = workflow["next_actions"][0].as_str().unwrap();
+    let parts = [
+        "scripts/ship.py",
+        ".github/workflows/ci.yml",
+        R,
+        "already contained",
+        "reopen",
+    ];
+    for part in parts {
+        assert!(action.contains(part), "{part}: {action}");
+    }
+    assert!(
+        action.contains(v["data"]["id"].as_str().unwrap()),
+        "{action}"
+    );
+    assert!(
+        !action.contains("fails on target") && !action.contains("  "),
+        "{action}"
+    );
+}
+
 // The block also clears when the subject integrates without anyone
 // resolving the report, and a report of another target does not block.
 #[tokio::test]

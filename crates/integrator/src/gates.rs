@@ -5,7 +5,10 @@
 //! report carries a dedupe key, so repeating it every cycle stores one row.
 //! Freezes stay local and unconditional; their reports are best effort. The
 //! privilege gate is the one report the loop waits on: R is pushed only
-//! after a human resolves its report with `allow`.
+//! after a human resolves its report with `allow`. A result that changes a
+//! roster check's own workflow file gets no privilege decision (no allow
+//! could land it): a `fix_target` report with verdict
+//! `roster_workflow_changed` says it must ship outside the integrator.
 use crate::checks::ChecksSource;
 use crate::integrate::{Integrator, Job, Step};
 use crate::privilege::{self, Finding};
@@ -75,13 +78,18 @@ impl<C: ChecksSource> Integrator<C> {
     }
 
     /// Step 4: `None` when R may proceed (it changes no gated path, or
-    /// a human allowed this exact R); otherwise the step that skips it.
+    /// a human allowed this exact R); otherwise the step that skips it. A
+    /// result that changes a roster workflow file never reaches the privilege
+    /// decision: see [`Self::roster_workflow_gate`].
     pub(crate) async fn privilege_gate(
         &self,
         job: &Job,
         result: &ResultRecord,
     ) -> Result<Option<Step>> {
         let required = roster_paths(result);
+        if let Some(skip) = self.roster_workflow_gate(job, result, &required).await? {
+            return Ok(Some(skip));
+        }
         let found = privilege::findings(&job.mirror, &job.x, &result.r, &required)?;
         if found.is_empty() {
             return Ok(None);
@@ -99,6 +107,69 @@ impl<C: ChecksSource> Integrator<C> {
             ))),
             Err(refusal) => Some(Step::Refused(refusal.code)),
         })
+    }
+
+    /// `None` unless R changes the workflow file of a check in its own
+    /// roster. The roster binds every check to that file's blob at T0, so no
+    /// run of R can decide the check and a human's allow could never lead to
+    /// a landing. Instead of opening that unanswerable privilege decision the
+    /// integrator reports once per submission that the change must land
+    /// outside it, and skips the item while it integrates the others.
+    async fn roster_workflow_gate(
+        &self,
+        job: &Job,
+        result: &ResultRecord,
+        required: &[String],
+    ) -> Result<Option<Step>> {
+        let changed =
+            privilege::changed_roster_workflows(&job.mirror, &job.x, &result.r, required)?;
+        if changed.is_empty() {
+            return Ok(None);
+        }
+        let report = roster_workflow_report(job, result, &changed);
+        Ok(Some(
+            match self.service.report(&job.project, &report).await? {
+                Ok(record) => Step::Blocked(ship_outside_reason(result, &changed, &record.id)),
+                Err(refusal) => Step::Refused(refusal.code),
+            },
+        ))
+    }
+}
+
+/// The cycle log line for a result skipped because it changes `changed`.
+fn ship_outside_reason(result: &ResultRecord, changed: &[String], report: &str) -> String {
+    format!(
+        "roster workflow changed: R {} changes {}; it can only land outside the integrator \
+         (report {report})",
+        result.r,
+        changed.join(", ")
+    )
+}
+
+/// What a person does with a result that changes a roster workflow file.
+const SHIP_OUTSIDE: &str = "this change edits the workflow file of a required check in \
+    the roster, so no run of R can use the roster's workflow blob and the integrator can \
+    never land it; land the change outside the integrator with scripts/ship.py, and \
+    once the target holds it the integrator completes the subject on its own (no push \
+    for the exact candidate, a merge that changes nothing for a rebased copy); resolve \
+    this report only after that, and if the subject is revised or stays blocked instead, \
+    reopen the submission and complete the task as delivered externally \
+    (complete-external)";
+
+/// The `fix_target` report for a result that changes roster workflow files,
+/// keyed by the submission alone so repeated cycles (and later results of
+/// the same submission) add nothing. It names no `repository_url` or
+/// `target_branch`, so it blocks only its own subject, not the target.
+fn roster_workflow_report(job: &Job, result: &ResultRecord, changed: &[String]) -> NewReport {
+    NewReport {
+        kind: "fix_target",
+        dedupe_key: format!("{}:roster_workflow", result.submission_id),
+        task_id: Some(job.item.subject_task_id.clone()),
+        submission_id: Some(result.submission_id.clone()),
+        result_id: Some(result.id.clone()),
+        details: json!({"verdict": "roster_workflow_changed", "r": result.r,
+            "t0": result.t0, "roster_workflows": changed, "blocks_subject": true,
+            "reason": SHIP_OUTSIDE}),
     }
 }
 

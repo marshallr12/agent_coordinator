@@ -274,6 +274,48 @@ is not one of these is logged with the operation that failed (`prepare_integrati
 of candidate … (reviewed base …) on target tip …`, then the failing Git
 subcommand and its exit status).
 
+### A change to a required check's own workflow file
+
+The roster binds every required check to its workflow file's blob on the target
+tip, so a result that edits that file (for example `.github/workflows/ci.yml`
+when the roster's checks run from it) can never get a deciding run, and no
+privilege allow could land it. The integrator therefore does not open a
+`privilege_gate` decision for it. It posts one `fix_target` report with verdict
+`roster_workflow_changed`, listing the changed files in `roster_workflows`, with
+`blocks_subject`, keyed by the submission so it is raised once however many
+cycles pass, and it integrates the other queue items. Its log line for the item
+reads `roster workflow changed: R <commit> changes <paths>; it can only land
+outside the integrator (report <id>)`. The dashboard's reports page labels it
+**Must ship outside the integrator** and offers no allow or deny. A result that
+changes other gated paths but no roster workflow file still gets an ordinary
+privilege gate.
+
+To land such a change:
+
+1. Ship the change with `python3 scripts/ship.py` from a clean branch (see
+   CONTRIBUTING.md), so its required checks run on the shipped commit. Ship the
+   candidate commit itself when `main` has not moved; `ship.py` only
+   fast-forwards, so if `main` moved, rebase the change onto it first.
+2. Leave the task alone: on its next cycle the integrator completes the subject
+   on its own. If you shipped the exact candidate, the target already contains
+   it and the integrator observes it as already contained, with no push. If you
+   shipped a rebased copy, merging the candidate into the new tip changes no
+   path, so neither gate fires and the integrator lands a merge commit whose
+   tree equals the target's. Either way the task becomes done as usual.
+3. Only then resolve the report, with a note naming the shipped commit. The
+   report is keyed by the submission, so resolving it early does not unblock
+   anything: the item is still skipped, but its task no longer shows the block.
+
+If the subject is revised (for example the shipped content differs from the
+candidate and the merge conflicts) or stays blocked, choose **Reopen for
+revision** on the task, or have its author run `agent-coordinator revise
+--reason-code author_withdraw`, because `complete-external` refuses a subject
+still in review or integration (`task_workflow_protected`). Then choose
+**Complete as delivered externally** (see
+[Completing a task delivered outside the coordinator](#completing-a-task-delivered-outside-the-coordinator)).
+A reopened task is claimable again, so first choose **Mark human-delivered** if
+supervisors would otherwise launch it.
+
 ### A failing target must not stall every landing
 
 A check can start failing on the target branch with no commit involved: the
