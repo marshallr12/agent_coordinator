@@ -2220,8 +2220,9 @@ coordinator client and the CLI processes it starts, as in step 8a.
 
 **What shows each row of criterion 2.** The probe round's rows are named
 as the round reports them. The installed probe round below ran them on
-2026-12-08; the coordinator run has not been made, so what this table
-assigns to it is not shown.
+2026-12-08. The coordinator run was made on 2026-12-17 and is recorded
+after it; that record says which of this table's assignments to the
+coordinator run it shows.
 
 | Row | Shown by |
 |---|---|
@@ -2352,14 +2353,128 @@ What this round shows of the acceptance criteria, and what it leaves:
   `start` that carries a known credential; that stays shown natively
   only. A reviewer's read against the service is step 8d's.
 
-**Not run.** The coordinator-mode installed run. The native tests that
+**Coordinator run, 2026-12-17 (build `180463f`).** Follow-up task
+`05c34bb0-f372-4b1f-8f16-0715c759e1af`, on MiniAir. The owner was present
+and gave the go-ahead for the run as a whole: baseline, install, one
+round, uninstall, baseline. The agent ran the kit's scripts from the
+owner's elevated Claude Code session between 23:00 and 23:04 EST (04:00
+to 04:04 UTC on 2026-12-18). This was the only attempt. The service ran
+`180463f5856fac6157c4e6fe6b0ab656dbd51feb` (schema 54, rolled out the same
+evening), and the binaries were release builds from a clean worktree at
+that commit (agentc-supervisor.exe SHA-256 `88946C75...D2913DB9`,
+agent-coordinator.exe `721BE781...0380A686`, fixture.exe
+`8E92932E...4BBDB2B9`, the pinned busybox-w32 as `sh.exe`). The expected
+result of every step was written before the run (`expected.md`).
+
+The host had no agentc service, tree or pipe before. `windows-host
+install` was given the canary remote, the service's URL, a canary project
+of its own, the implementer's supervised write credential
+(`--coordinator-credential-source`), the reviewer's credential
+(`--reviewer-credential-source`), the CLI built at the same commit and a
+fixture command as the launch's workload. It applied 46 changes; a second
+`install` applied none. Both credential files then existed, each with
+three entries and no other: SYSTEM and Administrators with full control,
+the supervisor's service with read. `pin-tools`, `check-tools` and
+`status` exited 0. No push App and no provider credential were
+installed, and no harness ran.
+
+The kit made one task in the canary project. The installed supervisor
+claimed it with the implementer's credential in a coordinator session of
+the launch's own and started one implementer launch. Its workload was the
+pinned shell running `env`, then the fixture's `coordinator` mode, then a
+90 second wait that kept the launch open for the reads below.
+
+| Observation | Result |
+| --- | --- |
+| `own.coordinator_connect`, `coordinator.task`, `coordinator.checkpoint`, reported by the launch | `ok`, each against the service: the launch read its own task and saved a checkpoint of its own attempt through its pipe |
+| The task at the service afterwards (`evidence\round\task-after.json`) | Holds the checkpoint `agentc probe fixture checkpoint`, made at 04:01:52 UTC in attempt `89ac4fdb`, which the service records in coordinator session `8fc17247`. The ledger has the same attempt claimed for launch `e6c17075` |
+| A read with that session's proof while the launch ran | 200. The same read with the credential and no session: 200 |
+| The ledger after the launch's exit | `checkpoint`, `release`, then `session_close` with `close` = `closed` |
+| The same read with the same proof after the close | 401 `authentication_required`. With the credential and no session: 200, so the refusal is the session's |
+| The launch's environment, as its own `env` listed it | `AGENTC_COORDINATOR_PIPE`, `AGENTC_EGRESS_PIPE`, `AGENT_COORDINATOR_CANDIDATE_PUSH_SOCKET`, `LOCALAPPDATA`, `SystemRoot`, `TEMP`, `TMP` and three the shell sets; none named for a token, credential or proof |
+| The launch's three processes, as Windows listed their command lines | The shell twice and the fixture's wait; no credential in any |
+| A search of 46 files for five secrets: both coordinator tokens, the owner's two provider tokens (stored for a later run, installed nowhere) and the session's proof, each as text, as UTF-16 and as its SHA-256 | No match. The files were the round's evidence, the service logs, journals and ledger, the installed configuration and the installer's reports. Each of the five was found by the same search in the file it was read from |
+| `uninstall` | Removed the five services, both trees with both credential files, and the network policy; exit 1 with exactly the five service profiles pending |
+| The after baseline | Equal to the before baseline in every field but its name and time |
+
+The round ended with no finding. What differs from what was expected or
+from the task's text:
+
+- *The reviewer's credential has write access.* Decision 1 and the table
+  of credentials above say supervised read. Since step 8d the Windows host
+  claims and decides reviews with the reviewer's credential, which the
+  service refuses to a read-only one, so a write credential was installed.
+  This run made no reviewer launch and used that credential for nothing:
+  it shows only that install and uninstall manage its file. The decision's
+  wording is left for the owner.
+- *The environment is the launch's own listing*, not Windows' report of
+  the process. It held four variables `expected.md` did not list:
+  `AGENTC_EGRESS_PIPE`, `AGENT_COORDINATOR_CANDIDATE_PUSH_SOCKET`, `TEMP`
+  and `TMP`.
+- *The kit made the reads with the proof, not a launch.* It copied the
+  CLI's state for the launch's session with the backup right while the
+  launch ran, and removed the copy after the round. No launch can read
+  that state.
+- *Both baselines hold leftovers of earlier runs*: five loaded service
+  profiles and four `agentc.standin.*` profile mappings. The round's
+  `LEFTOVERS` line counts those four; none is this launch's, and the
+  uninstall found no launch profile of its own.
+- *The search after the round did not cover the proof.* The copy that
+  held it was gone by then. The sanitized archive, with the run's whole
+  log, the uninstall's logs and the after baseline, was searched again for
+  the four tokens and the two coordinator tokens they replaced that
+  evening: no match in 69 files.
+- *The agent's attempt on the follow-up task had lapsed.* Its lease ran
+  out at 03:08 UTC while it waited for the go-ahead; the run was made
+  before the agent recovered the task at 04:04 UTC. The run does not
+  depend on that attempt: the supervisor claimed the canary task itself.
+
+What the run shows of step 8c's criteria, and what it leaves:
+
+- **Demonstrated, criterion 2, the implementer's operations:** an
+  installed implementer launch read its task and saved a checkpoint at
+  the rolled-out service through its coordinator pipe, with the role's
+  real credential held only by the supervisor. This is the first row of
+  the table above for the implementer.
+- **Demonstrated, criterion 2, the session half of "a closed launch is
+  refused":** the supervisor closed the launch's session at the service,
+  and the proof the service accepted before the close was refused after
+  it, while the credential itself still worked.
+- **Demonstrated, criterion 3, in the installed run:** `install` and
+  `uninstall` manage both credential files, with the access lists the
+  table of credentials gives, and no coordinator credential was in the
+  launch's environment, its processes' command lines, the logs or the
+  packed evidence.
+- **Still in part, criterion 2:** the reviewer's operations at the
+  service (no reviewer launch was made; step 8d's), and the rows the
+  probe round shows with the probe answerer alone. The pipe half of the
+  closed-launch row still rests on the launches' reports of 2026-12-08.
+- **Still native only, criterion 3:** the runner's refusal of a `start`
+  that carries a known credential. The follow-up's criteria did not name
+  it.
+
+The run's evidence is coordinator artifact
+`f2024887-a182-434e-9ad1-a31ce280e62c`, pinned, one zip of 72 599 bytes
+(69 files) with SHA-256
+`804164cbd8e1fa21e643cfaf8687769225148d9a8abf3afab3ab7d5341784c3b`: the
+kit's scripts, `expected.md`, the run's log, each step's log and the
+installer's reports, the launch's rows, environment listing and command
+lines, the ledger, both proof reads, the task as the service held it
+afterwards, the service logs and journals, and both baselines.
+`RESULT.txt` summarises the run and `build-digests.txt` gives the
+binaries' SHA-256. It was packed by registered job
+`0f3adcd6-dc39-4947-b5f5-cbb877b9b3f9` from a copy in which the owner's
+account name is replaced with `OWNER`, then downloaded again and its hash
+checked. The canary remote's URL keeps its GitHub login, as before.
+
+**Not run.** A reviewer launch against the service. The native tests that
 need installed or registered services, ignored as in step 8b. No
 installed `update`. `windows_probe_round` runs a round only when
 `AGENTC_TEST_PROBE_FIXTURE` and `AGENTC_TEST_POSIX_SHELL` are set; its
 runs are development rounds on one account.
 
-**Evidence.** The kit and the round's evidence are coordinator artifact
-`61676add-ff72-4b2f-a8a4-1fe042ae237a`, pinned, one zip of 119 638 bytes
+**Evidence of the probe round.** The kit and the round's evidence are
+coordinator artifact `61676add-ff72-4b2f-a8a4-1fe042ae237a`, pinned, one zip of 119 638 bytes
 (97 files) with SHA-256
 `f4e4fd2bf29101d0580fc7c46c9180dbb61b7d7d6aa911a53ea42001e95b3a49`: the
 kit's scripts and judge, `expected.md` as written before the run, every
@@ -2376,12 +2491,13 @@ the ten transcripts that changed), then downloaded again and its hash
 checked. By the owner's decision the canary remote's URL keeps its GitHub
 login. The kit's logs give MiniAir's local time with its offset (UTC-5).
 
-**Status.** Built, tested natively, and shown in part on the installed
-host. The step 7d row for `check_claude_token`, `check_candidate_token`
-and reviewer isolation, and the parent's criterion 4, stay *In part*:
-this step's own remainder is the run with real credentials (the
-follow-up task above), and whether a candidate reaches the provider
-credential its harness holds is step 8d's half of that row.
+**Status.** Built, tested natively, and shown on the installed host by
+the probe round and, for the implementer, by the coordinator run with
+real credentials. The step 7d row for `check_claude_token`,
+`check_candidate_token` and reviewer isolation, and the parent's
+criterion 4, stay *In part*: a reviewer's operations at the service, and
+whether a candidate reaches the provider credential its harness holds,
+are step 8d's half of that row.
 
 #### Step 8e: the launch network policy (decided 2026-12-08)
 
