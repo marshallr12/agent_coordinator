@@ -1834,16 +1834,22 @@ PrivateTmp=yes"
 # sysvinit: an LSB script; the daemon runs via start-stop-daemon as its own
 # account and logs to /var/log/<name>.log (no automatic restart on crash).
 sysv_script() {
-  local name=$1 start=$2 stop=$3 pid=/run/$1.pid log=/var/log/$1.log
+  local name=$1 stop=$3
   rm -f "/etc/systemd/system/$name.service"
-  local run_start="$start" run_stop="$stop" status="nft list table inet agentc >/dev/null"
-  if [ -z "$stop" ]; then
-    install -o agentc-egress -g agentc-egress -m 0640 /dev/null "$log"
-    run_start="start-stop-daemon --start --background --make-pidfile --pidfile $pid --chuid agentc-egress --startas /bin/sh -- -c 'exec $start >>$log 2>&1'"
-    run_stop="start-stop-daemon --stop --pidfile $pid --retry 5; rm -f $pid"
-    status="start-stop-daemon --status --pidfile $pid"
-  fi
-  cat > "/etc/init.d/$name" <<EOF
+  [ -n "$stop" ] || install -o agentc-egress -g agentc-egress -m 0640 /dev/null "/var/log/$name.log"
+  sysv_script_text "$@" > "/etc/init.d/$name"
+  chmod 0755 "/etc/init.d/$name"
+  update-rc.d "$name" defaults >/dev/null
+  "/etc/init.d/$name" restart
+}
+
+# The LSB script for service $1 with start command $2 and stop command $3: a
+# oneshot, or a long-running daemon when $3 is empty.
+sysv_script_text() {
+  local name=$1 start=$2 stop=$3 actions
+  if [ -n "$stop" ]; then actions=$(sysv_oneshot_actions "$start" "$stop")
+  else actions=$(sysv_daemon_actions "/run/$name.pid" "/var/log/$name.log" "$start"); fi
+  cat <<EOF
 #!/bin/sh
 ### BEGIN INIT INFO
 # Provides:          $name
@@ -1854,16 +1860,44 @@ sysv_script() {
 # Short-Description: $name (supervised agent containment)
 ### END INIT INFO
 case "\$1" in
-  start) $run_start ;;
-  stop) $run_stop ;;
-  restart|force-reload) "\$0" stop; "\$0" start ;;
-  status) $status ;;
+$actions
   *) echo "usage: \$0 {start|stop|restart|status}"; exit 2 ;;
 esac
 EOF
-  chmod 0755 "/etc/init.d/$name"
-  update-rc.d "$name" defaults >/dev/null
-  "/etc/init.d/$name" restart
+}
+
+# The oneshot's case branches for start command $1 and stop command $2. Its
+# status asks nft for the agentc table (the firewall is the only oneshot).
+sysv_oneshot_actions() {
+  cat <<EOF
+  start) $1 ;;
+  stop) $2 ;;
+  restart|force-reload) "\$0" stop; "\$0" start ;;
+  status) nft list table inet agentc >/dev/null ;;
+EOF
+}
+
+# The daemon's case branches for pidfile $1, log $2 and start command $3, run
+# as agentc-egress. The proxy has no crash restart here, so its pidfile can go
+# stale and its pid be handed out again; every call therefore also matches the
+# account and the process name (the start command's basename, which the kernel
+# truncates to 15 characters), so a reused pid never names another process.
+# The name and account survive host-setup replacing the binary, which the
+# restart that follows must still stop. --exec is not used: it fails when the
+# binary is missing and matches a replaced one only because dpkg strips the
+# " (deleted)" from /proc/PID/exe and compares the new file at that path.
+# stop keeps the pidfile and fails (2) while the proxy is still running, and
+# restart then fails too rather than reporting the old proxy as restarted.
+sysv_daemon_actions() {
+  local pid=$1 log=$2 start=$3 user=agentc-egress exe=${3%% *} match
+  exe=${exe##*/}; match="--user $user --name ${exe:0:15}"
+  cat <<EOF
+  start) start-stop-daemon --start --oknodo --background --make-pidfile --pidfile $pid $match --chuid $user \\
+           --startas /bin/sh -- -c 'exec $start >>$log 2>&1' ;;
+  stop) start-stop-daemon --stop --oknodo --pidfile $pid $match --retry 5 && rm -f $pid ;;
+  restart|force-reload) "\$0" stop && "\$0" start ;;
+  status) start-stop-daemon --status --pidfile $pid $match ;;
+EOF
 }
 
 # Stops and removes a service under either init.
