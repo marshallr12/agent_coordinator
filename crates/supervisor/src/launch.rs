@@ -165,7 +165,7 @@ pub fn role_token(role: Role, config: &Config) -> Result<String> {
 
 /// The most bytes a token file may hold: the token and up to two trailing
 /// bytes (`\r\n`) for `valid_token` to trim.
-const MAX_TOKEN_FILE_BYTES: u64 = MAX_TOKEN_BYTES as u64 + 2;
+pub const MAX_TOKEN_FILE_BYTES: u64 = MAX_TOKEN_BYTES as u64 + 2;
 
 /// The token file's bytes: its path holds no symlink component (see
 /// `confine::path_without_symlinks`), `open_token` vets the opened file, and
@@ -220,7 +220,7 @@ fn read_bounded(source: impl std::io::Read, limit: u64) -> Result<Vec<u8>> {
 /// `bytes` without trailing whitespace, if what remains is non-empty, at most
 /// [`MAX_TOKEN_BYTES`] long and only printable, non-space ASCII. The error
 /// messages are fixed text, so they never carry token bytes.
-fn valid_token(bytes: &[u8]) -> Result<String> {
+pub fn valid_token(bytes: &[u8]) -> Result<String> {
     let token = bytes.trim_ascii_end();
     ensure!(!token.is_empty(), "the token is empty");
     ensure!(

@@ -3,6 +3,8 @@ use super::*;
 use anyhow::bail;
 use std::collections::VecDeque;
 
+mod submit;
+
 /// The token the fakes' failures quote, which no answer may carry.
 const TOKEN: &str = "fake-token-0123456789";
 /// A credential path the fakes' failures quote, which no answer may carry.
@@ -13,6 +15,8 @@ const PATH: &str = r"C:\ProgramData\agentc\supervisor\coordinator\credentials.to
 struct FakeApi {
     name: &'static str,
     broken: bool,
+    /// The state of attempt `a1` in every task detail.
+    state: &'static str,
     asked: Mutex<Vec<String>>,
 }
 
@@ -21,6 +25,7 @@ impl FakeApi {
         Arc::new(Self {
             name,
             broken: false,
+            state: "active",
             asked: Mutex::default(),
         })
     }
@@ -36,7 +41,22 @@ impl Api for FakeApi {
         if self.broken {
             bail!("GET failed with token {TOKEN} from {PATH}");
         }
-        Ok(json!({"id": task, "read_with": self.name}))
+        let attempts = json!([{"id": "a1", "state": self.state}]);
+        Ok(json!({"id": task, "read_with": self.name, "revision": 4, "attempts": attempts}))
+    }
+
+    fn project(&self, project: &str) -> Result<Value> {
+        if self.broken {
+            bail!("GET failed with token {TOKEN} from {PATH}");
+        }
+        Ok(
+            json!({"id": project, "repository_url": "https://example.test/r.git",
+                  "policy_revision": 2}),
+        )
+    }
+
+    fn workflow_policy(&self, _project: &str) -> Result<Value> {
+        Ok(json!({"revision": 5, "canonical_repository_key": "example.test/r"}))
     }
 }
 
@@ -116,6 +136,7 @@ fn live() -> Arc<Live> {
         task: task.into(),
         session: session.into(),
         lease: lease(),
+        base: None,
     };
     live.hold("l1", launch(Role::Implementer, "t1", "s1"));
     live.hold("l2", launch(Role::Reviewer, "t2", "s2"));
@@ -217,10 +238,12 @@ fn a_forward_names_the_launch_a_known_role_and_a_launch_request_only() {
 fn each_role_reads_its_own_launchs_task_with_its_own_credential() {
     let (judge, runs) = judging(FakeCli::default(), false);
     let implementer = judge.answer(&forward("l1", Role::Implementer, Request::Task {}));
-    let expected = json!({"ok": true, "data": {"id": "t1", "read_with": "implementer"}});
+    let expected = json!({"ok": true, "data": {"id": "t1", "read_with": "implementer", "revision": 4,
+                                              "attempts": [{"id": "a1", "state": "active"}]}});
     assert_eq!(implementer.to_json(), expected, "{}", wire(&implementer));
     let reviewer = judge.answer(&forward("l2", Role::Reviewer, Request::Task {}));
-    let expected = json!({"ok": true, "data": {"id": "t2", "read_with": "reviewer"}});
+    let expected = json!({"ok": true, "data": {"id": "t2", "read_with": "reviewer", "revision": 4,
+                                              "attempts": [{"id": "a1", "state": "active"}]}});
     assert_eq!(reviewer.to_json(), expected, "{}", wire(&reviewer));
     assert!(runs.lock().unwrap().is_empty(), "a read runs no CLI");
 }
@@ -343,6 +366,7 @@ fn reading_broken() -> Judge {
     let broken = Arc::new(FakeApi {
         name: "implementer",
         broken: true,
+        state: "active",
         asked: Mutex::default(),
     });
     let access = RoleAccess::new(broken, Box::new(FakeCli::default()));

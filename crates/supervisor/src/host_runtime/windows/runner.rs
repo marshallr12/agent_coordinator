@@ -10,13 +10,16 @@
 use super::broker::{Role, checked_digests, credential_digest};
 use super::candidate::{self, Candidate, CandidateSpec, Tuning};
 use super::candidate_pipe::{self, Server};
+use super::clones::Clones;
 use super::desktop::StationNotOurs;
 use super::egress_admission::{Admissions, BrokerRoute, EgressRoute};
 use super::journal::{CandidateRecord, Entry, Journal, Stage};
+use super::launch_clone::{At, CLONE_DIR};
 use super::launch_coordinator_pipe::{self as coordinator_pipe, Caller, Route};
-use super::launcher::{LaunchSpec, Launcher, Prepared, Seen, job_owner};
+use super::launcher::{LaunchSpec, Launcher, Prepared, Seen, Staged, job_owner};
 use super::process::Command;
-use super::reader::{Part, PathRefused, validated_read};
+use super::provider_credential::Store;
+use super::reader::{Part, PathRefused, validated_read, validated_read_some};
 use super::recovery;
 use super::text::wide;
 use super::wfp::guard::{Guard, PolicyNotInPlace};
@@ -143,6 +146,11 @@ pub enum Request {
         output: PathBuf,
         #[serde(default)]
         listed: Vec<u64>,
+        /// Whether the process gets the role's provider credential from
+        /// this runner's state ([`provider_credential`]). The request
+        /// itself carries no token; one that leaves this out asks for none.
+        #[serde(default)]
+        provider_credential: bool,
     },
     /// Wait up to `wait_ms` for the launch's root process to end.
     Observe { launch: String, wait_ms: u64 },
@@ -151,6 +159,22 @@ pub enum Request {
     /// Give a prepared probe launch the targets it attacks, once, as the
     /// spec file in its control directory.
     PutProbeSpec { launch: String, text: String },
+    /// Give a prepared harness launch one of the files it reads, once, in
+    /// its control directory. `file` chooses among the launcher's fixed
+    /// names; the caller names no file.
+    Stage {
+        launch: String,
+        file: Staged,
+        text: String,
+    },
+    /// Start cloning the runner's own repository for a prepared launch
+    /// ([`super::clones`]): at a branch's newest commit into an
+    /// implementer's working directory, or at a published candidate into
+    /// the source tree of a reviewer's candidate.
+    Clone { launch: String, at: At },
+    /// How the launch's clone goes: `done` and, once, the commit it was
+    /// made at as `base`.
+    Cloned { launch: String },
     /// End every process of the launch.
     Terminate { launch: String },
     /// Watch a process the launch reported, if it is in the launch's job.
@@ -177,6 +201,10 @@ pub enum Request {
         #[serde(default)]
         offset: u64,
         limit: usize,
+        /// Read at most `limit` bytes and refuse nothing for what follows
+        /// them: for a file its reader follows as it grows.
+        #[serde(default)]
+        partial: bool,
     },
     /// Whether the launch's candidate runner can run commands now: the
     /// readiness check of the capability record.
@@ -200,7 +228,9 @@ impl Request {
             Self::Prepare { .. }
             | Self::HoldFile { .. }
             | Self::Start { .. }
-            | Self::PutProbeSpec { .. } => Kind::Begins,
+            | Self::PutProbeSpec { .. }
+            | Self::Stage { .. }
+            | Self::Clone { .. } => Kind::Begins,
             Self::Identity
             | Self::Observe { .. }
             | Self::RequestStop { .. }
@@ -208,6 +238,7 @@ impl Request {
             | Self::Watch { .. }
             | Self::WatchedEnded { .. }
             | Self::Cleanup { .. }
+            | Self::Cloned { .. }
             | Self::Read { .. }
             | Self::CandidateReady { .. }
             | Self::Recover
@@ -289,6 +320,10 @@ pub struct Runner {
     /// The launch network policy that must be in the filter engine before
     /// a launch is prepared or started; a new runner asks for none.
     network: Guard,
+    /// Where this runner's role keeps its provider credential.
+    provider: Store,
+    /// The clones being made for this run's launches.
+    clones: Clones,
 }
 
 /// A reviewer launch's candidate and the threads that serve its pipe.
@@ -327,6 +362,45 @@ impl Runner {
             coordinators: BTreeMap::new(),
             launch_calls: None,
             network: Guard::default(),
+            provider: Store::below(state),
+            clones: Clones::new(None)?,
+        })
+    }
+
+    /// This runner, making its launches' clones through `clones`.
+    pub fn with_clones(mut self, clones: Clones) -> Self {
+        self.clones = clones;
+        self
+    }
+
+    /// Starts the clone at `at` for the prepared launch `launch`: an
+    /// implementer's at a branch in its working directory, a reviewer's
+    /// at a candidate in its candidate's source tree.
+    fn clone_for(&mut self, launch: &str, at: &At) -> Result<Value> {
+        let entry = self.entry(launch)?;
+        let prepared = entry.stage == Stage::Prepared;
+        ensure!(prepared, "launch {launch} is not newly prepared");
+        let dest = match (entry.role, at) {
+            (Some(Role::Implementer), At::Branch(_)) => {
+                let work = entry.work.context("the launch has no working directory")?;
+                work.join(CLONE_DIR)
+            }
+            (Some(Role::Reviewer), At::Candidate { .. }) => {
+                let candidate = entry.candidate.context("the launch has no candidate")?;
+                candidate.source
+            }
+            _ => bail!("launch {launch} is not of the role that clone is for"),
+        };
+        self.clones.start(launch, at, &dest)?;
+        Ok(json!({}))
+    }
+
+    /// How the clone of `launch` goes.
+    fn cloned(&mut self, launch: &str) -> Result<Value> {
+        self.entry(launch)?;
+        Ok(match self.clones.poll(launch)? {
+            Some(base) => json!({"done": true, "base": base}),
+            None => json!({"done": false}),
         })
     }
 
@@ -417,6 +491,7 @@ impl Runner {
                 environment,
                 output,
                 listed,
+                provider_credential,
             } => {
                 let command = Command {
                     argv,
@@ -424,7 +499,8 @@ impl Runner {
                     environment,
                     output,
                 };
-                self.start(&launch, &command, &listed)
+                let provider = provider_credential.then_some(&self.provider).cloned();
+                self.start(&launch, &command, &listed, provider)
             }
             other => self.handle_running(other),
         }
@@ -441,6 +517,10 @@ impl Runner {
             Request::Terminate { launch } => self.terminate(&launch),
             Request::PutProbeSpec { launch, text } => {
                 self.launcher.put_probe_spec(&launch, &text)?;
+                Ok(json!({}))
+            }
+            Request::Stage { launch, file, text } => {
+                self.launcher.stage(&launch, file, &text)?;
                 Ok(json!({}))
             }
             Request::Watch { launch, pid } => {
@@ -461,11 +541,18 @@ impl Runner {
                 relative,
                 offset,
                 limit,
+                partial,
             } => {
-                let part = validated_read(&root, &relative, offset, limit)?;
-                Ok(read_answer(&part))
+                let read = if partial {
+                    validated_read_some
+                } else {
+                    validated_read
+                };
+                Ok(read_answer(&read(&root, &relative, offset, limit)?))
             }
             Request::CandidateReady { launch } => Ok(ready_answer(&self.readiness(&launch))),
+            Request::Clone { launch, at } => self.clone_for(&launch, &at),
+            Request::Cloned { launch } => self.cloned(&launch),
             Request::Recover => self.recover(),
             Request::Reclaim {
                 launch,
@@ -749,8 +836,16 @@ impl Runner {
     /// credential ([`refuse_credentials`]) and its candidate runner and,
     /// when they are configured, the egress and publication brokers allow
     /// it. A launch with a coordinator pipe is told its path. A start that
-    /// fails gives up the brokers' admissions again.
-    fn start(&mut self, launch: &str, command: &Command, listed: &[u64]) -> Result<Value> {
+    /// fails gives up the brokers' admissions again. With `provider`, the
+    /// process also gets the role's provider credential from that store,
+    /// read last, so nothing but the start itself can fail after it.
+    fn start(
+        &mut self,
+        launch: &str,
+        command: &Command,
+        listed: &[u64],
+        provider: Option<Store>,
+    ) -> Result<Value> {
         let entry = self.entry(launch)?;
         self.network.check()?;
         refuse_credentials(launch, &command.environment, &entry.known_digests)?;
@@ -758,10 +853,12 @@ impl Runner {
         self.refuse_broken_candidate(launch)?;
         let command = self.with_coordinator_pipe(launch, command)?;
         let command = self.egress.admit(&entry, &command)?;
-        let started = self
-            .publication
-            .admit(&entry, &command)
-            .and_then(|command| self.start_admitted(entry, &command, listed));
+        let admitted = self.publication.admit(&entry, &command);
+        let credentialed = admitted.and_then(|command| match &provider {
+            Some(store) => store.given(launch, &command),
+            None => Ok(command),
+        });
+        let started = credentialed.and_then(|command| self.start_admitted(entry, &command, listed));
         if started.is_err() {
             self.give_up_admissions(launch);
         }
@@ -829,6 +926,7 @@ impl Runner {
     /// journals the end once Windows reports the job empty.
     fn terminate(&mut self, launch: &str) -> Result<Value> {
         let mut entry = self.entry(launch)?;
+        self.clones.forget(launch);
         self.close_coordinator(launch);
         let quiescent = self.launcher.terminate(launch)?;
         if quiescent {
@@ -846,6 +944,7 @@ impl Runner {
     /// is retired.
     fn cleanup(&mut self, launch: &str, remove: bool) -> Result<Value> {
         let entry = self.entry(launch)?;
+        self.clones.forget(launch);
         self.close_coordinator(launch);
         self.retire_candidate(launch)?;
         let egress = self.egress.release(launch);
@@ -1169,6 +1268,50 @@ mod tests {
         let named = json!({"op": "put_probe_spec", "launch": "l1", "text": "", "name": "go"});
         let refused = serde_json::from_value::<Request>(named);
         assert!(refused.is_err(), "the file's name is not the caller's");
+    }
+
+    #[test]
+    fn a_start_asks_for_the_provider_credential_by_a_flag_and_carries_no_token() {
+        let start = |extra: Value| {
+            let mut request = json!({"op": "start", "launch": "l1", "argv": ["a.exe"],
+                "directory": "C:\\w", "environment": {}, "output": "C:\\c\\o.log"});
+            request
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            serde_json::from_value::<Request>(request)
+        };
+        let asks = |request: Request| match request {
+            Request::Start {
+                provider_credential,
+                ..
+            } => provider_credential,
+            other => panic!("not a start: {other:?}"),
+        };
+        assert!(
+            !asks(start(json!({})).unwrap()),
+            "an older request asks for none"
+        );
+        assert!(asks(start(json!({"provider_credential": true})).unwrap()));
+        let carried = start(json!({"provider_token": "x"}));
+        assert!(carried.is_err(), "no field carries a token");
+    }
+
+    #[test]
+    fn a_staged_file_is_chosen_among_fixed_names_and_never_named() {
+        let request = json!({"op": "stage", "launch": "l1", "file": "prompt", "text": "do it\n"});
+        let parsed: Request = serde_json::from_value(request).unwrap();
+        assert_eq!(parsed.kind(), Kind::Begins, "an ending runner refuses it");
+        let Request::Stage { file, text, .. } = parsed else {
+            panic!("not a staging request");
+        };
+        assert_eq!((file.name(), text.as_str()), ("prompt.md", "do it\n"));
+        for file in ["spec.txt", "candidate-shell", "..\\x", "prompt.md"] {
+            let other = json!({"op": "stage", "launch": "l1", "file": file, "text": ""});
+            assert!(serde_json::from_value::<Request>(other).is_err(), "{file}");
+        }
+        let names = [Staged::RoleSettings, Staged::LaunchShell, Staged::Prompt].map(Staged::name);
+        assert_eq!(names, ["role-settings.json", "launch-shell", "prompt.md"]);
     }
 
     /// A `read` request of the file `log` in `root`, with `extra` fields

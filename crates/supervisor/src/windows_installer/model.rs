@@ -11,6 +11,7 @@ use super::access::{ADMINISTRATORS, AccessList, FULL, MODIFY, READ, READ_EXECUTE
 use super::config_text::{self, Settings};
 use super::coordinator::{self, CliSpec};
 use super::network_policy::{Keys, Spec};
+use super::provider_token;
 use super::service_sid::service_sid;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -319,6 +320,14 @@ pub struct Inputs {
     /// `status` reports an installed CLI that differs.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub coordinator_cli_sha256: String,
+    /// Whether the implementer's provider token is installed. Each
+    /// `_provider_token` entry is left out of the manifest while it is not,
+    /// so the manifest of a host that enrolled none names none.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub implementer_provider_token: bool,
+    /// Whether the reviewer's provider token is installed.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub reviewer_provider_token: bool,
 }
 
 /// What one `install` run was told on its command line. Each `None` keeps
@@ -337,6 +346,8 @@ pub struct Overrides {
     pub stand_in_fixture: Option<Vec<String>>,
     /// The coordinator, its project, files and command.
     pub coordinator: coordinator::Overrides,
+    /// The roles' provider token files.
+    pub provider: provider_token::Overrides,
 }
 
 impl Inputs {
@@ -350,6 +361,7 @@ impl Inputs {
             start,
             stand_in_fixture,
             coordinator,
+            provider,
         } = overrides;
         self.remote = remote.clone().unwrap_or(self.remote);
         (self.app_id, self.installation_id) = app.unwrap_or((self.app_id, self.installation_id));
@@ -357,6 +369,7 @@ impl Inputs {
         self.start = start.unwrap_or(self.start);
         self.stand_in_fixture = stand_in_fixture.clone().unwrap_or(self.stand_in_fixture);
         coordinator.apply(&mut self);
+        provider.apply(&mut self);
         self
     }
 
@@ -464,7 +477,8 @@ pub struct DirectorySpec {
 }
 
 /// A secret file the installer copies and never shows: the push App's key,
-/// or a coordinator credential, the implementer's or the reviewer's.
+/// a coordinator credential, the implementer's or the reviewer's, or a
+/// role's provider token.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeySpec {
     /// Where the file is installed.
@@ -504,6 +518,10 @@ pub struct Desired {
     pub reviewer_credential: Option<KeySpec>,
     /// The coordinator CLI, when there is a coordinator.
     pub cli: Option<CliSpec>,
+    /// The implementer's provider token, when one is installed.
+    pub implementer_provider_token: Option<KeySpec>,
+    /// The reviewer's provider token, when one is installed.
+    pub reviewer_provider_token: Option<KeySpec>,
     /// The launch network policy: the filters that leave a launch of
     /// either runner no socket (step 8e).
     pub network_policy: Spec,
@@ -524,6 +542,7 @@ impl Desired {
         let sids = Sids::of(&layout);
         let settings = config_text::settings(&layout, &inputs, &sids);
         settings.validate()?;
+        let token = |role| provider_token::token(&layout, &inputs, &sids, role);
         Ok(Self {
             directories: directories(&layout, &inputs, &sids),
             services: Role::ALL.map(|role| service(&layout, &inputs, role)).into(),
@@ -531,6 +550,8 @@ impl Desired {
             credential: coordinator::credential(&layout, &inputs, &sids),
             reviewer_credential: coordinator::reviewer_credential(&layout, &inputs, &sids),
             cli: coordinator::cli(&layout, &inputs),
+            implementer_provider_token: token(Role::Runner),
+            reviewer_provider_token: token(Role::ReviewerRunner),
             network_policy: network_policy(&layout, &sids)?,
             manifest: inputs.manifest()?,
             commit: coordinator_core::BUILD_SOURCE_COMMIT.to_owned(),
@@ -562,19 +583,43 @@ impl Desired {
         self
     }
 
+    /// This model with the files this run copies the implementer's and the
+    /// reviewer's provider token from, each when one was given. They are
+    /// paths: the model never holds a token.
+    pub fn with_provider_sources(mut self, sources: &provider_token::Overrides) -> Self {
+        if let Some(spec) = &mut self.implementer_provider_token {
+            spec.source = sources.source(Role::Runner);
+        }
+        if let Some(spec) = &mut self.reviewer_provider_token {
+            spec.source = sources.source(Role::ReviewerRunner);
+        }
+        self
+    }
+
+    /// The provider token of the runner `role`, if the model has one. No
+    /// other service has one.
+    pub fn provider_token(&self, role: Role) -> Option<&KeySpec> {
+        match role {
+            Role::Runner => self.implementer_provider_token.as_ref(),
+            Role::ReviewerRunner => self.reviewer_provider_token.as_ref(),
+            _ => None,
+        }
+    }
+
     /// The directory spec for `path`, if the model has one.
     pub fn directory(&self, path: &str) -> Option<&DirectorySpec> {
         self.directories.iter().find(|d| d.path == path)
     }
 
-    /// The secret file installed at `path`, the key or one of the
-    /// credentials, if the model has one there.
+    /// The secret file installed at `path`, the key, one of the
+    /// credentials or one of the provider tokens, if the model has one
+    /// there.
     pub fn secret(&self, path: &str) -> Option<&KeySpec> {
         let credentials = self.credential.iter().chain(&self.reviewer_credential);
-        self.key
-            .iter()
-            .chain(credentials)
-            .find(|spec| spec.path == path)
+        let implementer = self.implementer_provider_token.iter();
+        let tokens = implementer.chain(&self.reviewer_provider_token);
+        let mut all = self.key.iter().chain(credentials).chain(tokens);
+        all.find(|spec| spec.path == path)
     }
 
     /// The release being installed.
@@ -652,9 +697,10 @@ fn probe_root(path: String, sid: &str) -> DirectorySpec {
 /// supervisor may modify their own trees; a broker has full control of its
 /// own directory, which it needs to set that directory's access list again
 /// at every start. Users may read the program directory; nothing else is
-/// granted to anyone. The key's directory, and the coordinator's protected
+/// granted to anyone. The key's directory, the coordinator's protected
 /// directory, launch root and reviewer directory
-/// ([`coordinator::directories`]), come last and only when they are used.
+/// ([`coordinator::directories`]), and each runner's provider directory
+/// ([`provider_token::directories`]) come last and only when they are used.
 fn directories(layout: &Layout, inputs: &Inputs, sids: &Sids) -> Vec<DirectorySpec> {
     let (runner, supervisor) = (sids.runner.as_str(), sids.supervisor.as_str());
     let reviewer = sids.reviewer_runner.as_str();
@@ -680,6 +726,7 @@ fn directories(layout: &Layout, inputs: &Inputs, sids: &Sids) -> Vec<DirectorySp
         all.push(directory(layout.key_dir(), &grant, &[]));
     }
     all.extend(coordinator::directories(layout, inputs, sids));
+    all.extend(provider_token::directories(layout, inputs, sids));
     all
 }
 

@@ -14,9 +14,11 @@
 //!
 //! The wire protocol, one JSON object per line:
 //!
-//! - A launch's request ([`Request`]): `{"op":"task"}`, or
+//! - A launch's request ([`Request`]): `{"op":"task"}`,
 //!   `{"op":"checkpoint","summary":"<text>"}` with a summary of 1 to
-//!   [`MAX_SUMMARY`] bytes. Any other operation or field is refused.
+//!   [`MAX_SUMMARY`] bytes, or `{"op":"submit","submission":{...}}` with
+//!   the launch's account of its work ([`submit`]). Any other operation or
+//!   field is refused.
 //! - The runner's forward ([`Forward`]):
 //!   `{"launch":"<launch id>","role":"implementer"|"reviewer","request":<request>}`.
 //! - The answer ([`Answer`]): `{"ok":true,"data":<value>}` with the
@@ -31,9 +33,11 @@ use crate::run_loop::lease::Lease;
 use crate::service::pipe_policy::checked_sid;
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use submit::Submitter;
+pub use submit::{Candidates, Published, candidate_ref};
 
 /// The launch-calls pipe's name below `\\.\pipe\` unless configured
 /// otherwise.
@@ -63,6 +67,10 @@ pub enum Request {
     /// A checkpoint of the launch's own attempt saying `summary`;
     /// implementer launches only.
     Checkpoint { summary: String },
+    /// The submission of the launch's own attempt, for the candidate it
+    /// published: `submission` holds its summary, acceptance evidence and
+    /// handoff. Implementer launches only.
+    Submit { submission: Map<String, Value> },
 }
 
 impl Request {
@@ -76,7 +84,13 @@ impl Request {
         match self {
             Self::Task {} => "task",
             Self::Checkpoint { .. } => "checkpoint",
+            Self::Submit { .. } => "submit",
         }
+    }
+
+    /// Whether the request changes something, which a reviewer may not.
+    pub fn changes(&self) -> bool {
+        !matches!(self, Self::Task {})
     }
 }
 
@@ -126,6 +140,10 @@ pub enum Refusal {
     CoordinatorRefused,
     /// The coordinator could not be asked, or its answer not read.
     CoordinatorUnavailable,
+    /// The host can read no candidate the launch published: it has no
+    /// clone, or its ref on the remote is missing, unreadable or not
+    /// built on the clone's commit.
+    NoCandidate,
 }
 
 impl Refusal {
@@ -139,6 +157,7 @@ impl Refusal {
             Self::NoCredential => "no_credential",
             Self::CoordinatorRefused => "coordinator_refused",
             Self::CoordinatorUnavailable => "coordinator_unavailable",
+            Self::NoCandidate => "no_candidate",
         }
     }
 
@@ -152,6 +171,7 @@ impl Refusal {
             Self::NoCredential => "the host holds no coordinator credential for this role",
             Self::CoordinatorRefused => "the coordinator refused the call",
             Self::CoordinatorUnavailable => "the coordinator could not be asked",
+            Self::NoCandidate => "the host found no candidate this launch published on its base",
         }
     }
 }
@@ -202,6 +222,9 @@ pub struct LiveLaunch {
     pub session: String,
     /// The launch's attempt, as its last claim or renewal described it.
     pub lease: Lease,
+    /// The commit the launch's clone was made at; `None` for a launch
+    /// with no clone, which can submit nothing.
+    pub base: Option<String>,
 }
 
 /// The launches a supervisor's loop holds attempts for now.
@@ -269,6 +292,10 @@ pub struct Judge {
     live: Arc<dyn LiveLaunches>,
     implementer: Option<RoleAccess>,
     reviewer: Option<RoleAccess>,
+    /// How published candidates are read, and the workstation the
+    /// launches' sessions are connected from; without them no submission
+    /// is recorded.
+    candidates: Option<(Arc<dyn Candidates>, String)>,
 }
 
 impl Judge {
@@ -280,7 +307,48 @@ impl Judge {
             live,
             implementer: None,
             reviewer: None,
+            candidates: None,
         }
+    }
+
+    /// This judge, recording submissions of candidates read through
+    /// `candidates`, for sessions connected from `workstation`.
+    pub fn with_candidates(mut self, candidates: Arc<dyn Candidates>, workstation: &str) -> Self {
+        self.candidates = Some((candidates, workstation.to_owned()));
+        self
+    }
+
+    /// Records the submission of `launch`, which `live` describes, for
+    /// the candidate the remote holds at the launch's own ref.
+    fn submit(
+        &self,
+        access: &RoleAccess,
+        (launch, live): (&str, &LiveLaunch),
+        submission: &Map<String, Value>,
+    ) -> Answer {
+        let Some(evidence) = submit::evidence(submission) else {
+            return Answer::refused(Refusal::BadRequest);
+        };
+        let (Some(base), Some((candidates, workstation))) = (&live.base, &self.candidates) else {
+            return Answer::refused(Refusal::NoCandidate);
+        };
+        let reference = submit::candidate_ref(&live.task, launch);
+        let published = match candidates.published(&reference, base) {
+            Ok(published) => published,
+            Err(error) => {
+                eprintln!("agentc-supervisor launch calls: read {reference}: {error:#}");
+                return Answer::refused(Refusal::NoCandidate);
+            }
+        };
+        let (project, workstation) = (self.project.as_str(), workstation.as_str());
+        let submitter = Submitter {
+            project,
+            workstation,
+            access,
+            launch,
+            live,
+        };
+        submitter.submit(evidence, (&reference, &published, base))
     }
 
     /// This judge, making `role`'s calls through `access`.
@@ -346,6 +414,9 @@ impl Answerer for Judge {
         match &forward.request {
             Request::Task {} => self.read_task(access, &live),
             Request::Checkpoint { summary } => self.checkpoint(access, &live, summary),
+            Request::Submit { submission } => {
+                self.submit(access, (&forward.launch, &live), submission)
+            }
         }
     }
 }
@@ -363,8 +434,7 @@ pub fn gate(held: Option<Role>, forward: &Forward) -> Option<Refusal> {
     if role != forward.role {
         return Some(Refusal::WrongRole);
     }
-    let changes = matches!(forward.request, Request::Checkpoint { .. });
-    (changes && role == Role::Reviewer).then_some(Refusal::ReadOnly)
+    (forward.request.changes() && role == Role::Reviewer).then_some(Refusal::ReadOnly)
 }
 
 /// Whether `summary` is a checkpoint summary the host passes on: 1 to
@@ -515,6 +585,8 @@ fn logged(forward: Option<&Forward>, answer: Answer) -> Answer {
     eprintln!("{line}");
     answer
 }
+
+pub mod submit;
 
 #[cfg(test)]
 mod tests;

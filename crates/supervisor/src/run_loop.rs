@@ -55,6 +55,9 @@ use uuid::Uuid;
 
 /// The implementer role contract; `render_prompt` fills its placeholders.
 pub const IMPLEMENTER_CONTRACT: &str = include_str!("../contracts/implementer.md");
+/// The contract of an implementer launch on a Windows host, which holds
+/// no coordinator credential and works through the host.
+pub const WINDOWS_IMPLEMENTER_CONTRACT: &str = include_str!("../contracts/implementer-windows.md");
 /// Repository files copied into the prompt as delimited data.
 pub const INSTRUCTION_FILES: [&str; 2] = ["AGENTS.md", "CONTRIBUTING.md"];
 /// The marker `launch` writes in `$RUN` before spawning the harness.
@@ -224,6 +227,11 @@ pub trait Driver {
     /// The repository's instruction files (name, text) at the cloned
     /// revision, read from a source the role cannot change.
     fn instructions(&mut self, launch: &Launch) -> Vec<(String, String)>;
+    /// The contract an implementer launch's prompt is rendered from: the
+    /// Linux one unless the host's launches work differently.
+    fn contract(&self) -> &'static str {
+        IMPLEMENTER_CONTRACT
+    }
     /// Writes the rendered prompt into `$RUN`, readable by the role.
     fn install_prompt(&mut self, launch: &Launch, prompt: &str) -> Result<()>;
     /// Claims the task in the launch's own coordinator session.
@@ -642,7 +650,8 @@ fn prepare_claimed(driver: &mut impl Driver, launch: &Launch, lease: &Lease) -> 
     driver
         .register(launch, lease)
         .context("register the checkout")?;
-    let prompt = render_prompt(launch, lease, &driver.instructions(launch));
+    let files = driver.instructions(launch);
+    let prompt = render_contract(driver.contract(), launch, lease, &files);
     driver.install_prompt(launch, &prompt).context("prompt")
 }
 
@@ -729,8 +738,20 @@ pub fn remove_finished(driver: &mut impl Driver, launch: &Launch) -> Result<bool
 /// the data are defused, whatever their case, so the data cannot end its
 /// own block.
 pub fn render_prompt(launch: &Launch, lease: &Lease, files: &[(String, String)]) -> String {
+    render_contract(IMPLEMENTER_CONTRACT, launch, lease, files)
+}
+
+/// As [`render_prompt`], from the contract text `contract`: a host whose
+/// launches work differently has a contract of its own
+/// ([`Driver::contract`]).
+pub fn render_contract(
+    contract: &str,
+    launch: &Launch,
+    lease: &Lease,
+    files: &[(String, String)],
+) -> String {
     let s = &launch.suggestion;
-    let mut prompt = IMPLEMENTER_CONTRACT
+    let mut prompt = contract
         .replace("{{project}}", &launch.project)
         .replace("{{attempt}}", &lease.attempt)
         .replace("{{generation}}", &lease.generation.to_string())

@@ -25,6 +25,10 @@
 //! a count ([`Quiet`]), not at every look.
 use super::Planner;
 use super::broker::{Role, checked_digests, credential_digest};
+use super::candidate::CandidateSpec;
+use super::followed::Followed;
+use super::launch_clone::At;
+use super::launcher::Staged;
 use super::pipe_client::Client;
 use super::process::Command;
 use crate::host_runtime::{
@@ -37,8 +41,13 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use uuid::Uuid;
+
+/// How long the host waits for a runner to make a launch's clone.
+pub const CLONE_PATIENCE: Duration = Duration::from_secs(300);
+/// How long the host waits between two questions about a clone.
+const CLONE_TICK: Duration = Duration::from_millis(250);
 
 /// One request to the runner and its answer. An error means the exchange
 /// failed and the request's outcome is unknown.
@@ -114,6 +123,12 @@ pub struct RemoteHost<P: Planner, L: Link> {
     /// The processor time each launch had used, by the runner's last
     /// answer that said; forgotten with the launch's cleanup.
     cpu_ms: BTreeMap<Uuid, u64>,
+    /// What has been read of each harness launch's output; a cell for the
+    /// same reason as `link`, and forgotten with the launch's cleanup.
+    outputs: RefCell<BTreeMap<Uuid, Followed>>,
+    /// The commit each launch's clone was made at; forgotten with the
+    /// launch's cleanup.
+    bases: BTreeMap<Uuid, String>,
 }
 
 impl<P: Planner, L: Link> RemoteHost<P, L> {
@@ -127,6 +142,46 @@ impl<P: Planner, L: Link> RemoteHost<P, L> {
             quiet: RefCell::new(Quiet::default()),
             exceeded: BTreeMap::new(),
             cpu_ms: BTreeMap::new(),
+            outputs: RefCell::default(),
+            bases: BTreeMap::new(),
+        }
+    }
+
+    /// Has the runner make `launch`'s clone, when its planner names a
+    /// branch, and waits up to [`CLONE_PATIENCE`] for it. A clone that
+    /// fails takes the prepared launch with it.
+    fn make_clone(&mut self, launch: &Launch) -> Result<()> {
+        let Some(at) = self.planner.clone_at(launch) else {
+            return Ok(());
+        };
+        let cloned = self.cloned(launch, &at);
+        if cloned.is_err() {
+            let mut request = Self::about("cleanup", launch);
+            request["remove_directories"] = json!(true);
+            let _ = self.call(request);
+        }
+        self.bases
+            .insert(launch.session_id, cloned.context("clone the repository")?);
+        Ok(())
+    }
+
+    /// Asks for the clone at `at` and then how it goes until it is made,
+    /// answering the commit it was made at.
+    fn cloned(&mut self, launch: &Launch, at: &At) -> Result<String> {
+        let mut request = Self::about("clone", launch);
+        request["at"] = json!(at);
+        self.call(request)?;
+        let asked = Instant::now();
+        loop {
+            let answer = self.call(Self::about("cloned", launch))?;
+            if answer["done"] == true {
+                let base = answer["base"]
+                    .as_str()
+                    .context("the runner named no commit")?;
+                return Ok(base.to_owned());
+            }
+            ensure!(asked.elapsed() < CLONE_PATIENCE, "the clone took too long");
+            std::thread::sleep(CLONE_TICK);
         }
     }
 
@@ -165,6 +220,41 @@ impl<P: Planner, L: Link> RemoteHost<P, L> {
         }
         let reason = answer["error"].as_str().unwrap_or("no reason given");
         bail!("the runner refused {}: {reason}", request["op"])
+    }
+
+    /// Has the runner write each file the planner names for `launch` into
+    /// its control directory. A failure refuses the launch's preparation;
+    /// the caller's cleanup removes what was prepared.
+    fn stage(&mut self, launch: &Launch) -> Result<()> {
+        for (file, text) in self.planner.staged(launch)? {
+            let mut request = Self::about("stage", launch);
+            request["file"] = json!(file);
+            request["text"] = json!(text);
+            self.call(request)?;
+        }
+        Ok(())
+    }
+
+    /// Reads what a harness launch's output has gained since it was last
+    /// read, and says how long the file was when the runner last
+    /// answered: its last known length when the runner cannot be asked or
+    /// refuses now. `None` for a launch that runs no harness.
+    fn follow(&self, launch: &Launch) -> Option<u64> {
+        if !self.planner.harness() {
+            return None;
+        }
+        let (_, command) = self.planner.plan(launch).ok()?;
+        let mut outputs = self.outputs.borrow_mut();
+        let followed = outputs.entry(launch.session_id).or_default();
+        while let Some(request) = followed.request(&command.output) {
+            let more = self
+                .call(request)
+                .is_ok_and(|answer| followed.take(&answer));
+            if !more {
+                break;
+            }
+        }
+        Some(followed.size())
     }
 
     /// The request `op` about `launch`.
@@ -224,6 +314,18 @@ impl<P: Planner, L: Link> RemoteHost<P, L> {
         Ok(digests)
     }
 
+    /// The candidate the planner names for `launch`, which only a
+    /// reviewer's planner may: an implementer has no candidate context, so
+    /// one named for it is a planning mistake and refuses the launch.
+    fn reviewers_candidate(&self, launch: &Launch) -> Result<Option<CandidateSpec>> {
+        let candidate = self.planner.candidate(launch)?;
+        ensure!(
+            candidate.is_none() || self.planner.role() == Role::Reviewer,
+            "only a reviewer launch has a candidate"
+        );
+        Ok(candidate)
+    }
+
     /// Whether the root of a launch the runner holds has been seen to end.
     fn root_exited(&self, id: &str) -> bool {
         let observed = self.call(json!({ "op": "observe", "launch": id, "wait_ms": 0 }));
@@ -234,9 +336,12 @@ impl<P: Planner, L: Link> RemoteHost<P, L> {
 impl<P: Planner, L: Link> HostRuntime for RemoteHost<P, L> {
     /// Has the runner create the launch's profile, directories and desktop,
     /// and says which package, job owner and executable identify it. The
-    /// run loop's launches are implementers, and the runner journals that
-    /// role and the task, which names the launch's candidate ref at the
-    /// publication broker. A [`Launch`] carries no coordinator attempt or
+    /// planner names the role ([`Planner::role`]): the runner journals it
+    /// and the task, which for an implementer names the launch's candidate
+    /// ref at the publication broker, and refuses a role it does not serve.
+    /// A reviewer's planner may name a candidate, which the runner prepares
+    /// with the launch; one named for any other role refuses the launch
+    /// before the runner is asked. A [`Launch`] carries no coordinator attempt or
     /// generation, so none is sent: the supervisor's own authority record
     /// ([`crate::service::authority`]) holds them. The digests of the
     /// coordinator credentials the planner names for the launch go with it
@@ -247,17 +352,23 @@ impl<P: Planner, L: Link> HostRuntime for RemoteHost<P, L> {
     /// this supervisor's launch-calls pipe; while no coordinator loop
     /// serves that pipe, each call is answered `coordinator_unavailable`.
     fn prepare(&mut self, launch: &Launch) -> Result<StartIntent> {
+        self.planner.admit(launch)?;
         let (spec, command) = self.planner.plan(launch)?;
         let digests = self.credential_digests(launch)?;
         let mut request = Self::about("prepare", launch);
         request["spec"] = serde_json::to_value(&spec)?;
-        request["role"] = json!(Role::Implementer);
+        request["role"] = json!(self.planner.role());
         request["task"] = json!(launch.suggestion.task);
         request["coordinator"] = json!(true);
         if !digests.is_empty() {
             request["known_digests"] = json!(digests);
         }
+        if let Some(candidate) = self.reviewers_candidate(launch)? {
+            request["candidate"] = serde_json::to_value(candidate)?;
+        }
         let answer = self.call(request)?;
+        self.stage(launch)?;
+        self.make_clone(launch)?;
         let text = |field: &str| answer[field].as_str().map(str::to_owned);
         let intent = StartIntent {
             boot_id: String::new(),
@@ -268,6 +379,39 @@ impl<P: Planner, L: Link> HostRuntime for RemoteHost<P, L> {
         };
         self.planned.insert(launch.session_id, command);
         Ok(intent)
+    }
+
+    /// Stages `prompt` as the launch's prompt file when its planner runs a
+    /// harness; any other launch reads none.
+    fn stage_prompt(&mut self, launch: &Launch, prompt: &str) -> Result<()> {
+        if !self.planner.harness() {
+            return Ok(());
+        }
+        let mut request = Self::about("stage", launch);
+        request["file"] = json!(Staged::Prompt);
+        request["text"] = json!(prompt);
+        self.call(request).map(|_| ())
+    }
+
+    /// The length of a harness launch's output file, as its runner last
+    /// said; reading it also takes in what the file has gained.
+    fn output_size(&self, launch: &Launch) -> Option<u64> {
+        self.follow(launch)
+    }
+
+    /// A harness launch's output from its first byte, as far as its runner
+    /// has let it be read and up to what is kept ([`Followed`]).
+    fn output(&self, launch: &Launch) -> Option<Vec<u8>> {
+        self.follow(launch)?;
+        let outputs = self.outputs.borrow();
+        outputs
+            .get(&launch.session_id)
+            .map(|read| read.bytes().to_vec())
+    }
+
+    /// The commit the launch's clone was made at, once its runner made it.
+    fn base(&self, launch: &Launch) -> Option<String> {
+        self.bases.get(&launch.session_id).cloned()
     }
 
     /// Asks the runner to start the planned command, once. The command is
@@ -281,6 +425,11 @@ impl<P: Planner, L: Link> HostRuntime for RemoteHost<P, L> {
         request["directory"] = json!(command.directory);
         request["environment"] = json!(command.environment);
         request["output"] = json!(command.output);
+        if self.planner.harness() {
+            // Only named when asked for, so an older runner still reads
+            // every other planner's start.
+            request["provider_credential"] = json!(true);
+        }
         let answer = match self.call(request) {
             Ok(answer) => answer,
             Err(error) => return Err(self.undo_start(launch, error)),
@@ -380,6 +529,8 @@ impl<P: Planner, L: Link> HostRuntime for RemoteHost<P, L> {
         self.planned.remove(&launch.session_id);
         self.exceeded.remove(&launch.session_id);
         self.cpu_ms.remove(&launch.session_id);
+        self.outputs.borrow_mut().remove(&launch.session_id);
+        self.bases.remove(&launch.session_id);
         let op = match self.standing(&id)? {
             Standing::Absent => return Ok(Removed::Nothing),
             Standing::Held { .. } => "cleanup",
@@ -439,6 +590,8 @@ mod tests {
         broken: Vec<&'static str>,
         /// Requests the runner refuses, by `op`.
         refused: Vec<&'static str>,
+        /// The commit `cloned` says the clone was made at.
+        base: &'static str,
     }
 
     /// A link to a shared [`Script`].
@@ -462,8 +615,14 @@ mod tests {
                 "start" => json!({"ok": true, "pid": 4242, "created": 77}),
                 "observe" => json!({"ok": true, "state": script.state, "code": 3_221_225_786_u64}),
                 "terminate" => json!({"ok": true, "quiescent": true}),
+                "cloned" => json!({"ok": true, "done": true, "base": script.base}),
                 "recover" => json!({"ok": true, "launches": script.journal,
                                     "unreadable": script.unreadable}),
+                // What follows the offset in a file of 11 bytes.
+                "read" => {
+                    let from = request["offset"].as_u64().unwrap_or(0) as usize;
+                    json!({"ok": true, "size": 11, "hex": hex::encode(&b"{\"a\":1}\nxyz"[from..])})
+                }
                 _ => json!({"ok": true}),
             })
         }
@@ -557,6 +716,197 @@ mod tests {
         }
         assert_eq!(asked[1]["argv"], json!(["fixture.exe", "run"]));
         assert_eq!(asked[1]["launch"], launch.session_id.to_string());
+    }
+
+    /// [`Fixed`]'s plan as the role `0`, each launch with a candidate when
+    /// `1` says so.
+    struct Sided(Role, bool);
+
+    impl Planner for Sided {
+        fn plan(&self, launch: &Launch) -> Result<(LaunchSpec, Command)> {
+            Fixed.plan(launch)
+        }
+
+        fn role(&self) -> Role {
+            self.0
+        }
+
+        fn candidate(&self, launch: &Launch) -> Result<Option<CandidateSpec>> {
+            let (spec, _) = Fixed.plan(launch)?;
+            let candidate = CandidateSpec {
+                launch: spec,
+                source: "s".into(),
+                shell: "sh.exe".into(),
+                shim: "shim.exe".into(),
+                reviewer_temp: "t".into(),
+                path: vec!["bin".into()],
+            };
+            Ok(self.1.then_some(candidate))
+        }
+    }
+
+    /// What a host planning as `planner` asks at `prepare`, or why it
+    /// asked nothing.
+    fn prepared_as(planner: Sided) -> Result<Vec<Value>> {
+        let fake = Fake::default();
+        let mut host = RemoteHost::new(planner, fake.clone());
+        host.prepare(&launch())?;
+        Ok(fake.0.borrow().asked.clone())
+    }
+
+    #[test]
+    fn a_reviewers_planner_sends_its_role_and_its_candidate_as_the_runner_reads_them() {
+        let asked = prepared_as(Sided(Role::Reviewer, true)).unwrap();
+        assert_eq!(asked[0]["role"], "reviewer");
+        assert_eq!(asked[0]["candidate"]["shell"], "sh.exe");
+        // The runner's own request type takes the whole line, candidate included.
+        let read: super::super::runner::Request = serde_json::from_value(asked[0].clone()).unwrap();
+        assert!(format!("{read:?}").contains("reviewer_temp"), "{read:?}");
+        let bare = prepared_as(Sided(Role::Reviewer, false)).unwrap();
+        assert_eq!(bare[0]["role"], "reviewer");
+        assert!(bare[0].get("candidate").is_none(), "{}", bare[0]);
+    }
+
+    /// [`Fixed`]'s plan with two staged files, refused at admission when
+    /// `0` says so.
+    struct Staging(bool);
+
+    impl Planner for Staging {
+        fn plan(&self, launch: &Launch) -> Result<(LaunchSpec, Command)> {
+            Fixed.plan(launch)
+        }
+
+        fn admit(&self, _launch: &Launch) -> Result<()> {
+            anyhow::ensure!(!self.0, "the build is not recorded");
+            Ok(())
+        }
+
+        fn staged(&self, _launch: &Launch) -> Result<Vec<(Staged, String)>> {
+            let files = [
+                (Staged::RoleSettings, "{}\n"),
+                (Staged::LaunchShell, "#!/bin/sh\n"),
+            ];
+            Ok(files.map(|(file, text)| (file, text.to_owned())).into())
+        }
+    }
+
+    #[test]
+    fn a_planners_files_are_staged_after_the_prepare_as_the_runner_reads_them() {
+        let (fake, launch) = (Fake::default(), launch());
+        let mut host = RemoteHost::new(Staging(false), fake.clone());
+        host.prepare(&launch).unwrap();
+        let asked = fake.0.borrow().asked.clone();
+        let ops: Vec<&str> = asked.iter().map(|r| r["op"].as_str().unwrap()).collect();
+        assert_eq!(ops, ["prepare", "stage", "stage"]);
+        assert_eq!(asked[1]["file"], "role_settings");
+        assert_eq!(asked[2]["file"], "launch_shell");
+        assert_eq!(asked[2]["text"], "#!/bin/sh\n");
+        assert_eq!(asked[2]["launch"], launch.session_id.to_string());
+        for request in &asked[1..] {
+            let read: super::super::runner::Request =
+                serde_json::from_value(request.clone()).unwrap();
+            assert!(format!("{read:?}").starts_with("Stage"), "{read:?}");
+        }
+    }
+
+    /// [`Fixed`]'s plan, said to run a harness.
+    struct Credentialed;
+
+    impl Planner for Credentialed {
+        fn plan(&self, launch: &Launch) -> Result<(LaunchSpec, Command)> {
+            Fixed.plan(launch)
+        }
+
+        fn harness(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn a_harness_launchs_prompt_is_staged_and_its_output_followed_by_its_runner() {
+        let (fake, launch) = (Fake::default(), launch());
+        let mut host = RemoteHost::new(Credentialed, fake.clone());
+        host.stage_prompt(&launch, "do the task\n").unwrap();
+        assert_eq!(host.output_size(&launch), Some(11));
+        assert_eq!(host.output(&launch).unwrap(), b"{\"a\":1}\nxyz");
+        let asked = fake.0.borrow().asked.clone();
+        let staged = (&asked[0]["op"], &asked[0]["file"], &asked[0]["text"]);
+        assert_eq!(
+            staged,
+            (&json!("stage"), &json!("prompt"), &json!("do the task\n"))
+        );
+        let (_, command) = Fixed.plan(&launch).unwrap();
+        let name = command.output.file_name().unwrap().to_str().unwrap();
+        assert_eq!(
+            (&asked[1]["relative"], &asked[1]["offset"]),
+            (&json!(name), &json!(0))
+        );
+        assert_eq!(asked[2]["offset"], 11, "the next read goes on from there");
+        for request in &asked {
+            let read: Result<super::super::runner::Request, _> =
+                serde_json::from_value(request.clone());
+            assert!(read.is_ok(), "the runner does not read {request}");
+        }
+    }
+
+    #[test]
+    fn an_output_that_cannot_be_read_now_keeps_its_last_length_and_goes_with_the_cleanup() {
+        let (fake, launch) = (Fake::default(), launch());
+        let mut host = RemoteHost::new(Credentialed, fake.clone());
+        assert_eq!(host.output_size(&launch), Some(11));
+        fake.0.borrow_mut().broken = vec!["read"];
+        assert_eq!(host.output_size(&launch), Some(11), "the length last seen");
+        assert_eq!(host.output(&launch).unwrap().len(), 11);
+        host.cleanup(&launch).unwrap();
+        assert_eq!(host.output_size(&launch), Some(0), "nothing is held of it");
+    }
+
+    #[test]
+    fn a_fixtures_launch_is_staged_no_prompt_and_has_no_output_to_read() {
+        let ((mut host, fake), launch) = (host(), launch());
+        host.stage_prompt(&launch, "unread").unwrap();
+        assert_eq!(host.output_size(&launch), None);
+        assert!(host.output(&launch).is_none());
+        assert!(fake.0.borrow().asked.is_empty(), "the runner was asked");
+    }
+
+    #[test]
+    fn only_a_planner_that_says_so_asks_for_the_provider_credential_at_the_start() {
+        let (fake, launch) = (Fake::default(), launch());
+        let mut host = RemoteHost::new(Credentialed, fake.clone());
+        host.prepare(&launch).unwrap();
+        host.start(&launch).unwrap();
+        let start = fake.0.borrow().asked[1].clone();
+        assert_eq!(start["provider_credential"], true);
+        let named = start["environment"].as_object().unwrap();
+        assert!(!named.keys().any(|name| name.contains("TOKEN")), "{start}");
+        let ((mut plain, fake), launch) = (self::host(), self::launch());
+        plain.prepare(&launch).unwrap();
+        plain.start(&launch).unwrap();
+        let start = fake.0.borrow().asked[1].clone();
+        assert!(start.get("provider_credential").is_none(), "{start}");
+    }
+
+    #[test]
+    fn a_launch_its_planner_does_not_admit_is_refused_before_the_runner_is_asked() {
+        let fake = Fake::default();
+        let mut host = RemoteHost::new(Staging(true), fake.clone());
+        let refused = host.prepare(&launch()).unwrap_err();
+        assert_eq!(refused.to_string(), "the build is not recorded");
+        assert!(fake.0.borrow().asked.is_empty());
+        assert!(host.start(&launch()).is_err(), "nothing was planned");
+    }
+
+    #[test]
+    fn a_candidate_named_for_an_implementer_refuses_the_launch_before_the_runner_is_asked() {
+        let refused = prepared_as(Sided(Role::Implementer, true)).unwrap_err();
+        assert!(
+            format!("{refused:#}").contains("only a reviewer"),
+            "{refused:#}"
+        );
+        let plain = prepared_as(Sided(Role::Implementer, false)).unwrap();
+        assert_eq!(plain[0]["role"], "implementer");
+        assert!(plain[0].get("candidate").is_none(), "{}", plain[0]);
     }
 
     /// [`Fixed`]'s plan for a launch that is given `0` as its coordinator
@@ -810,6 +1160,101 @@ mod tests {
         // Unknown to the runner: ended, gone, nothing to remove.
         let expected = (Recovery::Ended, Observation::Gone, Some(Removed::Nothing));
         assert_eq!(asker.join().unwrap(), expected);
+    }
+
+    /// A planner whose launches work in a clone of `main`.
+    struct Cloning;
+
+    impl Planner for Cloning {
+        fn plan(&self, launch: &Launch) -> Result<(LaunchSpec, Command)> {
+            Fixed.plan(launch)
+        }
+
+        fn clone_at(&self, _launch: &Launch) -> Option<At> {
+            Some(At::Branch("main".to_owned()))
+        }
+    }
+
+    #[test]
+    fn a_launch_that_works_in_a_clone_is_prepared_with_one_and_knows_its_base() {
+        let (fake, launch) = (Fake::default(), launch());
+        fake.0.borrow_mut().base = "b0b0";
+        let mut host = RemoteHost::new(Cloning, fake.clone());
+        assert_eq!(host.base(&launch), None);
+        host.prepare(&launch).unwrap();
+        assert_eq!(fake.ops(), ["prepare", "clone", "cloned"]);
+        assert_eq!(fake.0.borrow().asked[1]["at"], json!({"branch": "main"}));
+        assert_eq!(host.base(&launch).as_deref(), Some("b0b0"));
+        host.cleanup(&launch).unwrap();
+        assert_eq!(host.base(&launch), None, "the base outlived the launch");
+    }
+
+    #[test]
+    fn a_clone_the_runner_refuses_fails_the_prepare_and_removes_the_launch() {
+        let (fake, launch) = (Fake::default(), launch());
+        fake.0.borrow_mut().refused = vec!["cloned"];
+        let mut host = RemoteHost::new(Cloning, fake.clone());
+        let failed = host.prepare(&launch).unwrap_err();
+        assert!(
+            format!("{failed:#}").contains("clone the repository"),
+            "{failed:#}"
+        );
+        assert_eq!(fake.ops(), ["prepare", "clone", "cloned", "cleanup"]);
+        assert_eq!(host.base(&launch), None);
+    }
+
+    /// A harness planner whose launch writes its output to a given file.
+    struct Logged(std::path::PathBuf);
+
+    impl Planner for Logged {
+        fn plan(&self, launch: &Launch) -> Result<(LaunchSpec, Command)> {
+            let (spec, mut command) = Fixed.plan(launch)?;
+            command.output = self.0.clone();
+            Ok((spec, command))
+        }
+
+        fn harness(&self) -> bool {
+            true
+        }
+    }
+
+    // The real link, pipe, runner and reader: a file longer than one read,
+    // which its writer still holds open and then adds to.
+    #[test]
+    fn a_real_runner_lets_the_runtime_follow_an_output_its_writer_still_holds() {
+        use super::super::followed::CHUNK;
+        use std::io::Write;
+        let me = super::super::token::current_user_sid().unwrap();
+        let name = format!("agentc-test-follow-{}", Uuid::new_v4().simple());
+        let mut pipe = Pipe::create(&name, &me, &me, None).unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let mut runner = Runner::new(state.path()).unwrap();
+        let log = state.path().join("output.log");
+        let mut writer = std::fs::File::create(&log).unwrap();
+        let line = b"{\"type\":\"assistant\"}\n".repeat(CHUNK / 16);
+        writer.write_all(&line).unwrap();
+        let (length, written) = (line.len(), line.clone());
+        let asker = std::thread::spawn(move || {
+            let launch = launch();
+            let host = RemoteHost::new(Logged(log), PipeLink::new(&name, &me));
+            let first = host.output(&launch).unwrap();
+            writer.write_all(b"{\"type\":\"result\"}\n").unwrap();
+            (
+                first,
+                host.output_size(&launch),
+                host.output(&launch).unwrap(),
+            )
+        });
+        serve_one(&mut pipe, &mut runner);
+        let (first, size, all) = asker.join().unwrap();
+        assert!(length > CHUNK, "the file takes more than one read");
+        assert!(
+            first == written,
+            "{} of {length} bytes were read",
+            first.len()
+        );
+        assert_eq!(size, Some(length as u64 + 18));
+        assert!(all.starts_with(&written) && all.ends_with(b"{\"type\":\"result\"}\n"));
     }
 
     #[test]

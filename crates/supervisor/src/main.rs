@@ -148,6 +148,108 @@ enum Commands {
         #[arg(last = true)]
         arguments: Vec<String>,
     },
+    /// On Windows: the shell prefix of a launch that has no candidate, an
+    /// implementer's. It keeps only the command in the harness's one
+    /// argument and runs it under the pinned shell in the launch's clone;
+    /// anything else is refused with status 126 before anything runs.
+    #[cfg(windows)]
+    #[command(hide = true)]
+    WindowsLaunchShell {
+        /// The pinned POSIX shell.
+        #[arg(long)]
+        shell: PathBuf,
+        /// The launch's temp, where the harness keeps its cwd file.
+        #[arg(long)]
+        temp: String,
+        /// The launch's clone, which every command starts in.
+        #[arg(long)]
+        clone: String,
+        /// What the harness passed its prefix.
+        #[arg(last = true)]
+        arguments: Vec<String>,
+    },
+    /// On Windows, run by a runner service outside every launch: clones
+    /// the repository at a branch's newest commit for a harness launch and
+    /// prints that commit.
+    #[cfg(windows)]
+    #[command(hide = true)]
+    WindowsLaunchClone {
+        /// The repository to clone.
+        #[arg(long)]
+        url: String,
+        /// The branch whose newest commit an implementer's clone is made
+        /// at.
+        #[arg(long, conflicts_with = "candidate_ref")]
+        branch: Option<String>,
+        /// The published candidate a reviewer's source tree is made at,
+        /// and the commit it must be.
+        #[arg(long, requires = "candidate_revision")]
+        candidate_ref: Option<String>,
+        #[arg(long, requires = "candidate_ref")]
+        candidate_revision: Option<String>,
+        /// The name and email the clone's commits carry.
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        email: String,
+        /// The directory to make: an implementer's must not exist, a
+        /// reviewer's is empty.
+        #[arg(long)]
+        dest: PathBuf,
+    },
+    /// On Windows, inside a launch: has the host read the launch's task
+    /// (`task`) or record a checkpoint of its attempt (`checkpoint`).
+    #[cfg(windows)]
+    #[command(hide = true)]
+    WindowsLaunchCall {
+        /// `task` or `checkpoint`.
+        op: String,
+        /// What a checkpoint says.
+        #[arg(long)]
+        summary: Option<String>,
+    },
+    /// On Windows, inside an implementer launch: publishes the commit at
+    /// the clone's `HEAD` through the launch's publication pipe and has
+    /// the host record the submission with the evidence file.
+    #[cfg(windows)]
+    #[command(hide = true)]
+    WindowsLaunchSubmit {
+        /// The launch's clone, with the work committed.
+        #[arg(long)]
+        checkout: PathBuf,
+        /// A JSON file: the summary, the acceptance evidence and the
+        /// handoff.
+        #[arg(long)]
+        input: PathBuf,
+    },
+    /// On Windows: a provider harness's bridge to the egress broker, the
+    /// first process of a launch. It listens on the socket file, runs the
+    /// command with that file's path in `ANTHROPIC_UNIX_SOCKET`, carries
+    /// each connection to the one host through the launch's egress pipe
+    /// (`AGENTC_EGRESS_PIPE`) and returns the command's status. It refuses
+    /// with status 126, before the command runs, when it cannot be set up.
+    #[cfg(windows)]
+    #[command(hide = true)]
+    WindowsProviderBridge {
+        /// The socket file to listen on: absolute, at most 107 bytes.
+        #[arg(long)]
+        socket: String,
+        /// The provider host every connection is carried to.
+        #[arg(long, default_value = agentc_supervisor::provider_bridge::PROVIDER_HOST)]
+        host: String,
+        /// How long a connection waits for a free tunnel (default: 60).
+        #[arg(long)]
+        wait_seconds: Option<u64>,
+        /// The file the command reads as its standard input.
+        #[arg(long)]
+        stdin: Option<PathBuf>,
+        /// The directory the command runs in, made if it is not there.
+        #[arg(long)]
+        directory: Option<PathBuf>,
+        /// The harness's command line.
+        #[arg(last = true, required = true)]
+        command: Vec<std::ffi::OsString>,
+    },
     /// On Windows: run one role as a service. `runner` serves launches over
     /// a named pipe to the one configured client (`[windows_service]` in
     /// the configuration), and `runner-reviewer` likewise from
@@ -177,8 +279,9 @@ enum Commands {
 enum HostCommand {
     /// Register the four services, stopped, each under its own virtual
     /// account; make the state tree; write the configuration; and copy the
-    /// push App's key, if one is given, and a coordinator's CLI and
-    /// credentials, if a coordinator is given. Only what differs from an
+    /// push App's key, if one is given, a coordinator's CLI and
+    /// credentials, if a coordinator is given, and each role's provider
+    /// token, if its file is given. Only what differs from an
     /// installed host is changed, so a second run changes nothing. What it
     /// is told is recorded, so a later run needs no arguments.
     Install(Box<InstallArgs>),
@@ -291,6 +394,37 @@ struct InstallArgs {
     no_stand_in: bool,
     #[command(flatten)]
     coordinator: CoordinatorArgs,
+    #[command(flatten)]
+    provider: ProviderTokenArgs,
+}
+
+/// What `windows-host install` can be told about the roles' provider
+/// tokens. Each is on its own: a host may enroll one role only, with or
+/// without a coordinator, on the first install or a later one.
+#[cfg(windows)]
+#[derive(Args)]
+struct ProviderTokenArgs {
+    /// The file holding the implementer's long-lived Claude token (`claude
+    /// setup-token`). It is copied, never moved or shown, to a directory
+    /// only the implementer runner's account can read.
+    #[arg(long)]
+    implementer_provider_token_source: Option<String>,
+    /// The file holding the reviewer's long-lived Claude token (`claude
+    /// setup-token`). It is copied, never moved or shown, to a directory
+    /// only the reviewer runner's account can read.
+    #[arg(long)]
+    reviewer_provider_token_source: Option<String>,
+}
+
+#[cfg(windows)]
+impl ProviderTokenArgs {
+    /// What this run's provider token arguments change.
+    fn overrides(&self) -> agentc_supervisor::windows_installer::provider_token::Overrides {
+        agentc_supervisor::windows_installer::provider_token::Overrides {
+            implementer_source: self.implementer_provider_token_source.clone(),
+            reviewer_source: self.reviewer_provider_token_source.clone(),
+        }
+    }
 }
 
 /// What `windows-host install` can be told about a coordinator project as
@@ -372,6 +506,7 @@ impl InstallArgs {
             start: self.start.map(start),
             stand_in_fixture: self.stand_in_fixture.clone().or(off),
             coordinator: self.coordinator.overrides(),
+            provider: self.provider.overrides(),
         }
     }
 }
@@ -500,6 +635,31 @@ fn run(cli: Cli) -> Result<ExitCode> {
         std::process::exit(status as i32);
     }
     #[cfg(windows)]
+    if let Some(status) = windows_launch_shell(&cli.command) {
+        // Needs no configuration: the planner fixed it all.
+        std::process::exit(status as i32);
+    }
+    #[cfg(windows)]
+    if let Some(status) = windows_launch_clone(&cli.command) {
+        // Needs no configuration: the runner named it all.
+        std::process::exit(status);
+    }
+    #[cfg(windows)]
+    if let Some(status) = windows_launch_call(&cli.command) {
+        // Needs no configuration: the runner named the pipe.
+        std::process::exit(status);
+    }
+    #[cfg(windows)]
+    if let Some(status) = windows_launch_submit(&cli.command) {
+        // Needs no configuration: the runner named both pipes.
+        std::process::exit(status as i32);
+    }
+    #[cfg(windows)]
+    if let Some(status) = windows_provider_bridge(&cli.command) {
+        // Needs no configuration: the runner and the planner fixed it all.
+        std::process::exit(status as i32);
+    }
+    #[cfg(windows)]
     if let Commands::WindowsHost { command } = &cli.command {
         // The installer writes the configuration; it does not read one first.
         return windows_host(command);
@@ -551,14 +711,26 @@ fn run(cli: Cli) -> Result<ExitCode> {
             unreachable!("dispatched before loading config")
         }
         #[cfg(windows)]
+        Commands::WindowsProviderBridge { .. }
+        | Commands::WindowsLaunchShell { .. }
+        | Commands::WindowsLaunchClone { .. }
+        | Commands::WindowsLaunchCall { .. }
+        | Commands::WindowsLaunchSubmit { .. } => {
+            unreachable!("dispatched before loading config")
+        }
+        #[cfg(windows)]
         Commands::WindowsService { role } => {
             use agentc_supervisor::host_runtime::windows::{
-                broker_service, runner_service, supervisor_service,
+                broker_service, harness_launches, runner_service, supervisor_service,
             };
             match role {
-                ServiceRole::Runner => runner_service::run(config.windows_service.clone())?,
+                ServiceRole::Runner => {
+                    let clones = harness_launches::clone_settings(&config);
+                    runner_service::run(config.windows_service.clone(), clones)?
+                }
                 ServiceRole::RunnerReviewer => {
-                    runner_service::run(config.windows_reviewer_service.clone())?
+                    let clones = harness_launches::clone_settings(&config);
+                    runner_service::run(config.windows_reviewer_service.clone(), clones)?
                 }
                 ServiceRole::Supervisor => supervisor_service::run(config)?,
                 ServiceRole::Egress => broker_service::run_egress(config)?,
@@ -730,6 +902,9 @@ fn windows_candidate_shell(command: &Commands) -> Option<u32> {
     else {
         return None;
     };
+    // A harness's shell hands this program its streams only in the C
+    // runtime's start-up table; without them the command's output is lost.
+    agentc_supervisor::host_runtime::windows::crt_streams::adopt();
     let wait = wait_seconds.map_or(BUSY_WAIT, std::time::Duration::from_secs);
     let shim = Shim {
         pipe: pipe.clone(),
@@ -738,6 +913,165 @@ fn windows_candidate_shell(command: &Commands) -> Option<u32> {
         wait,
     };
     Some(run(&shim, arguments))
+}
+
+/// Runs an implementer launch's shell prefix when `command` is that
+/// subcommand and returns the status for the harness; `None` for every
+/// other subcommand.
+#[cfg(windows)]
+fn windows_launch_shell(command: &Commands) -> Option<u32> {
+    use agentc_supervisor::host_runtime::windows::launch_shell::{Local, run};
+    let Commands::WindowsLaunchShell {
+        shell,
+        temp,
+        clone,
+        arguments,
+    } = command
+    else {
+        return None;
+    };
+    agentc_supervisor::host_runtime::windows::crt_streams::adopt();
+    let local = Local {
+        shell: shell.clone(),
+        temp: temp.clone(),
+        clone: clone.clone(),
+    };
+    Some(run(&local, arguments))
+}
+
+/// Makes a launch's clone when `command` is that subcommand, printing the
+/// commit it was made at, and returns its status; `None` for every other
+/// subcommand.
+#[cfg(windows)]
+fn windows_launch_clone(command: &Commands) -> Option<i32> {
+    use agentc_supervisor::host_runtime::windows::launch_clone::{At, Origin, Wanted, run};
+    let Commands::WindowsLaunchClone {
+        url,
+        branch,
+        candidate_ref,
+        candidate_revision,
+        name,
+        email,
+        dest,
+    } = command
+    else {
+        return None;
+    };
+    let origin = Origin {
+        url: url.clone(),
+        name: name.clone(),
+        email: email.clone(),
+    };
+    let at = match (branch, candidate_ref, candidate_revision) {
+        (Some(branch), _, _) => At::Branch(branch.clone()),
+        (None, Some(reference), Some(revision)) => At::Candidate {
+            reference: reference.clone(),
+            revision: revision.clone(),
+        },
+        _ => {
+            eprintln!("agentc-supervisor: no clone was made: name a branch or a candidate");
+            return Some(1);
+        }
+    };
+    let wanted = Wanted {
+        origin,
+        at,
+        dest: dest.clone(),
+    };
+    Some(match run(&wanted) {
+        Ok(base) => {
+            println!("{base}");
+            0
+        }
+        Err(error) => {
+            eprintln!("agentc-supervisor: no clone was made: {error:#}");
+            1
+        }
+    })
+}
+
+/// Makes a launch's coordinator call when `command` is that subcommand,
+/// printing the host's answer, and returns its status; `None` for every
+/// other subcommand.
+#[cfg(windows)]
+fn windows_launch_call(command: &Commands) -> Option<i32> {
+    use agentc_supervisor::host_runtime::windows::launch_call::{Call, run};
+    let Commands::WindowsLaunchCall { op, summary } = command else {
+        return None;
+    };
+    // As for the hand-in: the harness's shell hands over its streams in
+    // the C runtime's start-up table only.
+    agentc_supervisor::host_runtime::windows::crt_streams::adopt();
+    let said = Call::named(op, summary.as_deref()).and_then(|call| run(&call));
+    Some(match said {
+        Ok(said) => {
+            println!("{said}");
+            0
+        }
+        Err(error) => {
+            eprintln!("agentc-supervisor: {error:#}");
+            1
+        }
+    })
+}
+
+/// Runs an implementer launch's hand-in when `command` is that subcommand
+/// and returns its status, 0 once the host recorded the submission;
+/// `None` for every other subcommand.
+#[cfg(windows)]
+fn windows_launch_submit(command: &Commands) -> Option<u32> {
+    use agentc_supervisor::host_runtime::windows::launch_submit::{Submit, run};
+    let Commands::WindowsLaunchSubmit { checkout, input } = command else {
+        return None;
+    };
+    // The harness's shell hands this program its streams only in the C
+    // runtime's start-up table; without them nothing it prints arrives.
+    agentc_supervisor::host_runtime::windows::crt_streams::adopt();
+    let submit = Submit {
+        checkout: checkout.clone(),
+        input: input.clone(),
+    };
+    Some(match run(&submit) {
+        Ok(said) => {
+            println!("{said}");
+            0
+        }
+        Err(error) => {
+            eprintln!("agentc-supervisor: nothing was submitted: {error:#}");
+            1
+        }
+    })
+}
+
+/// Runs the provider bridge when `command` is that subcommand and returns
+/// the status of the command behind it; `None` for every other subcommand.
+/// The egress pipe comes from the variable the runner set, never from an
+/// argument, and a launch that was given none is refused.
+#[cfg(windows)]
+fn windows_provider_bridge(command: &Commands) -> Option<u32> {
+    use agentc_supervisor::host_runtime::windows::provider_bridge::{
+        BUSY_WAIT, Bridge, PIPE_VARIABLE, run,
+    };
+    let Commands::WindowsProviderBridge {
+        socket,
+        host,
+        wait_seconds,
+        stdin,
+        directory,
+        command,
+    } = command
+    else {
+        return None;
+    };
+    let bridge = Bridge {
+        stdin: stdin.clone(),
+        directory: directory.clone(),
+        socket: socket.clone(),
+        pipe: std::env::var(PIPE_VARIABLE).unwrap_or_default(),
+        host: host.clone(),
+        wait: wait_seconds.map_or(BUSY_WAIT, std::time::Duration::from_secs),
+    };
+    Some(run(&bridge, command))
 }
 
 /// Judges a stand-in ledger. An empty or missing ledger is an error, not
@@ -844,12 +1178,12 @@ fn report_costs(_config: &config::Config, _path: Option<&std::path::Path>) -> Re
 
 #[cfg(all(test, windows))]
 mod tests {
-    use super::{Cli, Commands, HostCommand};
+    use super::{Cli, Commands, HostCommand, InstallArgs};
     use agentc_supervisor::windows_installer::coordinator::Overrides;
     use clap::Parser;
 
-    /// The coordinator overrides `windows-host install` parses from `args`.
-    fn coordinator(args: &[&str]) -> Result<Overrides, clap::Error> {
+    /// What `windows-host install` parses from `args`.
+    fn install(args: &[&str]) -> Result<Box<InstallArgs>, clap::Error> {
         let argv = ["agentc-supervisor", "windows-host", "install"];
         let cli = Cli::try_parse_from(argv.iter().chain(args))?;
         let Commands::WindowsHost {
@@ -858,7 +1192,38 @@ mod tests {
         else {
             panic!("not an install");
         };
-        Ok(install.coordinator.overrides())
+        Ok(install)
+    }
+
+    /// The coordinator overrides `windows-host install` parses from `args`.
+    fn coordinator(args: &[&str]) -> Result<Overrides, clap::Error> {
+        Ok(install(args)?.coordinator.overrides())
+    }
+
+    #[test]
+    fn install_parses_each_provider_token_flag_alone_and_beside_no_coordinator() {
+        let none = install(&[]).unwrap().overrides().provider;
+        assert_eq!(none, Default::default());
+        let implementer = ["--implementer-provider-token-source", r"C:\imp-token"];
+        let given = install(&implementer).unwrap().overrides().provider;
+        assert_eq!(given.implementer_source.as_deref(), Some(r"C:\imp-token"));
+        assert_eq!(given.reviewer_source, None);
+        let reviewer = ["--reviewer-provider-token-source", r"C:\rev-token"];
+        let given = install(&reviewer).unwrap().overrides().provider;
+        assert_eq!(given.reviewer_source.as_deref(), Some(r"C:\rev-token"));
+        assert_eq!(given.implementer_source, None);
+        let off = [&implementer[..], &reviewer[..], &["--no-coordinator"]].concat();
+        let given = install(&off).unwrap().overrides();
+        assert!(given.coordinator.off);
+        assert_eq!(
+            given.provider.implementer_source.as_deref(),
+            Some(r"C:\imp-token")
+        );
+        assert_eq!(
+            given.provider.reviewer_source.as_deref(),
+            Some(r"C:\rev-token")
+        );
+        assert!(install(&["--implementer-provider-token-source"]).is_err());
     }
 
     #[test]

@@ -16,6 +16,9 @@ use uuid::Uuid;
 
 /// The reviewer role contract; [`render_prompt`] fills its placeholders.
 pub const REVIEWER_CONTRACT: &str = include_str!("../../contracts/reviewer.md");
+/// The contract of a reviewer launch on a Windows host, whose commands run
+/// in a candidate boundary and which is staged no artifacts.
+pub const WINDOWS_REVIEWER_CONTRACT: &str = include_str!("../../contracts/reviewer-windows.md");
 /// The independence every supervised review has (plan §2.3, decision U5): a
 /// separate reviewer account in a fresh launch, context and session.
 pub const INDEPENDENCE: &str = "distinct_launch";
@@ -128,7 +131,7 @@ impl Strikes {
     }
 
     /// Counts one more failure for `submission`, or clears it on success.
-    fn record(&mut self, submission: &str, failed: bool) {
+    pub(crate) fn record(&mut self, submission: &str, failed: bool) {
         if failed {
             *self.0.entry(submission.to_owned()).or_default() += 1;
         } else {
@@ -424,23 +427,37 @@ pub fn render_prompt(
     manifest: &std::path::Path,
     files: &[(String, String)],
 ) -> String {
+    let manifest = manifest.display().to_string();
+    let contract = REVIEWER_CONTRACT.replace("{{manifest}}", &manifest);
+    let mut prompt = render_contract(&contract, project, review, claim);
+    prompt.push_str(&super::instruction_blocks(files));
+    prompt
+}
+
+/// A reviewer prompt from the contract text `contract`: the review filled
+/// in, then the submission as JSON data whose `<` are escaped. A host
+/// whose launches work differently has a contract of its own.
+pub fn render_contract(
+    contract: &str,
+    project: &str,
+    review: &Review,
+    claim: &ReviewClaim,
+) -> String {
     let revision = |name: &str| claim.submission[name].as_str().unwrap_or("HEAD").to_owned();
-    let mut prompt = REVIEWER_CONTRACT
+    let mut prompt = contract
         .replace("{{project}}", project)
         .replace(
             "{{task_title}}",
             &super::defuse(&review.title.replace(['\n', '\r'], " ")),
         )
         .replace("{{base}}", &revision("base_revision"))
-        .replace("{{candidate}}", &revision("candidate_revision"))
-        .replace("{{manifest}}", &manifest.display().to_string());
+        .replace("{{candidate}}", &revision("candidate_revision"));
     let data =
         serde_json::json!({"acceptance_criteria": claim.criteria, "submission": claim.submission});
     let data = serde_json::to_string_pretty(&data)
         .unwrap_or_default()
         .replace('<', "\\u003c");
     prompt.push_str(&format!("\n<review-data>\n{data}\n</review-data>\n"));
-    prompt.push_str(&super::instruction_blocks(files));
     prompt
 }
 

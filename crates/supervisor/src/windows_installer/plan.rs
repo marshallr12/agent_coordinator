@@ -18,7 +18,8 @@ use std::fmt;
 pub enum Action {
     /// Make a directory with its access list.
     CreateDirectory { path: String },
-    /// Replace the access list of a directory, the key or a credential.
+    /// Replace the access list of a directory, the key, a credential or a
+    /// provider token.
     SetAccessList { path: String },
     /// Copy the binary into the program directory.
     InstallBinary,
@@ -35,6 +36,12 @@ pub enum Action {
     /// Copy the reviewer's coordinator credential from this run's reviewer
     /// credential file.
     InstallReviewerCredential,
+    /// Copy the implementer's provider token from this run's implementer
+    /// token file.
+    InstallImplementerProviderToken,
+    /// Copy the reviewer's provider token from this run's reviewer token
+    /// file.
+    InstallReviewerProviderToken,
     /// Copy the coordinator CLI from this run's CLI file.
     InstallCli,
     /// Put the launch network policy into the filter engine, whole, in
@@ -111,6 +118,16 @@ pub enum Refusal {
     /// A reviewer credential is wanted, none is installed and no file was
     /// given.
     NoReviewerCredentialSource(String),
+    /// This run's implementer provider token file cannot be used.
+    ImplementerProviderTokenSource(String),
+    /// An implementer provider token is wanted, none is installed and no
+    /// file was given.
+    NoImplementerProviderTokenSource(String),
+    /// This run's reviewer provider token file cannot be used.
+    ReviewerProviderTokenSource(String),
+    /// A reviewer provider token is wanted, none is installed and no file
+    /// was given.
+    NoReviewerProviderTokenSource(String),
     /// This run's coordinator CLI file cannot be used.
     CliSource(String),
     /// The installed coordinator CLI is not the one the manifest records,
@@ -169,6 +186,18 @@ impl fmt::Display for Refusal {
                 "no reviewer credential is installed at {path} and no \
                  --reviewer-credential-source was given"
             ),
+            Self::ImplementerProviderTokenSource(reason) => {
+                write!(f, "{}", unusable_token("implementer", reason))
+            }
+            Self::NoImplementerProviderTokenSource(path) => {
+                write!(f, "{}", missing_token("implementer", path))
+            }
+            Self::ReviewerProviderTokenSource(reason) => {
+                write!(f, "{}", unusable_token("reviewer", reason))
+            }
+            Self::NoReviewerProviderTokenSource(path) => {
+                write!(f, "{}", missing_token("reviewer", path))
+            }
             Self::CliSource(reason) => {
                 write!(f, "the coordinator CLI file cannot be used: {reason}")
             }
@@ -205,6 +234,21 @@ impl fmt::Display for Refusal {
             ),
         }
     }
+}
+
+/// The sentence for a provider token file of the role `role` that cannot
+/// be used for `reason`, which names a path and never the token.
+fn unusable_token(role: &str, reason: &str) -> String {
+    format!("the {role} provider token file cannot be used: {reason}")
+}
+
+/// The sentence for a wanted provider token of the role `role` that is not
+/// installed at `path` while this run was given no file for it.
+fn missing_token(role: &str, path: &str) -> String {
+    format!(
+        "no {role} provider token is installed at {path} and no \
+         --{role}-provider-token-source was given"
+    )
 }
 
 /// The changes that make `observed` the `desired` host, or why nothing
@@ -286,8 +330,8 @@ pub(super) fn directory_refusal(
     }
 }
 
-/// A secret file the model wants, the key or a credential, if it wants
-/// one, and what this run's file for it is like.
+/// A secret file the model wants, the key, a credential or a provider
+/// token, if it wants one, and what this run's file for it is like.
 type Secret<'a> = (Option<&'a KeySpec>, &'a KeySource);
 
 /// What one kind of secret file is called in the plan: the change that
@@ -325,10 +369,48 @@ static REVIEWER_CREDENTIAL: SecretKind = SecretKind {
     what: "reviewer credential",
 };
 
+/// The implementer's provider token's.
+static IMPLEMENTER_PROVIDER_TOKEN: SecretKind = SecretKind {
+    missing: Refusal::NoImplementerProviderTokenSource,
+    unusable: Refusal::ImplementerProviderTokenSource,
+    install: Action::InstallImplementerProviderToken,
+    what: "implementer provider token",
+};
+/// The reviewer's provider token's.
+static REVIEWER_PROVIDER_TOKEN: SecretKind = SecretKind {
+    missing: Refusal::NoReviewerProviderTokenSource,
+    unusable: Refusal::ReviewerProviderTokenSource,
+    install: Action::InstallReviewerProviderToken,
+    what: "reviewer provider token",
+};
+
 /// Each secret file the model may want, in the order it is planned: the
-/// key, the implementer's credential and the reviewer's, each with what
-/// this run's file for it is like and what it is called.
+/// key, the two coordinator credentials and the two provider tokens, each
+/// with what this run's file for it is like and what it is called.
 fn secret_kinds<'a>(
+    desired: &'a Desired,
+    observed: &'a Observed,
+) -> Vec<(Secret<'a>, &'static SecretKind)> {
+    let mut kinds = owner_kinds(desired, observed).to_vec();
+    kinds.extend(provider_token_kinds(desired, observed));
+    kinds
+}
+
+/// The two provider tokens, the implementer's and then the reviewer's.
+fn provider_token_kinds<'a>(
+    desired: &'a Desired,
+    observed: &'a Observed,
+) -> [(Secret<'a>, &'static SecretKind); 2] {
+    let implementer = desired.implementer_provider_token.as_ref();
+    let reviewer = desired.reviewer_provider_token.as_ref();
+    let seen = &observed.implementer_provider_token_source;
+    let implementer = ((implementer, seen), &IMPLEMENTER_PROVIDER_TOKEN);
+    let seen = &observed.reviewer_provider_token_source;
+    [implementer, ((reviewer, seen), &REVIEWER_PROVIDER_TOKEN)]
+}
+
+/// The key, the implementer's coordinator credential and the reviewer's.
+fn owner_kinds<'a>(
     desired: &'a Desired,
     observed: &'a Observed,
 ) -> [(Secret<'a>, &'static SecretKind); 3] {
@@ -459,8 +541,8 @@ fn files(desired: &Desired, observed: &Observed, changes: &mut Vec<Change>) {
     }
 }
 
-/// The key's changes, then the implementer's credential's, then the
-/// reviewer's.
+/// The key's changes, then the implementer's credential's, the reviewer's
+/// and each provider token's.
 fn secrets(desired: &Desired, observed: &Observed, changes: &mut Vec<Change>) {
     for (found, kind) in secret_kinds(desired, observed) {
         secret(found, observed, kind, changes);

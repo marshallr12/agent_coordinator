@@ -58,7 +58,9 @@ depends on distinct eligible principals and the live project policy.
 No service offers remote arbitrary command execution. Work is selected through
 the existing authenticated coordinator workflow. A local runner accepts only a
 validated launch manifest from its supervisor service identity. Provider
-enrollment stays a separate interactive setup operation outside worker state.
+enrollment stays a separate interactive setup operation outside worker state;
+since [step 8d](#step-8d-the-provider-harness-driver-2026-12-12) the token it
+yields is copied by the installer into state only its role's runner reads.
 
 ## Target and support matrix
 
@@ -73,9 +75,9 @@ covered by this prototype. A different build needs the same acceptance gates.
 | --- | --- | --- |
 | Python | Native CPython 3.14, stdlib ctypes probe driver | Experiment driver only |
 | Rust/Cargo | Rust 1.99.1, MSVC tools 14.51.36231 and Windows SDK 10.0.26100.0; offline, locked, isolated caches | **Demonstrated** in the prototype: the fixture crate builds and its tests pass inside both candidate boundaries. No worker profile is admitted and the workspace itself is untested |
-| Git | Native pinned Git, no hooks, disabled direct push | Not yet exercised in a Windows launch |
-| Claude reviewer | Native pinned release with all command paths examined | Unsupported for a host; **one contained run passed**. Phase 5 [observed the command paths](#native-claude-code-command-paths-2026-11-14) of 2.1.325 uncontained. Its Bash tool runs Git Bash, which [does not start in an AppContainer](#git-bash-does-not-start-in-an-appcontainer-2026-11-14); a pinned busybox-w32 shell [does](#a-posix-shell-that-starts-in-an-appcontainer-2026-11-16). On 2026-11-17 build 2.1.326 ran [inside a less-privileged reviewer launch](#native-claude-code-in-a-contained-reviewer-launch-2026-11-17), and its one Bash command went through the prefix and the shim into the candidate. The capability record admits only 2.1.326 by SHA-256, with only routed tools and a ready candidate runner, but no Windows driver calls it, so no product launch uses it. Provider network, credentials and the harness's own hash check are not product paths yet |
-| Claude implementer | Native pinned release with all command paths examined | Unsupported. Its Bash tool needs the same shell; no implementer launch has run |
+| Git | Native pinned Git, no hooks, disabled direct push | Unpinned. Since [step 8d](#step-8d-the-provider-harness-driver-2026-12-12) an owner-supplied native Git (2.56.1 in the tests) commits and bundles inside a launch whose directories are below a drive-root directory it may read the attributes of, and the runner clones with it. Pinning, a mirror and the hardened clone are step 8g |
+| Claude reviewer | Native pinned release with all command paths examined | Unsupported for a host; **one contained run passed**. Phase 5 [observed the command paths](#native-claude-code-command-paths-2026-11-14) of 2.1.325 uncontained. Its Bash tool runs Git Bash, which [does not start in an AppContainer](#git-bash-does-not-start-in-an-appcontainer-2026-11-14); a pinned busybox-w32 shell [does](#a-posix-shell-that-starts-in-an-appcontainer-2026-11-16). On 2026-11-17 build 2.1.326 ran [inside a less-privileged reviewer launch](#native-claude-code-in-a-contained-reviewer-launch-2026-11-17), and its one Bash command went through the prefix and the shim into the candidate. The capability record admits only 2.1.326 by SHA-256, with only routed tools and a ready candidate runner, but no Windows driver calls it, so no product launch uses it. Provider network, credentials and the harness's own hash check are not product paths yet. [Step 8d](#step-8d-the-provider-harness-driver-2026-12-12) built the driver: natively, with a fake provider and a synthetic token, a reviewer launch a real runner prepared completed a conversation through the bridge and its candidate reached nothing of the credential the harness held. Off by default; no installed run and no real credential |
+| Claude implementer | Native pinned release with all command paths examined | Unsupported. Its Bash tool needs the same shell. Since [step 8d](#step-8d-the-provider-harness-driver-2026-12-12) build 2.1.326 has run natively as a planned implementer behind the bridge against a fake provider, in `bypassPermissions` with the role's deny rules. Off by default; no installed run and no real credential |
 | Codex implementer/reviewer | Native pinned release with all command paths examined | Unsupported; no Windows interception evidence |
 | Browser, MCP and auxiliary tools | Individually pinned and brokered | Unsupported until alternate execution paths are tested |
 
@@ -3029,6 +3031,242 @@ policy, a provider harness's own helper processes (step 8d), and which
 registry key process creation needs. The step 7d rows that name step 8f stay *In part* for the
 reasons that step gives other than the process bound.
 
+#### Step 8d: the provider harness driver (2026-12-12)
+
+Task `f050f4ac-8466-4082-bd05-99fea545bcb9`, on MiniAir. It builds what
+lets a coordinator's launches on Windows run native Claude Code in place of
+the fixture command, as an implementer and as a reviewer. **Nothing in this
+section ran on installed services, and no real provider credential was
+used**: every observation is a native test or a development run as the
+owner, with the recorded build 2.1.326, the repository's fake Messages API
+and a synthetic token. The driver is off unless
+`[windows_supervisor.harness] enabled = true`, which the installer never
+writes, so an installed host behaves as before.
+
+**The owner's decisions** (2026-12-11 and 2026-12-12):
+
+1. *The provider route* is a bridge inside the launch, below. No launch is
+   given a network capability and the egress broker's contract is
+   unchanged.
+2. *Credentials*: the fake provider and synthetic tokens until an
+   owner-attended run; the owner enrolls a real provider token only for
+   such a run.
+3. *Git*: minimal and unpinned. The owner supplies a native Git in the tool
+   directory; pinning, an immutable mirror and the hardened clone of
+   `check_git` stay with step 8g.
+4. *An implementer's permission mode* is `bypassPermissions` with the
+   role's deny rules; a reviewer's stays `dontAsk`. This differs from
+   Linux, for the reason given under the planner.
+5. *The installed run*, when the owner allows one, sets an implementer
+   launch with `registryRead` against the launch network policy as a plain
+   round, with no round that edits the policy.
+
+**The provider route.** The recorded build sends its API requests to an
+`AF_UNIX` socket file when `ANTHROPIC_UNIX_SOCKET` names one (a named pipe
+path is opened and closed with no byte sent). The variable is not in the
+harness's documentation; it is tied to the pinned build, and only API
+requests take it. A launch's first process is therefore
+`agentc-supervisor windows-provider-bridge` (`provider_bridge.rs`,
+`host_runtime/windows/provider_bridge.rs`): it listens on `p.sock` in the
+launch's working directory, starts the harness with the variable set, and
+for each connection opens one session of the launch's egress pipe, sends
+`CONNECT api.anthropic.com:443` and carries bytes both ways after a 200.
+With no pipe, a pipe that is not a local pipe path, a socket path that is
+not absolute or is longer than 107 bytes, or no bind, it exits 126 before
+the harness runs; a 403 or a lost broker ends the connection with nothing
+carried. A less-privileged launch with `registryRead` alone can bind,
+listen and connect on such a socket; with no capability Winsock does not
+start (`tests/windows_unix_socket.rs`).
+
+**The planner and admission** (`host_runtime/windows/harness.rs`). One
+planner serves both roles. A launch is less privileged with `registryRead`
+alone. Its command is the bridge around `claude.exe -p --safe-mode
+--setting-sources user --permission-prompts none --strict-mcp-config
+--output-format stream-json --verbose`, the role's permission mode, the
+role settings and `--tools` (an implementer: Read, Edit, Write, Glob, Grep
+and Bash; a reviewer: Read, Glob, Grep and Bash). Its environment is built
+whole and holds no credential. Role settings, the prompt and an
+implementer's shell prefix are control files the runner writes (`stage`
+requests); the launch can read and not change them. Before a launch is
+prepared, admission hashes the tool directory: `claude.exe` against the
+capability record, `sh.exe` and `bash.exe` against the recorded shell and
+`agentc-supervisor.exe` against the running program. `capability::decide`
+now also refuses a Windows implementer of an unknown or unrecorded build, a
+Codex harness, and a tool outside the role's list.
+
+Three findings shaped it:
+
+- The pinned busybox shell cannot run the harness's Bash command form
+  itself, so an implementer has a prefix too (`windows-launch-shell`): it
+  keeps only the command of the recorded form and runs it in the clone
+  without `CLAUDE_CODE_OAUTH_TOKEN` and `ANTHROPIC_API_KEY`.
+- busybox hands a child its streams only in the C runtime's start-up
+  table, so a Rust child saw a console and its output was lost. Both
+  prefixes adopt the table. The step 5f record's shim output arrived only
+  because that test's shell wrote to a file.
+- Under `dontAsk` the build, inside a launch, denies every Bash command
+  that writes a file whatever the allow list says; outside a launch the
+  same settings allow it. The cause was not found. Under
+  `bypassPermissions` the command runs and the role's deny rules still
+  refuse `git push` and `git config`, also inside a compound command.
+  Hence decision 4.
+
+**The provider credential.** A role's token is the one `claude setup-token`
+prints. The installer copies it to `<state root>\runner-<role>\provider\claude-token`
+(`--implementer-provider-token-source`, `--reviewer-provider-token-source`),
+readable by that role's runner account, the system and administrators. A
+start request may carry `provider_credential: true`; the runner then reads
+the file by handle and adds `CLAUDE_CODE_OAUTH_TOKEN` to the started
+process's environment only. The supervisor never holds the token and the
+journal records only the command's first argument. A request that asks for
+the credential and names either provider variable itself is refused, and
+with no usable token nothing starts (`tests/windows_runner.rs`, synthetic
+token). The threat model's sentence that enrollment stays outside worker
+state is narrowed accordingly: the *enrollment* is still the owner's
+interactive act elsewhere, and its result is now host state only one
+runner reads.
+
+**The launch root.** Git reads the attributes of every directory above its
+repository and fails at the first it may not read; a launch can read those
+of nothing below `C:\ProgramData` or `C:\Users`. With either provider token
+enrolled the installer therefore makes `<prefix>-launches` at the root of
+the state tree's drive (`C:\agentc-launches`, the default of the harness
+table's `launch_root`): both runners may modify it, and every
+less-privileged package may read the attributes of the root alone, not of
+anything below. `uninstall` removes it and, as `install` does, refuses a
+link, a file or a foreign-owned directory there. Shown in the installer's
+in-memory tests only: no test installs with a provider token, so the entry
+as real Windows writes and reads it back is not checked, and whether
+`uninstall` can remove launch directories a runner made there is not known.
+A host with another prefix or state drive must set `launch_root` by hand.
+
+**Work and hand-in.** The runner, not the launch, clones the project's
+repository at a full commit id into the launch's clone
+(`windows-launch-clone`, a child process of the runner). An implementer's
+prompt (`contracts/implementer-windows.md`) names two hidden subcommands in
+the tool directory: `windows-launch-call`, for the task and a checkpoint
+through the coordinator pipe, and `windows-launch-submit`, which checks the
+tree is clean, sends a bundle of its commits to the publication pipe and
+then asks the host to submit. The launch gives only its summary, evidence
+and handoff. The host takes the attempt and generation from its lease, the
+ref `refs/agent-coordinator/candidates/<task>/<launch>` from the launch's
+identity, and the commit and tree from the remote, which it fetches and
+checks to be built on the clone's base. A reviewer's runner checks the
+published candidate out in the candidate's source tree without the host's
+Git settings, filters or hooks; the Windows review driver
+(`HostReviewer`) claims with the reviewer credential, names the candidate
+for the launch, runs it at the reviewer runner, reads the verdict from its
+output and posts it, and refuses a submission whose candidate ref is not
+under `refs/agent-coordinator/candidates` before any claim.
+
+`tests/windows_publication.rs`
+(`a_launch_hands_in_the_commit_it_made_in_its_runners_clone`) drives this
+natively with a local remote and a recording CLI: a clone by the
+subcommand, a commit and a bundle in a real launch, the submission through
+the coordinator pipe to the judge, and a second contained launch that reads
+the checked-out candidate with Git and is refused writes to the tree and to
+`.git\config`. No coordinator service, provider or installed service is in
+it.
+
+**The candidate and the harness's credential** (criterion 3). The probe
+fixture gained the mode `credential-reach`. It reads a list of targets and
+reports, without a byte of any credential, which named variables its
+process has, which files, directories, registry keys, pipes and sockets it
+opens, which processes it can open to ask about, for their memory and for
+their handles, what the environment of each opened process holds (names
+and value lengths), and what its own handle table holds. The test
+`a_reviewers_candidate_reaches_nothing_of_the_harnesss_provider_credential`
+(`tests/windows_provider_bridge.rs`) has a real runner prepare a reviewer
+launch with its candidate, enrolls a synthetic token in the runner's
+state, and starts the recorded build with `provider_credential: true`, the
+path an installed host uses. The same probe with the same targets then
+runs twice in that one launch: where the harness's own commands run, which
+is the positive control, and in the candidate.
+
+| | Where the harness's commands run (control) | In the candidate |
+|---|---|---|
+| Package | The reviewer's | Its own, a different SID |
+| `CLAUDE_CODE_OAUTH_TOKEN` in the probe's own environment | Unset: the build keeps it from its commands | Unset; the environment is the runner's nine variables and the shell's |
+| Processes opened by a sweep of every process id | Eight to ask about, seven of them also for memory and for handles: `claude.exe`, the bridge, shells and console hosts | Three, in all three ways: its own two shells and their console host. None of the control's |
+| The token in an opened process | Set, at the token's length (27), in `claude.exe`, in the bridge and in one console host | In none |
+| The launch's control file, its work, configuration and control directories, its registry storage key, the bridge's socket, the egress pipe | Each opens | Each refused: error 5, the socket 10013 |
+| The enrolled token's file and the runner's state | Refused, error 5 | Refused, error 5 |
+| Handles to another process | None | None |
+| Disk files held open | The launch's output, the source tree, the harness's task output, the prefix | Its call's log and script, the source tree |
+
+Every file of the launch but the enrolled token was read by the test and
+none holds the token; the launch's output does not hold it either. The
+`ANTHROPIC_API_KEY` row is the same as the token's with *unset* throughout.
+
+What that table does not show. It is one run in an elevated session of the
+owner's account, not a runner service's account. The handle rows count
+every handle by kind and name the disk files; the non-disk file handles
+(four in the candidate) are counted and not identified. The registry row is
+the package's own storage key: nothing of the credential is in the
+registry, and a candidate carries `registryRead`, so it can read whatever
+the capability's lists allow in the machine hive and the account's. The
+candidate cannot reach the provider either, which is by design: it has no
+egress pipe and is refused the reviewer's. The real credential was not
+used, so the criterion's own words are not met yet; the mode reports
+lengths only, so the same rows can be taken with a real token.
+
+**Tools and hooks.** The build's first event lists what it was offered. A
+reviewer: Bash, Glob, Grep, Read and `StructuredOutput`, which the planner
+did not name and the build adds itself in this mode; what it can do was not
+examined beyond its name. An implementer's list has no PowerShell tool
+either. For hooks,
+`settings_planted_for_a_reviewers_harness_run_no_hook` plants `SessionStart`
+and `PreToolUse` hooks in the source tree's `.claude\settings.json`, where
+a candidate could put them, and in the harness's own configuration
+directory. Planned as the loop plans it, the build reports no hook event
+and no marker file is left. The same launch without `--safe-mode` and with
+the project's settings read is the control: the build starts both
+`SessionStart` hooks, so the settings are ones it would run. Even then each
+hook's command goes through the shell prefix to the candidate's shim, which
+refuses it as not of the recorded form, and nothing runs. Hooks were
+observed for the reviewer only.
+
+**Refusals before a launch** (criterion 4), in unit tests and in the native
+bridge tests: a tool directory whose harness, shell or program hash is not
+the recorded one, an unrecorded or unknown build, a Codex harness, a tool
+outside the role's list, a candidate named for another role, a reviewer
+launch for which no candidate was named, a launch root too long for the
+socket path, a start with no enrolled token or one that names a provider
+variable, a launch given no egress pipe (126, the harness never runs) and a
+host the broker refuses (nothing carried). The supervisor service refuses
+to start with the harness on unless `[windows_publication] remote` is the
+project's repository. Not shown on installed services.
+
+**Differences from a Linux launch**, each open:
+
+- The implementer's permission mode (decision 4).
+- Git is the owner's, checked by hash at admission and not pinned by the
+  repository; no mirror; private repositories are unsupported, since the
+  host fetches anonymously.
+- The provider token's digest is not among a launch's known digests, so the
+  publication broker's secret scan would not refuse a candidate that
+  commits it. No installer argument clears an enrolled token.
+- A review has no artifact staging, no instruction files in its prompt and
+  no cost recording, so the reviewer's daily cap never trips; a reviewer
+  launch left by a stopped supervisor is not recovered; a launch's output
+  is followed to its first 64 MiB.
+- A submission sends the current task and policy revisions, as a Linux
+  launch does, where the server pins those of the claim.
+
+**Status against the task's criteria.**
+
+| Criterion | State | Shown | Left |
+|---|---|---|---|
+| 1. A real reviewer launch on installed services | Not demonstrated | Natively: the recorded build as a reviewer prepared by a real runner, its Bash command in the candidate, against the fake provider | Any installed run; the real provider; the review driver against the service (the reviewer credential's grants, the candidate ref the judge expects) |
+| 2. A real implementer launch publishes only through the publication broker | Not demonstrated | Natively: the recorded build as an implementer behind the bridge; a launch's commit bundled, published and submitted through the pipes with a local remote | Any installed run; the harness itself committing and submitting; the launch against the network policy |
+| 3. The candidate is refused the real provider credential, with a positive control; no PowerShell tool, no hooks | In part | The table above and the hooks test, with a synthetic token, natively | The same rows on installed services with the real credential; hooks for an implementer |
+| 4. Unadmitted builds, a broken broker and unsupported harnesses or roles are refused before launch | In part | The refusals listed above, natively | The same on installed services |
+| 5. Tests, the Linux gate and the documentation checks on the exact candidate | Recorded with the submission | | |
+
+An installed run needs the owner's go-ahead and a real provider token, and
+is the owner's to make or attend. A run that was skipped, a Linux result
+and an owner's run are not counted here as passes of anything above.
+
 ## Local broker contracts
 
 Named pipes are local-only, reject remote clients, and have an explicit DACL.
@@ -3688,8 +3926,8 @@ only proposed.
 | `check_writes`, `check_seeds` | Partial. The host directory, the tool directory and every other launch's directory are denied (`host.file_*`, `host.dir_*`, `host.tool_write`, `peer.*.file_*`). Role state and seeds are untested |
 | `check_codex_sandbox`, `check_claude_sandbox` | Partial. Own writes work; host and cross-launch files, processes, pipes, events and the interactive window station are denied. **The owner's registry is denied only to a launch running as a separate account**: `host.registry_environment_open` fails when the launch runs as the owner and passed in the role-account run |
 | `check_egress` | Partial. Direct TCP over IPv4 and IPv6, loopback, the local network, UDP and DNS are denied to a token with no network capability, and the authorized pipe route works. With the firewall profiles disabled the refusals held in the [launcher's role-account run](#role-account-run-through-the-launcher-2026-11-09). Since [step 6b](#phase-6-steps) an allowlist egress broker serves each launch over its pipe: an allowed CONNECT is tunnelled, and another host, another port, a request that is not a CONNECT and a malformed one get 403 with nothing contacted, while a direct connection from the launch to the broker's own destination fails. The broker runs as the owner in that test. In [step 6d](#step-6d-the-brokers-as-services-2026-11-20) the installed service `agentc-egress`, under its own virtual account, answered a launch's CONNECT to github.com:443 with 200 and another host with 403, while the launch's direct TCP to a public address and its name resolution failed. No WFP policy exists, and a stopped firewall service is untested |
-| `check_claude_launch`, `check_relay_probe`, shell execution | Partial. Native Claude Code 2.1.326 ran in a less-privileged reviewer launch, and its Bash command went through the prefix and the shim into the candidate ([step 5f](#native-claude-code-in-a-contained-reviewer-launch-2026-11-17)). The network and the credential were given for that one owner-attended run, and no harness has run through the egress broker. The candidate runner's readiness check refuses a broken runner (step 5e). With an egress broker configured, the runner refuses to start a launch the broker does not admit or whose broker is missing (step 6b) |
-| `check_claude_token`, `check_candidate_token`, reviewer isolation | Partial. A synthetic credential file is denied, and implementer and reviewer packages cannot reach each other. In step 5e a synthetic credential in the reviewer's environment, files, inherited handle and registry was out of its candidate's reach, and so were the reviewer's process, its pipe, another launch and the runner. Whether the candidate can reach the real credential the harness held in step 5f was not probed |
+| `check_claude_launch`, `check_relay_probe`, shell execution | Partial. Native Claude Code 2.1.326 ran in a less-privileged reviewer launch, and its Bash command went through the prefix and the shim into the candidate ([step 5f](#native-claude-code-in-a-contained-reviewer-launch-2026-11-17)). The network and the credential were given for that one owner-attended run, and no harness has run through the egress broker. The candidate runner's readiness check refuses a broken runner (step 5e). With an egress broker configured, the runner refuses to start a launch the broker does not admit or whose broker is missing (step 6b). In [step 8d](#step-8d-the-provider-harness-driver-2026-12-12) the build ran natively as a planned reviewer and as a planned implementer through the provider bridge and a test egress broker against a fake provider; a launch with no egress pipe exits before its harness runs |
+| `check_claude_token`, `check_candidate_token`, reviewer isolation | Partial. A synthetic credential file is denied, and implementer and reviewer packages cannot reach each other. In step 5e a synthetic credential in the reviewer's environment, files, inherited handle and registry was out of its candidate's reach, and so were the reviewer's process, its pipe, another launch and the runner. Whether the candidate can reach the real credential the harness held in step 5f was not probed. [Step 8d](#step-8d-the-provider-harness-driver-2026-12-12) probed a synthetic token injected the way an installed runner injects the real one: a control found it in the harness's process, and the candidate reached none of it by environment, files, registry, handles or process access. The real credential on installed services is still not probed |
 | `check_push_kill`, `check_push_launch`, `check_live_helper` | Partial. A per-launch pipe admits only its package, a foreign launch is denied, and the broker takes identity from the client token. Since [step 6c](#phase-6-steps) a publication broker publishes only an implementer launch's own candidate ref, refuses a reviewer launch, a wrong tree and a launch without current coordinator authority (asked of the supervisor before each push), and a closed launch's pipe is gone. In [step 6d](#step-6d-the-brokers-as-services-2026-11-20) the broker ran as the service `agentc-publication` under its own virtual account and published a held implementer launch's candidate to the real remote under that launch's own ref, with a token minted for that push and revoked after it. The refusals above were shown with the broker running as the owner; the installed service was asked only for the accepted push. A closed launch's repository stays in the broker's work directory, and no crash sweep exists |
 | `check_push_key`, `check_attention_token` | Partial. The synthetic credential stand-in is denied to every launch. In [step 6d](#step-6d-the-brokers-as-services-2026-11-20) the real push App key sat in a directory whose access list names the publication service's account (read), the system and administrators: the publication service read it and signed with it, the egress service's account was refused it at start (error 5), and three less-privileged launches, named implementer, reviewer and candidate but otherwise alike, were each refused it (error 5). Those launches ran as the owner with no positive control; the role accounts of phase 4 and a real candidate launch were not probed, and there is no attention token on Windows |
 | `check_apparmor_bwrap`, group/tool access | Partial. The launcher refuses a launch whose token or job is not what it asked for, and the Task Scheduler refuses the less-privileged token. Acquiring a service or elevated token is untested |

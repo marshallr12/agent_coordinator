@@ -10,7 +10,8 @@
 //! changes; [`install`] applies them one at a time, each decided on a fresh
 //! observation and each journaled. The Windows [`Host`] is
 //! `host_runtime::windows::installer`. [`coordinator`] adds a coordinator
-//! project's CLI, credential and directories (phase 8, step 8a).
+//! project's CLI, credential and directories (phase 8, step 8a), and
+//! [`provider_token`] each role's provider token (step 8d).
 //!
 //! The installer never runs a program it is given, never prints the bytes
 //! of a key or a credential (no value here holds any), and never follows a
@@ -26,6 +27,7 @@ pub mod model;
 pub mod network_policy;
 pub mod observed;
 pub mod plan;
+pub mod provider_token;
 pub mod release;
 pub mod service_sid;
 pub mod uninstall;
@@ -39,6 +41,8 @@ mod tests;
 mod tests_coordinator;
 #[cfg(test)]
 mod tests_network_policy;
+#[cfg(test)]
+mod tests_provider_token;
 #[cfg(test)]
 mod tests_update;
 

@@ -4,7 +4,7 @@
 //! was only checked earlier. [`status`] observes and changes nothing.
 use super::coordinator;
 use super::journal::{Journal, Stage};
-use super::model::{Desired, Inputs, KeySpec, Layout, Overrides, ServiceSpec};
+use super::model::{Desired, Inputs, KeySpec, Layout, Overrides, Role, ServiceSpec};
 use super::network_policy::{Keys, Spec, State};
 use super::observed::{KeySource, Observed, PathState, ProfileState, ServiceState};
 use super::plan::{self, Action, Change, Refusal};
@@ -24,9 +24,9 @@ pub trait Host {
     fn sha256(&self, path: &str) -> Result<Option<String>>;
     /// How the service called `name` is registered, when it is.
     fn service(&self, name: &str) -> Result<Option<ServiceState>>;
-    /// Whether the secret file `source`, a key or a coordinator credential,
-    /// can be used, and whether the one at `installed` already holds the
-    /// same bytes.
+    /// Whether the secret file `source`, a key, a coordinator credential or
+    /// a provider token, can be used, and whether the one at `installed`
+    /// already holds the same bytes.
     fn key_source(&self, source: &str, installed: Option<&str>) -> KeySource;
     /// What the filter engine holds of the launch network policy `spec`,
     /// its objects' access lists included.
@@ -212,8 +212,9 @@ fn observe_files(host: &dyn Host, desired: &Desired, seen: &mut Observed) -> Res
     observe_secrets(host, desired, seen)
 }
 
-/// Reads the state of the key, the implementer's credential and the
-/// reviewer's, each only from its own directory when that may be used.
+/// Reads the state of the key, the implementer's credential, the
+/// reviewer's and the two provider tokens, each only from its own directory
+/// when that may be used.
 fn observe_secrets(host: &dyn Host, desired: &Desired, seen: &mut Observed) -> Result<()> {
     let layout = &desired.layout;
     let (key, credential) = (desired.key.as_ref(), desired.credential.as_ref());
@@ -223,6 +224,22 @@ fn observe_secrets(host: &dyn Host, desired: &Desired, seen: &mut Observed) -> R
     let reviewer = desired.reviewer_credential.as_ref();
     let directory = layout.reviewer_coordinator_dir();
     seen.reviewer_credential_source = observe_secret(host, desired, seen, reviewer, &directory)?;
+    observe_provider_tokens(host, desired, seen)
+}
+
+/// Reads the state of the implementer's provider token and the reviewer's,
+/// each only from its runner's provider directory when that may be used.
+fn observe_provider_tokens(host: &dyn Host, desired: &Desired, seen: &mut Observed) -> Result<()> {
+    let token = |role| {
+        let directory = desired.layout.provider_dir(role);
+        (desired.provider_token(role), directory)
+    };
+    let (spec, directory) = token(Role::Runner);
+    let source = observe_secret(host, desired, seen, spec, &directory)?;
+    seen.implementer_provider_token_source = source;
+    let (spec, directory) = token(Role::ReviewerRunner);
+    let source = observe_secret(host, desired, seen, spec, &directory)?;
+    seen.reviewer_provider_token_source = source;
     Ok(())
 }
 
@@ -307,6 +324,7 @@ pub fn install_from(
         sources.reviewer_credential_source.clone(),
         sources.cli_source.clone(),
     );
+    let desired = desired.with_provider_sources(&overrides.provider);
     install(host, &desired, journal)
 }
 

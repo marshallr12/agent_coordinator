@@ -19,6 +19,7 @@ use super::authority::{ACTIVE, Authority, Held};
 use super::caps::{Caps, QuietHours};
 use super::coordinator::CoordinatorSettings;
 use super::coordinator::launch_calls::{self, Callers, Live, LiveLaunch};
+use super::harness_settings::HarnessSettings;
 use super::lifecycle::Signal;
 use super::pipe_policy::{checked_sid, pipe_path};
 use super::probe::ProbeSettings;
@@ -26,13 +27,17 @@ use super::stand_in::{StandIn, StandInSettings};
 use crate::host_runtime::HostRuntime;
 use crate::profile::{Harness, Role};
 use crate::run_loop::lease::Lease;
+use crate::run_loop::review::ReviewDriver;
 use crate::run_loop::{Driver, Launch};
 use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
+use uuid::Uuid;
 
 /// Why a Windows supervisor without a stand-in claims nothing.
 pub const NO_HARNESS: &str = "no provider harness is supported on Windows; \
@@ -79,6 +84,9 @@ pub struct SupervisorSettings {
     /// Work from a coordinator project; off by default. Never on together
     /// with the stand-in.
     pub coordinator: CoordinatorSettings,
+    /// Whether a coordinator's launches run the provider harness, and
+    /// where its parts are; off by default. Only with a coordinator.
+    pub harness: HarnessSettings,
     /// The role probe of step 8b, run once instead of taking work; off by
     /// default. Never on together with the stand-in or a coordinator.
     pub probe: ProbeSettings,
@@ -104,6 +112,7 @@ impl Default for SupervisorSettings {
             launch_calls_pipe: launch_calls::DEFAULT_PIPE.into(),
             stand_in: StandInSettings::default(),
             coordinator: CoordinatorSettings::default(),
+            harness: HarnessSettings::default(),
             probe: ProbeSettings::default(),
             caps: Caps::default(),
             quiet_hours: QuietHours::default(),
@@ -179,9 +188,14 @@ impl SupervisorSettings {
             "windows_supervisor.stand_in and windows_supervisor.coordinator are both enabled; \
              a supervisor takes its work from one of them"
         );
+        ensure!(
+            !self.harness.enabled || self.coordinator.enabled,
+            "windows_supervisor.harness is enabled without windows_supervisor.coordinator;              only a coordinator's launches run the harness"
+        );
         self.validate_probe()?;
         self.stand_in.validate()?;
-        self.coordinator.validate()
+        self.harness.validate()?;
+        self.coordinator.validate(self.harness.enabled)
     }
 
     /// Refuses a probe that would share the service with another source of
@@ -370,6 +384,11 @@ pub struct LoopDriver<H: HostRuntime, W: Work, P: Pace> {
     /// The admission refusal last recorded, so the ledger gets one line
     /// when the reason changes and not one per poll.
     refused: Option<String>,
+    /// The length of each held launch's output when it was last seen to
+    /// change, and when that was; forgotten with the launch.
+    written: RefCell<BTreeMap<Uuid, (u64, i64)>>,
+    /// The host's reviewer side; `None` on a host that reviews nothing.
+    reviewer: Option<Box<dyn ReviewDriver>>,
 }
 
 impl<H: HostRuntime, W: Work, P: Pace> LoopDriver<H, W, P> {
@@ -386,6 +405,8 @@ impl<H: HostRuntime, W: Work, P: Pace> LoopDriver<H, W, P> {
             caps: Caps::default(),
             quiet_hours: QuietHours::default(),
             refused: None,
+            written: RefCell::default(),
+            reviewer: None,
         }
     }
 
@@ -423,6 +444,13 @@ impl<H: HostRuntime, W: Work, P: Pace> LoopDriver<H, W, P> {
         self
     }
 
+    /// This driver, taking reviews through `reviewer` before each poll for
+    /// a task, when the loop's settings say it reviews.
+    pub fn with_reviewer(mut self, reviewer: Box<dyn ReviewDriver>) -> Self {
+        self.reviewer = Some(reviewer);
+        self
+    }
+
     /// This driver, recording in `live` each launch, its session and its
     /// lease from its claim until just before its release. Every launch
     /// of the loop is an implementer's.
@@ -440,6 +468,7 @@ impl<H: HostRuntime, W: Work, P: Pace> LoopDriver<H, W, P> {
                 task: launch.suggestion.task.clone(),
                 session: id.clone(),
                 lease: lease.clone(),
+                base: self.host.base(launch),
             };
             live.hold(&id, held);
         }
@@ -452,6 +481,7 @@ impl<H: HostRuntime, W: Work, P: Pace> LoopDriver<H, W, P> {
     /// called for it.
     fn forget(&self, launch: &Launch) {
         let id = launch.session_id.to_string();
+        self.written.borrow_mut().remove(&launch.session_id);
         if let Some(authority) = &self.authority {
             authority.forget(&id);
         }
@@ -498,9 +528,24 @@ impl<H: HostRuntime, W: Work, P: Pace> Driver for LoopDriver<H, W, P> {
         Vec::new()
     }
 
-    /// No harness reads a prompt.
-    fn install_prompt(&mut self, _launch: &Launch, _prompt: &str) -> Result<()> {
-        Ok(())
+    /// The reviewer side the service was built with, if any.
+    fn reviewer(&mut self) -> Option<&mut dyn ReviewDriver> {
+        match &mut self.reviewer {
+            Some(reviewer) => Some(reviewer.as_mut()),
+            None => None,
+        }
+    }
+
+    /// A launch on this host holds no coordinator credential and hands
+    /// its work in through the host, so it reads the Windows contract.
+    fn contract(&self) -> &'static str {
+        crate::run_loop::WINDOWS_IMPLEMENTER_CONTRACT
+    }
+
+    /// The host places the prompt, when the launch's harness reads one:
+    /// the supervisor cannot write a launch's files itself.
+    fn install_prompt(&mut self, launch: &Launch, prompt: &str) -> Result<()> {
+        self.host.stage_prompt(launch, prompt)
     }
 
     /// Claims, and holds the launch's attempt for the broker's questions.
@@ -515,10 +560,21 @@ impl<H: HostRuntime, W: Work, P: Pace> Driver for LoopDriver<H, W, P> {
         Ok(())
     }
 
-    /// No harness writes events, so a launch counts as active while it
-    /// runs; `[run] budget_minutes` still bounds it.
-    fn last_event_ms(&self, _launch: &Launch) -> Option<i64> {
-        Some(self.pace.now_ms())
+    /// When the launch's harness last wrote, as far as the host can say:
+    /// when its output was last seen longer than before. A launch whose
+    /// output the host does not read (a fixture's) counts as active while
+    /// it runs; `[run] budget_minutes` still bounds it.
+    fn last_event_ms(&self, launch: &Launch) -> Option<i64> {
+        let now = self.pace.now_ms();
+        let Some(size) = self.host.output_size(launch) else {
+            return Some(now);
+        };
+        let mut written = self.written.borrow_mut();
+        let seen = written.entry(launch.session_id).or_insert((size, now));
+        if seen.0 != size {
+            *seen = (size, now);
+        }
+        Some(seen.1)
     }
 
     /// Renews, holding the attempt as the renewal describes it.
@@ -579,10 +635,10 @@ impl<H: HostRuntime, W: Work, P: Pace> Driver for LoopDriver<H, W, P> {
         self.work.available(self.pace.now_ms())
     }
 
-    /// A launch on this host leaves no event stream on the supervisor's
-    /// side.
-    fn events(&self, _launch: &Launch) -> Option<Vec<u8>> {
-        None
+    /// A harness launch's event stream, read by the host from where the
+    /// launch's output is kept; a fixture's launch has none.
+    fn events(&self, launch: &Launch) -> Option<Vec<u8>> {
+        self.host.output(launch)
     }
 
     fn stderr(&self, _launch: &Launch) -> Option<Vec<u8>> {
@@ -630,6 +686,9 @@ mod tests {
         cleaned: u32,
         /// The resource bounds every launch is said to have run into.
         exceeded: Vec<String>,
+        /// How long each launch's output is said to be; a launch that is
+        /// not named has none the host reads.
+        outputs: Rc<RefCell<BTreeMap<Uuid, u64>>>,
     }
 
     impl Scripted {
@@ -640,6 +699,7 @@ mod tests {
                 recovery: Recovery::Ended,
                 cleaned: 0,
                 exceeded: Vec::new(),
+                outputs: Rc::default(),
             }
         }
     }
@@ -685,6 +745,10 @@ mod tests {
         fn cleanup(&mut self, _launch: &Launch) -> Result<Removed> {
             self.cleaned += 1;
             Ok(Removed::Launch)
+        }
+
+        fn output_size(&self, launch: &Launch) -> Option<u64> {
+            self.outputs.borrow().get(&launch.session_id).copied()
         }
     }
 
@@ -1271,6 +1335,46 @@ mod tests {
         let released = events(dir.path(), "release");
         let summary = released[0]["summary"].as_str().unwrap();
         assert!(summary.contains("the budget is spent"), "{summary}");
+    }
+
+    #[test]
+    fn each_launch_is_idle_since_its_own_output_last_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, now) = (Scripted::new(Behaviour::Runs), Rc::new(Cell::new(1_000)));
+        let (outputs, signal) = (host.outputs.clone(), Arc::new(Signal::default()));
+        let pace = Virtual {
+            now: now.clone(),
+            stop_after: None,
+            waits: 0,
+            signal: signal.clone(),
+            stopping_waits: Rc::default(),
+        };
+        let work = StandIn::new(&dir.path().join("queue"), ledger(dir.path()));
+        let driver = LoopDriver::new(host, work, pace, signal);
+        let plan = |task: &str| {
+            let suggestion = crate::run_loop::Suggestion {
+                task: task.into(),
+                revision: 1,
+                title: String::new(),
+            };
+            Launch::plan(&Config::default(), "p", suggestion)
+        };
+        let (quiet, busy, fixture) = (plan("a"), plan("b"), plan("c"));
+        outputs.borrow_mut().insert(quiet.session_id, 10);
+        outputs.borrow_mut().insert(busy.session_id, 10);
+        assert_eq!(driver.last_event_ms(&quiet), Some(1_000), "first seen");
+        assert_eq!(driver.last_event_ms(&busy), Some(1_000));
+        now.set(5_000);
+        outputs.borrow_mut().insert(busy.session_id, 11);
+        assert_eq!(driver.last_event_ms(&busy), Some(5_000), "it wrote");
+        assert_eq!(driver.last_event_ms(&quiet), Some(1_000), "it did not");
+        assert_eq!(
+            driver.last_event_ms(&fixture),
+            Some(5_000),
+            "no output is read"
+        );
+        driver.forget(&quiet);
+        assert_eq!(driver.last_event_ms(&quiet), Some(5_000), "seen anew");
     }
 
     #[test]

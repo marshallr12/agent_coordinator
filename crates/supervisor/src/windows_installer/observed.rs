@@ -53,8 +53,8 @@ pub enum ProfileState {
     Loaded,
 }
 
-/// This run's file for a secret, the key or the coordinator credential, as
-/// far as the installer could tell.
+/// This run's file for a secret, the key, a coordinator credential or a
+/// role's provider token, as far as the installer could tell.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeySource {
     /// No file was given.
@@ -75,8 +75,8 @@ pub struct Observed {
     /// Whether this process is elevated. When it is not, nothing else was
     /// looked at.
     pub elevated: bool,
-    /// Every modeled directory, and the key and credential files, that
-    /// could be looked at without passing through something refused.
+    /// Every modeled directory, and the key, credential and provider token
+    /// files, that could be looked at without passing through something refused.
     pub paths: BTreeMap<String, PathState>,
     /// Every modeled service: how it is registered, or `None`.
     pub services: BTreeMap<String, Option<ServiceState>>,
@@ -96,6 +96,10 @@ pub struct Observed {
     pub credential_source: KeySource,
     /// This run's reviewer credential file.
     pub reviewer_credential_source: KeySource,
+    /// This run's implementer provider token file.
+    pub implementer_provider_token_source: KeySource,
+    /// This run's reviewer provider token file.
+    pub reviewer_provider_token_source: KeySource,
     /// The installed coordinator CLI's SHA-256 in hex, when there is one.
     pub cli_sha256: Option<String>,
     /// What the filter engine holds of the launch network policy.
@@ -117,6 +121,8 @@ impl Observed {
             key_source: KeySource::NotGiven,
             credential_source: KeySource::NotGiven,
             reviewer_credential_source: KeySource::NotGiven,
+            implementer_provider_token_source: KeySource::NotGiven,
+            reviewer_provider_token_source: KeySource::NotGiven,
             cli_sha256: None,
             network_policy: State::Absent,
         }

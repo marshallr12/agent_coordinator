@@ -670,6 +670,34 @@ fn every_contract_placeholder_is_filled() {
 }
 
 #[test]
+fn the_windows_contract_is_filled_and_names_the_hosts_commands_and_no_cli() {
+    let words = WINDOWS_IMPLEMENTER_CONTRACT.split_whitespace().count();
+    assert!(words <= 1500, "the Windows contract has {words} words");
+    let suggestion = Suggestion {
+        task: "t".into(),
+        revision: 1,
+        title: "a\nb".into(),
+    };
+    let launch = Launch::plan(&Config::default(), "p", suggestion);
+    let prompt = render_contract(WINDOWS_IMPLEMENTER_CONTRACT, &launch, &Fake::lease(), &[]);
+    assert!(!prompt.contains("{{"), "unfilled placeholder");
+    for command in [
+        "windows-launch-call task",
+        "windows-launch-call checkpoint --summary",
+        "windows-launch-submit --checkout . --input ../submission.json",
+    ] {
+        assert!(
+            prompt.contains(command),
+            "the contract does not name {command}"
+        );
+    }
+    assert!(
+        !prompt.contains("agent-coordinator submissions"),
+        "it names the CLI's submit"
+    );
+}
+
+#[test]
 fn empty_run_section_equals_defaults() {
     assert_eq!(
         toml::from_str::<RunConfig>("").unwrap(),

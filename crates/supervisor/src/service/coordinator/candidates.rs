@@ -1,0 +1,290 @@
+//! Reading a launch's published candidate from the remote (phase 8, step
+//! 8d), for the host's recording of a submission
+//! ([`super::launch_calls::submit`]).
+//!
+//! The host never takes a commit or a tree from a launch. It fetches the
+//! launch's own candidate ref from the project's repository into a bare
+//! repository of its own, reads the commit and its tree there, and checks
+//! that the commit is built on the commit the launch's clone was made at.
+//! The fetched ref is removed again; its objects stay, so the next fetch
+//! brings only what is new.
+//!
+//! Git is the program the reader is given (`git` on the supervisor's
+//! `PATH` unless a setting names one), and the repository must be readable
+//! without a credential: the unpinned minimum of step 8d. Git may neither
+//! prompt nor ask a credential helper, and gives up on a transfer that
+//! stalls for [`STALL_SECONDS`], so that an unreachable remote ends as a
+//! refusal while the launch still waits for its answer.
+use super::launch_calls::submit::CANDIDATE_REFS;
+use super::launch_calls::{Candidates, Published};
+use anyhow::{Context, Result, bail, ensure};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// Clean clones of one repository at `branch`, for the CLI's check of a
+/// candidate before a review is claimed.
+#[derive(Debug, Clone)]
+pub struct CleanClones {
+    pub reader: RemoteCandidates,
+    pub branch: String,
+}
+
+impl super::reviews::Checkouts for CleanClones {
+    fn make(&self, dest: &Path) -> Result<()> {
+        self.reader.clean_clone(&self.branch, dest)
+    }
+}
+
+/// The ref a candidate is fetched to in the host's repository.
+const FETCHED: &str = "refs/agentc/fetched";
+/// How long a transfer may stall before Git gives up on it.
+const STALL_SECONDS: &str = "30";
+
+/// Candidates read from the repository at `url` into the bare repository
+/// `store`, which is made when first needed.
+#[derive(Debug, Clone)]
+pub struct RemoteCandidates {
+    url: String,
+    store: PathBuf,
+    git: PathBuf,
+}
+
+impl RemoteCandidates {
+    /// A reader of `url`'s candidates keeping what it fetches in `store`.
+    pub fn new(url: &str, store: &Path) -> Self {
+        Self {
+            url: url.to_owned(),
+            store: store.to_owned(),
+            git: PathBuf::from("git"),
+        }
+    }
+
+    /// This reader, running the Git program `git`.
+    pub fn with_git(mut self, git: &Path) -> Self {
+        self.git = git.to_owned();
+        self
+    }
+
+    /// Runs Git in the store, unable to prompt, run a hook or ask a
+    /// credential helper, and returns its trimmed output.
+    fn git(&self, arguments: &[&str]) -> Result<String> {
+        let quiet = [
+            "credential.helper=",
+            "core.hooksPath=",
+            "core.fsmonitor=false",
+        ];
+        let stall = [
+            "http.lowSpeedLimit=1000".to_owned(),
+            format!("http.lowSpeedTime={STALL_SECONDS}"),
+        ];
+        let mut command = Command::new(&self.git);
+        let settings = quiet
+            .iter()
+            .copied()
+            .chain(stall.iter().map(String::as_str));
+        command
+            .current_dir(&self.store)
+            .args(settings.flat_map(|setting| ["-c", setting]));
+        command
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GCM_INTERACTIVE", "never");
+        let output = command.args(arguments).output().context("run git")?;
+        if !output.status.success() {
+            bail!(
+                "git {}: {}",
+                arguments[0],
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    }
+
+    /// Clones `branch`'s newest commit, and nothing older, into `dest`:
+    /// the clean clone the coordinator CLI verifies a candidate in before
+    /// a review is claimed. No filter of the host's Git runs on what is
+    /// checked out.
+    fn clean_clone(&self, branch: &str, dest: &Path) -> Result<()> {
+        self.prepare()?;
+        let dest = dest.to_str().context("the clone's path is not text")?;
+        let plain = [
+            "-c",
+            "filter.lfs.smudge=",
+            "-c",
+            "filter.lfs.process=",
+            "-c",
+            "filter.lfs.required=false",
+        ];
+        let clone = [
+            "clone",
+            "--quiet",
+            "--no-tags",
+            "--depth=1",
+            "--branch",
+            branch,
+            "--",
+            &self.url,
+            dest,
+        ];
+        self.git(&[&plain[..], &clone[..]].concat()).map(drop)
+    }
+
+    /// Makes the bare repository unless it is there.
+    fn prepare(&self) -> Result<()> {
+        if !self.store.join("HEAD").is_file() {
+            std::fs::create_dir_all(&self.store).context("make the candidate store")?;
+            self.git(&["init", "--bare", "--quiet", "."])?;
+        }
+        Ok(())
+    }
+
+    /// Fetches `reference` and reads what it names, built on `base`.
+    fn read(&self, reference: &str, base: &str) -> Result<Published> {
+        self.prepare()?;
+        let fetch = format!("+{reference}:{FETCHED}");
+        let quiet = [
+            "fetch",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "--quiet",
+            "--",
+        ];
+        self.git(&[&quiet[..], &[&self.url, &fetch]].concat())?;
+        let id = |what: &str| self.git(&["rev-parse", "--verify", what]);
+        let revision = id(&format!("{FETCHED}^{{commit}}"))?;
+        let tree = id(&format!("{FETCHED}^{{tree}}"))?;
+        ensure!(revision != base, "the candidate is the clone's own commit");
+        let built_on = ["merge-base", "--is-ancestor", base, &revision];
+        self.git(&built_on)
+            .context("the candidate is not built on the clone's commit")?;
+        Ok(Published { revision, tree })
+    }
+}
+
+/// Whether `reference` is a candidate ref made of plain path characters,
+/// so that it can be passed to Git as a refspec.
+fn plain_candidate(reference: &str) -> bool {
+    let allowed = |c: char| c.is_ascii_alphanumeric() || "-_./".contains(c);
+    let rest = reference
+        .strip_prefix(CANDIDATE_REFS)
+        .and_then(|r| r.strip_prefix('/'));
+    rest.is_some_and(|rest| !rest.is_empty() && !rest.contains("..") && rest.chars().all(allowed))
+}
+
+impl Candidates for RemoteCandidates {
+    /// Reads `reference` from the remote; the fetched ref is removed
+    /// whether or not the read succeeds.
+    fn published(&self, reference: &str, base: &str) -> Result<Published> {
+        ensure!(
+            plain_candidate(reference),
+            "{reference:?} is not a candidate ref"
+        );
+        let hex = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
+        ensure!(
+            base.len() >= 40 && base.bytes().all(hex),
+            "{base:?} is not a commit id"
+        );
+        let read = self.read(reference, base);
+        let _ = self.git(&["update-ref", "-d", FETCHED]);
+        read
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    /// Runs Git in `directory` with a fixed identity and returns its
+    /// trimmed output.
+    fn git(directory: &Path, arguments: &[&str]) -> String {
+        let identity = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"];
+        let mut command = Command::new("git");
+        command
+            .current_dir(directory)
+            .args(identity)
+            .args(arguments);
+        let output = command.output().unwrap();
+        assert!(output.status.success(), "git {arguments:?}: {output:?}");
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    }
+
+    /// Commits a file named `name` in `checkout` and returns the commit.
+    fn commit(checkout: &Path, name: &str) -> String {
+        std::fs::write(checkout.join(name), name).unwrap();
+        git(checkout, &["add", name]);
+        git(checkout, &["commit", "--quiet", "-m", name]);
+        git(checkout, &["rev-parse", "HEAD"])
+    }
+
+    /// A remote with a base commit, a candidate built on it at
+    /// `<refs>/t1/l1`, and an unrelated commit at `<refs>/t1/l2`. Returns
+    /// the remote, the base, and the candidate with its tree.
+    fn remote(root: &Path) -> (PathBuf, String, Published) {
+        let (bare, work) = (root.join("remote.git"), root.join("work"));
+        std::fs::create_dir_all(&work).unwrap();
+        git(root, &["init", "--bare", "--quiet", "remote.git"]);
+        git(&work, &["init", "--quiet", "."]);
+        let base = commit(&work, "base.txt");
+        let revision = commit(&work, "feature.txt");
+        let tree = git(&work, &["rev-parse", "HEAD^{tree}"]);
+        git(&work, &["checkout", "--quiet", "--orphan", "other"]);
+        let other = commit(&work, "other.txt");
+        let url = bare.to_str().unwrap();
+        let pushed = [
+            format!("{revision}:{CANDIDATE_REFS}/t1/l1"),
+            format!("{other}:{CANDIDATE_REFS}/t1/l2"),
+        ];
+        git(&work, &["push", "--quiet", url, &pushed[0], &pushed[1]]);
+        (bare, base, Published { revision, tree })
+    }
+
+    #[test]
+    fn a_candidate_is_read_from_its_ref_only_when_it_is_built_on_the_base() {
+        let dir = tempfile::tempdir().unwrap();
+        let (bare, base, candidate) = remote(dir.path());
+        let reader = RemoteCandidates::new(bare.to_str().unwrap(), &dir.path().join("store"));
+        let own = format!("{CANDIDATE_REFS}/t1/l1");
+        assert_eq!(reader.published(&own, &base).unwrap(), candidate);
+        assert_eq!(
+            reader.published(&own, &base).unwrap(),
+            candidate,
+            "a second read"
+        );
+        let unrelated = reader.published(&format!("{CANDIDATE_REFS}/t1/l2"), &base);
+        assert!(unrelated.unwrap_err().to_string().contains("not built on"));
+        assert!(
+            reader
+                .published(&format!("{CANDIDATE_REFS}/t1/none"), &base)
+                .is_err()
+        );
+        assert!(
+            reader.published(&own, &candidate.revision).is_err(),
+            "its own base"
+        );
+        let left = git(&dir.path().join("store"), &["for-each-ref"]);
+        assert!(left.is_empty(), "the store keeps refs: {left}");
+    }
+
+    #[test]
+    fn only_a_plain_candidate_ref_and_a_commit_id_reach_git() {
+        let reader = RemoteCandidates::new("unused", Path::new("unused"));
+        let base = "a".repeat(40);
+        for reference in [
+            "refs/heads/main",
+            "--upload-pack=x",
+            &format!("{CANDIDATE_REFS}/"),
+            &format!("{CANDIDATE_REFS}/t/../x"),
+            &format!("{CANDIDATE_REFS}/t:refs/heads/main"),
+        ] {
+            assert!(
+                reader.published(reference, &base).is_err(),
+                "{reference} was read"
+            );
+        }
+        let own = format!("{CANDIDATE_REFS}/t1/l1");
+        assert!(
+            reader.published(&own, "main").is_err(),
+            "a branch name was taken"
+        );
+    }
+}

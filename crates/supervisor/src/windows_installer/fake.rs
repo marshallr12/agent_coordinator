@@ -172,6 +172,13 @@ impl FakeHost {
             Action::InstallReviewerCredential => {
                 return self.install_credential(desired.reviewer_credential.as_ref(), desired);
             }
+            Action::InstallImplementerProviderToken => {
+                return self.install_credential(desired.provider_token(Role::Runner), desired);
+            }
+            Action::InstallReviewerProviderToken => {
+                let token = desired.provider_token(Role::ReviewerRunner);
+                return self.install_credential(token, desired);
+            }
             Action::InstallCli => return self.install_cli(desired),
             Action::ApplyNetworkPolicy => self.network_policy = State::Present,
             other => bail!("{other:?} is a service change"),
@@ -196,9 +203,9 @@ impl FakeHost {
         Ok(())
     }
 
-    /// Copies the credential `spec`, the implementer's or the reviewer's:
-    /// the file appears with its access list, and this run's file is now
-    /// the installed one.
+    /// Copies the secret `spec`, a coordinator credential or a provider
+    /// token, the implementer's or the reviewer's: the file appears with
+    /// its access list, and this run's file is now the installed one.
     fn install_credential(&mut self, spec: Option<&KeySpec>, desired: &Desired) -> Result<()> {
         let spec = spec.context("no such credential in the model")?;
         let source = spec.source.clone().context("no credential file")?;

@@ -36,9 +36,11 @@
 //! forwards from ([`launch_coordinator_pipe`]).
 //!
 //! [`WindowsHost`] is the [`HostRuntime`] over one [`launcher::Launcher`].
-//! No provider harness is supported on Windows yet, so what a launch runs
-//! comes from a [`Planner`] the caller supplies; nothing in this crate
-//! builds a harness launch for it.
+//! What a launch runs comes from a [`Planner`] the caller supplies: a
+//! fixture's ([`supervisor_service::Fixture`]) or a provider harness's
+//! ([`harness::Harnessed`]), which runs a recorded Claude Code build behind
+//! the provider bridge ([`provider_bridge`]). The services do not use the
+//! harness planner yet.
 pub mod adoption;
 pub mod authority_pipe;
 pub mod broker;
@@ -47,21 +49,32 @@ pub mod broker_service;
 pub mod candidate;
 pub mod candidate_pipe;
 pub mod candidate_shell;
+pub mod clones;
+pub mod crt_streams;
 pub mod desktop;
 pub mod egress_admission;
 pub mod egress_broker;
+pub mod followed;
+pub mod harness;
+pub mod harness_launches;
 pub mod inspection;
 pub mod installer;
 pub mod job;
 pub mod journal;
+pub mod launch_call;
 pub mod launch_calls_pipe;
+pub mod launch_clone;
 pub mod launch_coordinator_pipe;
+pub mod launch_shell;
+pub mod launch_submit;
 pub mod launcher;
 pub mod pipe;
 pub mod pipe_client;
 pub mod probe_round;
 pub mod process;
 pub mod profile;
+pub mod provider_bridge;
+pub mod provider_credential;
 pub mod publication_broker;
 pub mod publication_credentials;
 pub mod reader;
@@ -77,6 +90,7 @@ pub mod sys;
 pub mod text;
 pub mod token;
 pub mod token_inventory;
+pub mod unix_socket;
 pub mod wfp;
 
 use super::{HostRuntime, LaunchIdentity, Observation, Recovery, Removed, StartIntent};
@@ -104,6 +118,56 @@ pub trait Planner {
     /// coordinator credential.
     fn coordinator_credentials(&self, _launch: &Launch) -> Result<Vec<String>> {
         Ok(Vec::new())
+    }
+
+    /// The side of the review every launch of this planner works on. A
+    /// remote host sends it with each `prepare`, and the runner it speaks
+    /// to refuses a role it does not serve, so a planner is paired with the
+    /// runner of its role. An implementer by default.
+    fn role(&self) -> broker::Role {
+        broker::Role::Implementer
+    }
+
+    /// The candidate of a reviewer `launch`: the second, less-privileged
+    /// boundary its commands run in ([`candidate`]). The runner prepares it
+    /// with the launch. None by default; only a reviewer's planner may
+    /// name one.
+    fn candidate(&self, _launch: &Launch) -> Result<Option<candidate::CandidateSpec>> {
+        Ok(None)
+    }
+
+    /// Whether `launch` may be prepared at all, decided from what is on
+    /// this host now. A harness planner refuses here a build that is not
+    /// in the capability record ([`harness`]); [`Planner::plan`] stays
+    /// cheap and repeatable. Admitted by default, for a planner whose
+    /// launches run no harness.
+    fn admit(&self, _launch: &Launch) -> Result<()> {
+        Ok(())
+    }
+
+    /// The files `launch` reads from its control directory, which only its
+    /// runner can write: a harness's role settings and shell prefix. The
+    /// remote host sends each to the runner after the launch's `prepare`.
+    /// None by default.
+    fn staged(&self, _launch: &Launch) -> Result<Vec<(launcher::Staged, String)>> {
+        Ok(Vec::new())
+    }
+
+    /// What `launch`'s clone is made at, for a launch that works in a
+    /// clone its runner makes: a branch for an implementer, a published
+    /// candidate for a reviewer. The remote host asks for the clone once
+    /// the launch is prepared, and waits for it. None by default.
+    fn clone_at(&self, _launch: &Launch) -> Option<launch_clone::At> {
+        None
+    }
+
+    /// Whether this planner's launches run a provider harness. Such a
+    /// launch gets its role's provider credential, which the runner holds
+    /// and adds at the start ([`provider_credential`]); it reads a prompt
+    /// from its control directory; and its output is its event stream.
+    /// Not by default.
+    fn harness(&self) -> bool {
+        false
     }
 }
 

@@ -18,6 +18,7 @@ pub mod launch;
 pub mod network_probe;
 pub mod preflight;
 pub mod profile;
+pub mod provider_bridge;
 #[cfg(target_os = "linux")]
 pub mod push_helper;
 pub mod reaper;
