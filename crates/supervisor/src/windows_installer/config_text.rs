@@ -33,6 +33,7 @@ const RUNNER_ENTRIES: &[&str] = &[
     "egress_broker_sid",
     "publication_control_pipe",
     "publication_broker_sid",
+    "launch_calls_pipe",
     "serves",
 ];
 
@@ -50,6 +51,7 @@ const MANAGED: [(&str, &[&str]); 5] = [
             "reviewer_runner_pipe",
             "reviewer_runner_sid",
             "authority_pipe",
+            "launch_calls_pipe",
             "publication_broker_sid",
             "stand_in",
             "coordinator",
@@ -183,8 +185,9 @@ fn pipe(layout: &Layout, rest: &str) -> String {
     format!("{}-{rest}", layout.prefix)
 }
 
-/// The runner `role` serves the supervisor, prepares only its own role's
-/// launches and admits them through the egress broker. Only the
+/// The runner `role` serves the supervisor, forwards its launches'
+/// coordinator calls to the supervisor's launch-calls pipe, prepares only
+/// its own role's launches and admits them through the egress broker. Only the
 /// implementer runner is given the publication broker: a reviewer launch
 /// never publishes, and that broker does not serve the reviewer runner.
 fn runner(layout: &Layout, sids: &Sids, role: Role) -> ServiceSettings {
@@ -201,6 +204,7 @@ fn runner(layout: &Layout, sids: &Sids, role: Role) -> ServiceSettings {
         client_sid: sids.supervisor.clone(),
         egress_control_pipe: pipe(layout, "egress-control"),
         egress_broker_sid: sids.egress.clone(),
+        launch_calls_pipe: pipe(layout, "supervisor-launch-calls"),
         ..ServiceSettings::default()
     };
     if !reviewer {
@@ -211,7 +215,8 @@ fn runner(layout: &Layout, sids: &Sids, role: Role) -> ServiceSettings {
 }
 
 /// The supervisor trusts the implementer runner's pipe, names the reviewer
-/// runner's and answers the publication broker.
+/// runner's, answers the publication broker and both runners' forwarded
+/// launch calls.
 fn supervisor(layout: &Layout, inputs: &Inputs, sids: &Sids) -> SupervisorSettings {
     let mut settings = SupervisorSettings {
         name: layout.service(Role::Supervisor),
@@ -221,6 +226,7 @@ fn supervisor(layout: &Layout, inputs: &Inputs, sids: &Sids) -> SupervisorSettin
         reviewer_runner_pipe: pipe(layout, Role::ReviewerRunner.suffix()),
         reviewer_runner_sid: sids.reviewer_runner.clone(),
         authority_pipe: pipe(layout, "supervisor-authority"),
+        launch_calls_pipe: pipe(layout, "supervisor-launch-calls"),
         publication_broker_sid: sids.publication.clone(),
         ..SupervisorSettings::default()
     };

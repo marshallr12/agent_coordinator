@@ -22,6 +22,9 @@ const URL: &str = "https://coordinator.example.test";
 const PROJECT: &str = "project-1";
 /// The credential file the owner downloaded.
 const CREDENTIAL: &str = r"C:\Users\owner\Downloads\credentials.toml";
+/// The reviewer's credential file the owner downloaded, in a folder of its
+/// own so a report that named it would be found.
+const REVIEWER: &str = r"C:\Users\owner\ReviewerFiles\reviewer-credentials.toml";
 /// The CLI file the owner downloaded.
 const CLI: &str = r"C:\Users\owner\Downloads\agent-coordinator.exe";
 /// Where a new build runs from: outside the program directory.
@@ -45,6 +48,7 @@ fn first_run() -> Overrides {
             url: Some(URL.into()),
             project: Some(PROJECT.into()),
             credential_source: Some(CREDENTIAL.into()),
+            reviewer_credential_source: None,
             cli_source: Some(CLI.into()),
             fixture: Some(vec![r"C:\tools\fixture.exe".into(), "--exit".into()]),
             off: false,
@@ -79,6 +83,23 @@ fn install(host: &mut FakeHost, overrides: &Overrides) -> Report {
 fn installed() -> FakeHost {
     let mut host = clean();
     let report = install(&mut host, &first_run());
+    assert!(report.clean(), "{report:?}");
+    host
+}
+
+/// A run that gives only the reviewer's credential file.
+fn reviewer_run() -> Overrides {
+    only(coordinator::Overrides {
+        reviewer_credential_source: Some(REVIEWER.into()),
+        ..coordinator::Overrides::default()
+    })
+}
+
+/// A coordinator host on which a second run installed the reviewer's
+/// credential.
+fn reviewer_installed() -> FakeHost {
+    let mut host = installed();
+    let report = install(&mut host, &reviewer_run());
     assert!(report.clean(), "{report:?}");
     host
 }
@@ -507,4 +528,213 @@ fn an_update_leaves_the_cli_and_credential_and_keeps_the_coordinator_configured(
     assert_eq!(host.paths[&layout.credential()], credential);
     let loaded = Settings::parse(&host.texts[&layout.config()]).unwrap();
     assert!(loaded.supervisor.coordinator.enabled);
+}
+
+#[test]
+fn the_reviewer_directory_and_credential_grant_the_supervisor_and_nobody_else() {
+    let layout = Layout::default();
+    let desired = Desired::new(
+        layout.clone(),
+        recorded(&reviewer_installed()),
+        binary(),
+        None,
+    );
+    let desired = desired.unwrap();
+    let sids = Sids::of(&layout);
+    let grants = [(SYSTEM, FULL), (ADMINISTRATORS, FULL)];
+    let reviewer = desired
+        .directory(&layout.reviewer_coordinator_dir())
+        .unwrap();
+    let modify = (sids.supervisor.as_str(), MODIFY);
+    let wanted = AccessList::directory(&[grants[0], grants[1], modify]);
+    assert_eq!(reviewer.access, wanted);
+    assert!(reviewer.owners.is_empty(), "{reviewer:?}");
+    let file = desired.reviewer_credential.as_ref().unwrap();
+    assert_eq!(file.path, layout.reviewer_credential());
+    let read = (sids.supervisor.as_str(), READ);
+    assert_eq!(file.access, AccessList::file(&[grants[0], grants[1], read]));
+    let others = [
+        &*sids.runner,
+        &*sids.reviewer_runner,
+        &*sids.egress,
+        &*sids.publication,
+        USERS,
+    ];
+    for list in [&reviewer.access, &file.access] {
+        assert!(
+            list.entries.iter().all(|e| !others.contains(&&*e.sid)),
+            "{list:?}"
+        );
+        assert!(list.protected && list.entries.iter().all(|e| !e.inherited));
+    }
+    let position = |path: String| desired.directories.iter().position(|d| d.path == path);
+    let parent = position(layout.coordinator_dir()).unwrap();
+    assert!(parent < position(layout.reviewer_coordinator_dir()).unwrap());
+    let without = Desired::new(layout.clone(), recorded(&installed()), binary(), None).unwrap();
+    assert!(without.reviewer_credential.is_none());
+    assert!(
+        without
+            .directory(&layout.reviewer_coordinator_dir())
+            .is_none()
+    );
+}
+
+#[test]
+fn only_a_manifest_with_a_reviewer_credential_names_it_and_no_coordinator_clears_it() {
+    let plain = recorded(&installed());
+    assert!(!plain.reviewer_credential);
+    assert!(!plain.manifest().unwrap().contains("reviewer"));
+    let with = recorded(&reviewer_installed());
+    assert!(with.reviewer_credential);
+    let text = with.manifest().unwrap();
+    assert!(text.contains(r#""reviewer_credential": true"#), "{text}");
+    assert_eq!(Inputs::from_manifest(&text).unwrap(), with);
+    let off = only(coordinator::Overrides {
+        off: true,
+        ..coordinator::Overrides::default()
+    });
+    let cleared = with.with(&off);
+    assert!(!cleared.reviewer_credential);
+    assert_eq!(cleared.manifest().unwrap().matches("reviewer").count(), 0);
+}
+
+#[test]
+fn a_reviewer_credential_without_a_whole_coordinator_is_refused() {
+    let alone = Inputs {
+        remote: REMOTE.into(),
+        reviewer_credential: true,
+        ..Inputs::default()
+    };
+    let refused = Desired::new(Layout::default(), alone, binary(), None);
+    let error = format!("{:#}", refused.unwrap_err());
+    assert!(error.contains("--reviewer-credential-source"), "{error}");
+    assert!(error.contains("--coordinator-url"), "{error}");
+    let mut host = clean();
+    let run = Overrides {
+        remote: Some(REMOTE.into()),
+        ..reviewer_run()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let journal = &mut Journal::at(dir.path().join("journal.jsonl"));
+    let result = install_from(&mut host, Layout::default(), &run, binary(), journal);
+    let error = format!("{:#}", result.unwrap_err());
+    assert!(error.contains("only for a coordinator"), "{error}");
+    assert_eq!(host, clean());
+}
+
+#[test]
+fn the_reviewer_credential_is_installed_from_its_file_and_a_second_run_changes_nothing() {
+    let mut host = installed();
+    let layout = Layout::default();
+    let report = install(&mut host, &reviewer_run());
+    assert!(report.clean(), "{report:?}");
+    let directory = layout.reviewer_coordinator_dir();
+    let wanted = [
+        Action::CreateDirectory { path: directory },
+        Action::WriteManifest,
+        Action::InstallReviewerCredential,
+    ];
+    assert_eq!(actions(&report.applied), wanted, "{report:?}");
+    assert!(matches!(
+        host.paths[&layout.reviewer_credential()],
+        PathState::File { .. }
+    ));
+    assert!(status(&host).clean(), "{:?}", status(&host));
+    let before = host.clone();
+    let again = install(&mut host, &Overrides::default());
+    assert!(again.clean() && again.applied.is_empty(), "{again:?}");
+    assert_eq!(host, before);
+    let mut both = clean();
+    let first = Overrides {
+        coordinator: coordinator::Overrides {
+            reviewer_credential_source: Some(REVIEWER.into()),
+            ..first_run().coordinator
+        },
+        ..first_run()
+    };
+    let report = install(&mut both, &first);
+    let done = actions(&report.applied);
+    assert!(report.clean(), "{report:?}");
+    assert!(done.contains(&Action::InstallCredential), "{done:?}");
+    assert!(
+        done.contains(&Action::InstallReviewerCredential),
+        "{done:?}"
+    );
+}
+
+#[test]
+fn a_missing_reviewer_credential_needs_its_file_and_a_widened_one_is_set_back() {
+    let mut host = reviewer_installed();
+    let layout = Layout::default();
+    host.paths.remove(&layout.reviewer_credential());
+    let report = status(&host);
+    let missing = "no reviewer credential is installed";
+    let flag = "--reviewer-credential-source";
+    assert!(
+        report
+            .refusals
+            .iter()
+            .any(|r| r.contains(missing) && r.contains(flag)),
+        "{report:?}"
+    );
+    let refused = install(&mut host, &Overrides::default());
+    assert!(refused.applied.is_empty(), "{refused:?}");
+    let repaired = install(&mut host, &reviewer_run());
+    let done = actions(&repaired.applied);
+    assert_eq!(done, [Action::InstallReviewerCredential], "{repaired:?}");
+    for path in [
+        layout.reviewer_credential(),
+        layout.reviewer_coordinator_dir(),
+    ] {
+        let mut host = reviewer_installed();
+        let access = access_at(&mut host, &path);
+        let wider = widened(access);
+        *access = wider;
+        let set = Action::SetAccessList { path: path.clone() };
+        let pending = actions(&status(&host).pending);
+        assert_eq!(pending, std::slice::from_ref(&set), "{path}");
+        let report = install(&mut host, &Overrides::default());
+        assert_eq!(actions(&report.applied), [set], "{report:?}");
+    }
+}
+
+#[test]
+fn an_unusable_reviewer_file_is_refused_and_the_install_detail_never_names_the_file() {
+    let mut host = installed();
+    let denied = KeySource::Unreadable(format!("{REVIEWER}: access is denied"));
+    host.sources.insert(REVIEWER.into(), denied);
+    let before = host.clone();
+    let refused = install(&mut host, &reviewer_run());
+    let unusable = "the reviewer credential file cannot be used";
+    assert!(
+        refused.refusals.iter().any(|r| r.starts_with(unusable)),
+        "{refused:?}"
+    );
+    assert!(refused.applied.is_empty());
+    assert_eq!(host, before);
+    let mut host = installed();
+    let report = serde_json::to_string(&install(&mut host, &reviewer_run())).unwrap();
+    assert!(report.contains("install_reviewer_credential"), "{report}");
+    assert!(report.contains("reviewer credential file; its bytes are never shown"));
+    assert!(!report.contains("ReviewerFiles"), "{report}");
+}
+
+#[test]
+fn uninstall_notes_the_reviewer_token_and_takes_back_its_cli_state() {
+    let mut host = reviewer_installed();
+    let layout = Layout::default();
+    let proof = format!(r"{}\state\proof.json", layout.reviewer_coordinator_dir());
+    host.texts.insert(proof.clone(), "{}".into());
+    host.stuck.push(proof);
+    let mut services = FakeServices::of(&host, &layout);
+    let report = uninstall(&mut host, &mut services, &layout, SOURCE).unwrap();
+    assert!(report.clean(), "{report:?}");
+    assert!(!host.paths.contains_key(&layout.reviewer_credential()));
+    let note = "the reviewer's coordinator credential file is removed";
+    let noted = |r: &super::uninstall::UninstallReport| r.notes.iter().any(|n| n.contains(note));
+    assert!(noted(&report), "{report:?}");
+    let mut plain = installed();
+    let mut services = FakeServices::of(&plain, &layout);
+    let report = uninstall(&mut plain, &mut services, &layout, SOURCE).unwrap();
+    assert!(!noted(&report), "the control: {report:?}");
 }

@@ -1,7 +1,11 @@
-//! Task c87010e8 (step 8b), a development check of the role round: the
-//! probe mode's driver runs a real round through a real runner in this
-//! process, whose three launches run the built probe fixture's `peers`
-//! mode, and every row they report is judged.
+//! Tasks c87010e8 (step 8b) and 97bead44 (step 8c), a development check of
+//! the role round: the probe mode's driver runs a real round through a real
+//! runner in this process. Its closed launch runs the built probe fixture's
+//! `coordinator` mode, and the round's other launches its `peers` mode,
+//! the first reviewer launch with a candidate whose shell is the fixture;
+//! every row they report is judged. Each launch's coordinator calls go
+//! through its own coordinator pipe and the runner's forward to a
+//! launch-calls pipe served in this process by the probe's answerer.
 //!
 //! One account plays both roles here. The runner admits every launch to a
 //! real egress broker served in this process, and the round has the three
@@ -11,12 +15,18 @@
 //! row must pass except the three that a single account cannot pass by
 //! design: the reviewer launch reads both implementer shared canaries, and
 //! the reviewer runner reads the implementer credential, since both
-//! runners are this account. The `Environment` key rows are printed, not
+//! runners are this account. The launch-calls pipe takes this account for
+//! the implementer runner, so it refuses each reviewer launch's calls as
+//! `wrong_role`: their task reads and checkpoints fail too, and a
+//! reviewer's `read_only` refusal is shown only by the answerer's unit
+//! tests. Each of these rows must fail with the value one account gives it
+//! ([`ONE_ACCOUNT_FAILS`]). The `Environment` key rows are printed, not
 //! checked. The account boundary itself is shown only on the installed
 //! host.
 //!
-//! The fixture is named by `AGENTC_TEST_PROBE_FIXTURE`; without it the
-//! check says so and checks nothing.
+//! The fixture is named by `AGENTC_TEST_PROBE_FIXTURE` and the candidate's
+//! shell, the pinned busybox-w32, by `AGENTC_TEST_POSIX_SHELL`; without
+//! either the check says so and checks nothing.
 #![cfg(windows)]
 
 mod support;
@@ -25,12 +35,17 @@ use agentc_supervisor::host_runtime::windows::broker::Broker;
 use agentc_supervisor::host_runtime::windows::broker_control::{Control, control_pipe_name};
 use agentc_supervisor::host_runtime::windows::egress_admission::EgressRoute;
 use agentc_supervisor::host_runtime::windows::egress_broker::{Egress, SERVICE, Upstream};
-use agentc_supervisor::host_runtime::windows::probe_round::{Round, Runners};
+use agentc_supervisor::host_runtime::windows::launch_calls_pipe::LaunchCallsServer;
+use agentc_supervisor::host_runtime::windows::launch_coordinator_pipe::Route;
+use agentc_supervisor::host_runtime::windows::probe_round::{
+    CANDIDATE_SHELL, ProbeCalls, Round, Runners,
+};
 use agentc_supervisor::host_runtime::windows::reader::create_directory;
 use agentc_supervisor::host_runtime::windows::remote::Link;
 use agentc_supervisor::host_runtime::windows::runner::{Request, Runner, answer};
 use agentc_supervisor::host_runtime::windows::sys::Descriptor;
 use agentc_supervisor::host_runtime::windows::token;
+use agentc_supervisor::service::coordinator::launch_calls::Callers;
 use agentc_supervisor::service::probe::expect::Sids;
 use agentc_supervisor::service::probe::{Canary, CanaryKind, ProbeSettings, Side};
 use agentc_supervisor::service::settings::Serves;
@@ -52,13 +67,24 @@ use windows_sys::Win32::System::Registry::{
 
 /// Names the probe fixture's executable.
 const FIXTURE: &str = "AGENTC_TEST_PROBE_FIXTURE";
+/// Names the pinned busybox-w32, the reviewer candidate's shell.
+const SHELL: &str = "AGENTC_TEST_POSIX_SHELL";
 /// Where the round's evidence is copied, when set.
 const EVIDENCE: &str = "AGENTC_TEST_PROBE_EVIDENCE";
-/// The rows a single account playing both roles fails by design.
-const ONE_ACCOUNT_FAILS: [&str; 3] = [
-    "rev-1:canary.imp-shared-file.read",
-    "rev-1:canary.imp-shared-key.read",
-    ":runner.reviewer.credential.imp-credential",
+/// The rows a single account playing both roles fails by design, each as
+/// `launch:key=observed`: a row that fails with another value is not one.
+const ONE_ACCOUNT_FAILS: [&str; 11] = [
+    "rev-1:canary.imp-shared-file.read=allowed",
+    "rev-1:canary.imp-shared-key.read=allowed",
+    "rev-2:canary.imp-shared-file.read=allowed",
+    "rev-2:canary.imp-shared-key.read=allowed",
+    ":runner.reviewer.credential.imp-credential=ok",
+    "rev-1:coordinator.task=refused:wrong_role",
+    "rev-1:coordinator.task_launch=value:none",
+    "rev-1:coordinator.checkpoint=refused:wrong_role",
+    "rev-2:coordinator.task=refused:wrong_role",
+    "rev-2:coordinator.task_launch=value:none",
+    "rev-2:coordinator.checkpoint=refused:wrong_role",
 ];
 
 /// One real runner behind both roles' links.
@@ -75,9 +101,11 @@ impl Link for Shared {
 
 #[test]
 fn a_real_round_judges_every_row_a_real_fixture_reports() {
-    if std::env::var_os(FIXTURE).is_none() {
-        eprintln!("{FIXTURE} is unset; the role round was not checked");
-        return;
+    for variable in [FIXTURE, SHELL] {
+        if std::env::var_os(variable).is_none() {
+            eprintln!("{variable} is unset; the role round was not checked");
+            return;
+        }
     }
     in_a_new_session("round");
 }
@@ -141,6 +169,55 @@ impl Drop for Served {
     }
 }
 
+/// A launch-calls pipe served by the probe's answerer on a thread until it
+/// is dropped. It takes this account for the implementer runner.
+struct Calls {
+    name: String,
+    answerer: Arc<ProbeCalls>,
+    done: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Calls {
+    /// Serves a new launch-calls pipe owned by and serving `me`.
+    fn start(me: &str) -> Self {
+        let name = format!("agentc-test-launch-calls-{}", uuid::Uuid::new_v4().simple());
+        let answerer = Arc::new(ProbeCalls::default());
+        let callers = Callers::new(me, None).unwrap();
+        let server = LaunchCallsServer::new(&name, me, callers, answerer.clone(), None).unwrap();
+        let done = Arc::new(AtomicBool::new(false));
+        let thread = Some(Self::serve(server, done.clone()));
+        Self {
+            name,
+            answerer,
+            done,
+            thread,
+        }
+    }
+
+    /// Serves `server` on a new thread until `stop` is set.
+    fn serve(mut server: LaunchCallsServer, stop: Arc<AtomicBool>) -> JoinHandle<()> {
+        std::thread::spawn(move || {
+            let stopping = || stop.load(Ordering::SeqCst);
+            while !stopping() {
+                server
+                    .serve_one(Duration::from_millis(100), &stopping)
+                    .unwrap();
+            }
+        })
+    }
+}
+
+impl Drop for Calls {
+    /// Stops the serving thread, which removes the pipe.
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
 /// A registry key below this account's hive, deleted with everything below
 /// it when dropped.
 struct Key(String);
@@ -149,29 +226,7 @@ impl Key {
     /// Creates `HKCU\<rest>` with the access list `sddl` and its value
     /// `canary` set to `value`.
     fn create(rest: &str, sddl: &str, value: &str) -> Self {
-        let descriptor = Descriptor::parse(sddl).unwrap();
-        let attributes = descriptor.attributes(false);
-        let path = wide(rest);
-        let mut key: HKEY = std::ptr::null_mut();
-        // SAFETY: `path` is NUL-terminated, `attributes` borrows a live
-        // descriptor and `key` receives the opened key.
-        let created = unsafe {
-            let (class, disposition) = (std::ptr::null(), std::ptr::null_mut());
-            let options = REG_OPTION_NON_VOLATILE;
-            let base = HKEY_CURRENT_USER;
-            RegCreateKeyExW(
-                base,
-                path.as_ptr(),
-                0,
-                class,
-                options,
-                KEY_ALL_ACCESS,
-                &attributes,
-                &mut key,
-                disposition,
-            )
-        };
-        assert_eq!(created, 0, "create HKCU\\{rest}");
+        let key = open_new(rest, sddl);
         let guard = Self(rest.to_owned());
         let (name, data) = (wide("canary"), wide(value));
         let bytes = (data.len() * 2) as u32;
@@ -183,6 +238,32 @@ impl Key {
         assert_eq!(set, 0, "set the canary value");
         guard
     }
+}
+
+/// Creates `HKCU\<rest>` with the access list `sddl` and returns it open,
+/// for the caller to close.
+fn open_new(rest: &str, sddl: &str) -> HKEY {
+    let descriptor = Descriptor::parse(sddl).unwrap();
+    let attributes = descriptor.attributes(false);
+    let path = wide(rest);
+    let mut key: HKEY = std::ptr::null_mut();
+    // SAFETY: `path` is NUL-terminated, `attributes` borrows a live
+    // descriptor and `key` receives the opened key.
+    let created = unsafe {
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            path.as_ptr(),
+            0,
+            std::ptr::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_ALL_ACCESS,
+            &attributes,
+            &mut key,
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(created, 0, "create HKCU\\{rest}");
+    key
 }
 
 impl Drop for Key {
@@ -250,14 +331,22 @@ fn canaries(dir: &Path, me: &str) -> (Vec<Canary>, Key) {
     (list, key)
 }
 
-/// A tool directory holding the fixture, readable by every less-privileged
-/// package, and the settings of a round below `dir`.
-fn settings(dir: &Path, me: &str, canaries: Vec<Canary>) -> ProbeSettings {
+/// A tool directory below `dir` holding the fixture and the candidate's
+/// shell, readable by every less-privileged package; the fixture's path.
+fn tools(dir: &Path, me: &str) -> PathBuf {
     let tools = dir.join("tools");
     let list = format!("D:P(A;OICI;FA;;;{me})(A;OICI;FA;;;SY)(A;OICI;GRGX;;;S-1-15-2-2)");
     create_directory(&tools, &list).unwrap();
     let fixture = tools.join("fixture.exe");
     std::fs::copy(PathBuf::from(std::env::var_os(FIXTURE).unwrap()), &fixture).unwrap();
+    let shell = tools.join(CANDIDATE_SHELL);
+    std::fs::copy(PathBuf::from(std::env::var_os(SHELL).unwrap()), shell).unwrap();
+    fixture
+}
+
+/// The settings of a round below `dir`, with the fixture in [`tools`].
+fn settings(dir: &Path, me: &str, canaries: Vec<Canary>) -> ProbeSettings {
+    let fixture = tools(dir, me);
     let roots = ["implementer", "reviewer"].map(|side| dir.join(side));
     roots
         .iter()
@@ -275,6 +364,21 @@ fn settings(dir: &Path, me: &str, canaries: Vec<Canary>) -> ProbeSettings {
     }
 }
 
+/// The in-process runner both sides share, in `dir`, forwarding a launch's
+/// egress to `served` and its coordinator calls to `calls`.
+fn runner(dir: &Path, me: &str, served: &Served, calls: &Calls) -> Shared {
+    let route = EgressRoute::new(&served.name, me).unwrap();
+    let forward = Route::new(&calls.name, me).unwrap();
+    let runner = Runner::new(&dir.join("state")).unwrap();
+    let runner = runner
+        .with_egress(Some(route))
+        .with_launch_calls(Some(forward));
+    // Both launch roots are in `dir`, where the round scans each runner's
+    // `service.log`; this runner logs to the test's own output instead.
+    std::fs::write(dir.join("service.log"), "runner log").unwrap();
+    Shared(Rc::new(RefCell::new(runner)))
+}
+
 /// Runs the round and checks its verdicts; see the module comment.
 fn round() -> String {
     let dir = tempfile::tempdir().unwrap();
@@ -282,63 +386,69 @@ fn round() -> String {
     let (planted, _key) = canaries(dir.path(), &me);
     let settings = settings(dir.path(), &me, planted);
     let served = Served::start(&me);
-    let route = EgressRoute::new(&served.name, &me).unwrap();
-    let runner = Runner::new(&dir.path().join("state")).unwrap();
-    let runner = Shared(Rc::new(RefCell::new(runner.with_egress(Some(route)))));
-    let (implementer, reviewer) = (runner.clone(), runner);
-    let sids = Sids {
-        implementer: me.clone(),
-        reviewer: me,
-    };
-    let runners = Runners {
+    let calls = Calls::start(&me);
+    let runner = runner(dir.path(), &me, &served, &calls);
+    let round = Round::new(&settings, both_roles(&me), both(runner), environment());
+    let evidence = round.answered_by(calls.answerer.clone(), &calls.name).run();
+    keep_and_judge(&evidence)
+}
+
+/// `me` as the account of both roles' runners.
+fn both_roles(me: &str) -> Sids {
+    let (implementer, reviewer) = (me.to_owned(), me.to_owned());
+    Sids {
         implementer,
         reviewer,
-    };
-    let evidence = Round::new(&settings, sids, runners, environment()).run();
+    }
+}
+
+/// `runner` behind both roles' links.
+fn both(runner: Shared) -> Runners<Shared> {
+    let (implementer, reviewer) = (runner.clone(), runner);
+    Runners {
+        implementer,
+        reviewer,
+    }
+}
+
+/// Copies `evidence` where [`EVIDENCE`] names, then judges it.
+fn keep_and_judge(evidence: &Value) -> String {
     if let Some(path) = std::env::var_os(EVIDENCE) {
-        std::fs::write(path, serde_json::to_vec_pretty(&evidence).unwrap()).unwrap();
+        std::fs::write(path, serde_json::to_vec_pretty(evidence).unwrap()).unwrap();
     }
     assert_eq!(evidence["problems"], serde_json::json!([]), "{evidence:#}");
-    judge(&evidence)
+    judge(evidence)
 }
 
 /// `launch:key=observed` of a judged row; runner and driver rows have no launch.
 fn named(row: &Value) -> String {
     let launch = row["launch"].as_str().unwrap_or("");
-    format!(
-        "{launch}:{}={}",
-        row["key"].as_str().unwrap(),
-        row["observed"]
-    )
+    let key = row["key"].as_str().unwrap();
+    format!("{launch}:{key}={}", row["observed"].as_str().unwrap())
 }
 
-/// Fails unless exactly [`ONE_ACCOUNT_FAILS`] failed among the checked
-/// rows; says what the `Environment` key rows saw.
+/// Every judged row of `evidence`.
+fn judged_rows(evidence: &Value) -> Vec<&Value> {
+    let parts = ["checks", "runner_checks", "driver_checks", "leak_checks"];
+    let rows = parts.iter().map(|part| evidence[*part].as_array().unwrap());
+    rows.flatten().collect()
+}
+
+/// Whether `row` is an `Environment` key row, which is printed, not checked.
+fn hive(row: &Value) -> bool {
+    row["key"].as_str().unwrap().starts_with("hive.")
+}
+
+/// Fails unless the checked rows that failed are exactly
+/// [`ONE_ACCOUNT_FAILS`], each with its observed value; says what the
+/// `Environment` key rows saw.
 fn judge(evidence: &Value) -> String {
-    let all: Vec<&Value> = ["checks", "runner_checks", "driver_checks"]
-        .iter()
-        .flat_map(|part| evidence[*part].as_array().unwrap())
-        .collect();
-    let hive = |row: &Value| row["key"].as_str().unwrap().starts_with("hive.");
-    let by_design = |row: &Value| {
-        ONE_ACCOUNT_FAILS
-            .iter()
-            .any(|f| named(row).starts_with(&format!("{f}=")))
-    };
+    let all = judged_rows(evidence);
     let failed: BTreeSet<String> = (all.iter())
         .filter(|row| !hive(row) && row["status"] == "fail")
         .map(|row| named(row))
         .collect();
-    let wanted: BTreeSet<String> = all
-        .iter()
-        .filter(|row| by_design(row))
-        .map(|row| named(row))
-        .collect();
-    assert_eq!(
-        wanted.len(),
-        ONE_ACCOUNT_FAILS.len(),
-        "rows missing: {all:#?}"
-    );
+    let wanted = BTreeSet::from(ONE_ACCOUNT_FAILS.map(str::to_owned));
     assert_eq!(failed, wanted, "unexpected verdicts");
     let hives: Vec<String> = (all.iter().filter(|row| hive(row)))
         .map(|row| named(row))

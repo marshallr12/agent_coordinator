@@ -3,7 +3,7 @@
 `agentc-supervisor windows-host install` makes a Windows machine a supervised
 host: it registers its services, makes their state tree, writes their
 configuration and, when there is a push App, installs its key and, when
-there is a coordinator, the supervisor's credential and the coordinator CLI.
+there is a coordinator, the supervisor's credentials and the coordinator CLI.
 `windows-host status` reports how a machine differs from an installed host
 and changes nothing. `update` installs a new release and goes back to the old one if the
 new one does not come up, `rollback` returns to the kept previous release,
@@ -72,17 +72,18 @@ no credentials, which only a local remote accepts.
 | `--no-stand-in` | Turns the stand-in off again | |
 | `--coordinator-url URL` | The coordinator's `https://` origin. With the next four, makes a coordinator project the supervisor's source of work (step 8a): it claims, renews, checkpoints and releases that project's tasks and runs the fixture command for each | Coordinator off |
 | `--coordinator-project ID` | The project the supervisor claims from | |
-| `--coordinator-credential-source PATH` | The supervisor's own agent credential for that project, the `credentials.toml` the dashboard issues for the agent principal you create for the supervisor. It is copied, never moved, shown or logged | |
+| `--coordinator-credential-source PATH` | The supervisor's own agent credential for that project, the `credentials.toml` the dashboard issues for the agent principal you create for the supervisor. It is the implementer's credential. It is copied, never moved, shown or logged | |
+| `--reviewer-credential-source PATH` | The reviewer's credential for that project: a supervised read credential the dashboard issues. Optional until the supervisor makes reviewer launches; only on a host with a coordinator, given with the coordinator's arguments or on a later run. It is copied, never moved, shown or logged | No reviewer credential |
 | `--coordinator-cli-source PATH` | The coordinator CLI, `agent-coordinator.exe`, of the build the service names (`agent-coordinator.exe compatibility --json`). It is copied beside the binary and known by the SHA-256 the manifest records; the installer never runs it | |
 | `--coordinator-fixture ARG...` | The command every coordinator launch runs, until a provider harness driver exists (step 8d). The installer records it and never runs it. Give it last: everything after it is the command | |
-| `--no-coordinator` | Turns the coordinator off again. The credential, the CLI and the CLI's state stay on disk, with their access lists, until `uninstall` removes them | |
+| `--no-coordinator` | Turns the coordinator off again, and with it the reviewer credential. The credentials, the CLI and the CLI's state stay on disk, with their access lists, until `uninstall` removes them | |
 | `--program-dir PATH` | Where the binary and the configuration go | `C:\Program Files\agentc` |
 | `--state-dir PATH` | The root of the services' state | `C:\ProgramData\agentc` |
 
 A coordinator's five arguments go together on the install that turns it on,
 and the stand-in must be off; a later run needs only what it changes, such
-as another `--coordinator-fixture`. For example, on a host without a push
-App:
+as another `--coordinator-fixture`, or a first `--reviewer-credential-source`.
+For example, on a host without a push App:
 
 ```text
 agentc-supervisor.exe windows-host install ^
@@ -142,7 +143,10 @@ A refusal changes nothing. Fix what it names and run `install` again.
 | The key file cannot be used | It is missing, empty, larger than 64 KiB, not a plain file or a link |
 | A key is wanted, none is installed and no `--key-source` was given | |
 | A coordinator is asked for without all five of its arguments, with an origin that is not `https://`, or while the stand-in is on | The stand-in and a coordinator are never the source of work together |
+| A `--reviewer-credential-source` is given on a host without a coordinator | The reviewer credential is only for a coordinator |
 | The `--coordinator-cli-source` file does not exist or cannot be read | |
+| The `--coordinator-credential-source` or `--reviewer-credential-source` file cannot be used | It is missing, empty, larger than 64 KiB, not a plain file or a link |
+| A credential is wanted, none is installed and its `--coordinator-credential-source` or `--reviewer-credential-source` was not given | |
 | The configuration cannot be loaded | The services could not start from it either; it is left for you to fix or remove, never overwritten |
 | The installed binary is another release | Replacing an installed release is [`update`](#update), which keeps the one it replaces; `install` never does it, whether or not the services run |
 | An update or rollback has not finished | Run `update` or `rollback` again: it finishes or undoes the open one first |
@@ -207,7 +211,8 @@ have full control of all of them.
 | `...\runner-implementer`, `...\runner-implementer\stand-in-launches`, `...\runner-implementer\probe-launches` | The implementer runner: modify | Its launch journal, `service.log`, stand-in and probe launch directories |
 | `...\runner-reviewer`, `...\runner-reviewer\probe-launches` | The reviewer runner: modify | Its launch journal, `service.log`, probe launch directories |
 | `...\supervisor` | The supervisor: modify | Launch records, `heartbeat.json`, `service.log`, `unsubmitted.json`, and the coordinator loop's `ledger.jsonl` |
-| `...\supervisor\coordinator` | The supervisor: modify | `credentials.toml` (the supervisor: read only), the `binding.toml` the supervisor writes for the CLI, and `state\`, the CLI's session state and mutation journals, which the CLI restricts to the supervisor's account. Only with a coordinator |
+| `...\supervisor\coordinator` | The supervisor: modify | `credentials.toml`, the implementer's credential (the supervisor: read only), the `binding.toml` the supervisor writes for the CLI, and `state\`, the CLI's session state and mutation journals, which the CLI restricts to the supervisor's account. Only with a coordinator |
+| `...\supervisor\coordinator\reviewer` | The supervisor: modify | `credentials.toml`, the reviewer's credential (the supervisor: read only). A `state\` the CLI makes here is restricted to the supervisor's account, and `uninstall` takes it back as it does the coordinator's. Only with a reviewer credential |
 | `...\runner-implementer\fixture-launches` | The implementer runner: modify | Coordinator launch directories |
 | `...\stand-in`, `...\stand-in\queue` | The supervisor: modify | The stand-in's ledger and queue |
 | `...\egress` | The egress broker: full control | `service.log` |
@@ -347,10 +352,11 @@ changes only what drifted:
 | Command line, start type, dependencies or account | `set_bin_path`, `set_start_type`, `set_dependencies`, `set_account` |
 | Recovery, preshutdown limit or required privileges | `set_recovery`, `set_preshutdown`, `set_privileges` |
 | A directory is missing | `create_directory` |
-| A directory's, the key's or the coordinator credential's access list differs in any entry | `set_access_list` |
+| A directory's, the key's or a coordinator credential's access list differs in any entry | `set_access_list` |
 | A managed configuration entry differs | `write_config`, naming the entries |
 | The key is missing, or a different `--key-source` is given | `install_key` |
 | The coordinator credential is missing, or a different `--coordinator-credential-source` is given | `install_credential` |
+| The reviewer credential is missing, or a different `--reviewer-credential-source` is given | `install_reviewer_credential` |
 | The installed coordinator CLI is missing or has another SHA-256 than the manifest records | `install_cli` |
 
 In `tokens`, `stopped` means the service has no process and so no token to
@@ -413,7 +419,9 @@ coordinator, since it knows no coordinator entry and refuses entries it does
 not know; so its `install` and `status`, and an `update` run from it, refuse
 such a host. Run `install --no-coordinator` before going back to such a
 release: a manifest without a coordinator names no coordinator entry, and
-every release reads it.
+every release reads it. Likewise a release older than step 8c cannot read
+a manifest that records a reviewer credential; `--no-coordinator` clears
+that entry too.
 
 `update` prints one JSON report and exits 0 when the new release is
 installed (or was already). Its `outcome` is `updated`, `unchanged`,
@@ -450,9 +458,10 @@ account's profile.
   so a mistaken `--program-dir` removes nothing.
 - Nothing is removed through a link: a link or junction inside the trees
   is removed itself, never what it points to. A file that cannot be
-  removed is listed under `left`. Ownership is taken of one tree only: the
-  coordinator CLI's `supervisor\coordinator\state`, which the CLI restricts
-  to the supervisor's account, is given to the administrators first (with
+  removed is listed under `left`. Ownership is taken only of the
+  coordinator CLI's `supervisor\coordinator\state` and
+  `supervisor\coordinator\reviewer\state`, which the CLI restricts to the
+  supervisor's account: each is given to the administrators first (with
   the take-ownership privilege, never through a link), then removed.
 - The AppContainer profiles the launches made belong to the account of the
   runner that made them, and live in its service profile; they are listed
@@ -467,18 +476,23 @@ account's profile.
 
 The push App's key file goes with the state tree, but the key stays
 registered with the App until you delete it in the App's settings on GitHub;
-`uninstall` says so under `notes`. Likewise the supervisor's coordinator
-credential file goes with the state tree, but its token stays valid until
-you revoke it on the coordinator. `uninstall` exits 0 only when nothing of
+`uninstall` says so under `notes`. Likewise each coordinator credential
+file, the supervisor's and, when it is installed, the reviewer's, goes with
+the state tree, but its token stays valid until you revoke it on the
+coordinator; `notes` names each. `uninstall` exits 0 only when nothing of
 the host is left, so it exits 1 while a service profile is `pending`.
 
 ## Provider enrollment and credentials
 
-The installer stores at most two credentials: the push App's private key, in
-a directory only the publication account can read, and, with a coordinator,
-the supervisor's agent credential, which only the supervisor's account can
-read (see [identities and access lists](#identities-and-access-lists)). The
-supervisor hands its token only to the CLI processes it starts itself, in
+The installer stores at most three credentials: the push App's private key,
+in a directory only the publication account can read; with a coordinator,
+the supervisor's agent credential, the implementer's, which only the
+supervisor's account can read; and, when `--reviewer-credential-source` was
+given, the reviewer's credential, a supervised read credential issued in the
+dashboard, which only the supervisor's account can read too (see
+[identities and access lists](#identities-and-access-lists)). The reviewer
+credential is optional until the supervisor makes reviewer launches. The
+supervisor hands a token only to the CLI processes it starts itself, in
 their environment; no launch is given it. It stores no
 provider credential and enrolls no provider account. Provider enrollment is a
 separate interactive setup operation, done by the owner outside any

@@ -29,7 +29,11 @@
 //! supervisor's own loop as a second service, which reaches launches only
 //! through that pipe ([`pipe_client`], [`remote`]). A launch reaches a host
 //! broker over a pipe of its own that admits only the launch's token
-//! ([`broker`]).
+//! ([`broker`]). The supervisor's launch-calls pipe admits only the two
+//! runner accounts and answers each launch call forwarded on it
+//! ([`launch_calls_pipe`]). A launch reaches it only through a coordinator
+//! pipe of its own, which its runner serves to the launch's token alone and
+//! forwards from ([`launch_coordinator_pipe`]).
 //!
 //! [`WindowsHost`] is the [`HostRuntime`] over one [`launcher::Launcher`].
 //! No provider harness is supported on Windows yet, so what a launch runs
@@ -50,6 +54,8 @@ pub mod inspection;
 pub mod installer;
 pub mod job;
 pub mod journal;
+pub mod launch_calls_pipe;
+pub mod launch_coordinator_pipe;
 pub mod launcher;
 pub mod pipe;
 pub mod pipe_client;
@@ -88,13 +94,13 @@ pub trait Planner {
     /// The boundary and the command for `launch`.
     fn plan(&self, launch: &Launch) -> Result<(LaunchSpec, Command)>;
 
-    /// The coordinator credentials (token text) the plan gives `launch`,
-    /// in its environment or in files it can read. The remote host sends
-    /// their digests with the launch's `prepare` ([`remote`]), so the
-    /// publication broker's secret scan refuses a candidate that adds one
-    /// of them. A planner that gives a launch such a credential must name
-    /// it here. None by default: no Windows launch is given a coordinator
-    /// credential yet.
+    /// The coordinator credentials (token text) the host holds, which
+    /// `launch` must never carry. No launch is given one: a launch's
+    /// coordinator calls are made by the host on its behalf. The remote
+    /// host sends their digests with the launch's `prepare` ([`remote`]),
+    /// so the publication broker's secret scan refuses a candidate that
+    /// carries one of them. None by default, for a host that holds no
+    /// coordinator credential.
     fn coordinator_credentials(&self, _launch: &Launch) -> Result<Vec<String>> {
         Ok(Vec::new())
     }

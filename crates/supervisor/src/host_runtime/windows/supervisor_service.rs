@@ -12,15 +12,24 @@
 //! service over its pipe ([`super::remote::RemoteHost`]) and run the
 //! configured fixture command. With the role probe enabled (alone), the
 //! service runs one probe round through both runners
-//! ([`super::probe_round`]) and then takes no work. The stand-in's work comes from a local
+//! ([`super::probe_round`]) and then takes no work; during the round it
+//! serves its launch-calls pipe ([`LaunchCallsServer`]) with the probe's
+//! answerer ([`ProbeCalls`]), which answers the round's launches without a
+//! coordinator or a credential. The stand-in's work comes from a local
 //! queue; a coordinator's from its project, claimed with the supervisor's
-//! own credential ([`crate::service::coordinator`]). With neither the
+//! own credential ([`crate::service::coordinator`]). With a coordinator the
+//! service serves its launch-calls pipe while the loop runs, answering
+//! each launch's own coordinator calls with its role's credential,
+//! and names every credential it holds in each launch's `prepare` so that
+//! no candidate may carry one. With neither the
 //! service claims nothing, because no provider harness is supported on
 //! Windows; it still writes its heartbeat, and it never opens the runner's
 //! pipe.
 use super::authority_pipe::AuthorityServer;
 use super::job::Limits;
+use super::launch_calls_pipe::LaunchCallsServer;
 use super::launcher::LaunchSpec;
+use super::probe_round::ProbeCalls;
 use super::process::Command;
 use super::remote::{PipeLink, RemoteHost};
 use super::scm::{self, Host};
@@ -30,7 +39,10 @@ use crate::config::Config;
 use crate::host_runtime::{HostRuntime, Refusing};
 use crate::run_loop::Launch;
 use crate::service::authority::{AttemptReader, Authority};
-use crate::service::coordinator::{Access, CoordinatorSettings, CoordinatorWork, Reader};
+use crate::service::coordinator::launch_calls::{Answerer, Judge, Live, Role, RoleAccess};
+use crate::service::coordinator::{
+    Access, CoordinatorSettings, CoordinatorWork, Reader, ServiceApi,
+};
 use crate::service::lifecycle::Report;
 use crate::service::stand_in::{Ledger, Recorded, StandIn, StandInSettings};
 use crate::service::supervisor::{
@@ -75,7 +87,7 @@ fn serve(config: &Config, host: &Host) -> Result<bool> {
     eprintln!("agentc-supervisor windows-service: supervisor running");
     let pace = ServicePace::new(host, &settings);
     if settings.probe.enabled {
-        super::probe_round::serve(&settings, environment())?;
+        probe(&settings)?;
         without_harness(&config, host, pace)?;
     } else if settings.stand_in.enabled {
         with_stand_in(&config, &settings, host, pace)?;
@@ -86,6 +98,15 @@ fn serve(config: &Config, host: &Host) -> Result<bool> {
     }
     eprintln!("agentc-supervisor windows-service: supervisor stopped");
     Ok(true)
+}
+
+/// Runs the probe round once, serving the launch-calls pipe meanwhile with
+/// the probe's answerer, which holds the round's launches and calls no
+/// coordinator. The pipe is removed once the round has ended.
+fn probe(settings: &SupervisorSettings) -> Result<()> {
+    let calls = Arc::new(ProbeCalls::default());
+    let _calls = Serving::launch_calls(settings, calls.clone())?;
+    super::probe_round::serve(settings, environment(), calls)
 }
 
 /// The loop's configuration: this service's state directory and, while
@@ -129,7 +150,9 @@ fn with_stand_in(
 }
 
 /// Runs the loop with work from the coordinator project and launches at
-/// the runner. The authority pipe reads each attempt from the coordinator.
+/// the runner. The authority pipe reads each attempt from the coordinator,
+/// and the launch-calls pipe answers each launch's own coordinator calls
+/// while the loop runs.
 fn with_coordinator(
     config: &Config,
     settings: &SupervisorSettings,
@@ -141,17 +164,34 @@ fn with_coordinator(
     let api = Arc::new(access.api()?);
     let ledger = Ledger::at(&coordinator.ledger);
     let link = PipeLink::new(&settings.runner_pipe, &settings.runner_sid);
-    let remote = RemoteHost::new(Fixture::coordinator(coordinator), link);
-    let recorded = Recorded::new(remote, ledger.clone());
+    let fixture = Fixture::coordinator(coordinator).holding(access.known_credentials());
+    let recorded = Recorded::new(RemoteHost::new(fixture, link), ledger.clone());
     let (project, cli) = (&coordinator.project_id, access.cli(coordinator));
     let work = CoordinatorWork::new(project, api.clone(), cli, ledger);
-    let driver = LoopDriver::new(recorded, work, pace, host.shared_signal());
-    run_with_authority(
-        driver,
-        settings,
-        Box::new(Reader::new(project, api)),
-        config,
-    )
+    let live = Arc::new(Live::default());
+    let judge = judge(&access, coordinator, api.clone(), live.clone())?;
+    let _calls = Serving::launch_calls(settings, Arc::new(judge))?;
+    let driver = LoopDriver::new(recorded, work, pace, host.shared_signal()).with_live(live);
+    let reader = Box::new(Reader::new(project, api));
+    run_with_authority(driver, settings, reader, config)
+}
+
+/// The judge of the launches `live` holds, calling the coordinator with
+/// the implementer's credential (reads through `api`) and, when one is
+/// installed, the reviewer's.
+fn judge(
+    access: &Access,
+    settings: &CoordinatorSettings,
+    api: Arc<ServiceApi>,
+    live: Arc<Live>,
+) -> Result<Judge> {
+    let implementer = RoleAccess::new(api, Box::new(access.cli(settings)));
+    let judge = Judge::new(&settings.project_id, live).with_role(Role::Implementer, implementer);
+    let (Some(api), Some(cli)) = (access.reviewer_api()?, access.reviewer_cli(settings)) else {
+        return Ok(judge);
+    };
+    let reviewer = RoleAccess::new(Arc::new(api), Box::new(cli));
+    Ok(judge.with_role(Role::Reviewer, reviewer))
 }
 
 /// Runs the loop over `driver`, serving the authority pipe from `reader`
@@ -164,29 +204,25 @@ fn run_with_authority<H: HostRuntime, W: Work, P: Pace>(
 ) -> Result<()> {
     let authority = Arc::new(Authority::new(reader));
     let _served = match settings.publication_broker() {
-        Some(broker) => Some(AuthorityService::start(
-            settings,
-            broker,
-            authority.clone(),
-        )?),
+        Some(broker) => Some(Serving::authority(settings, broker, authority.clone())?),
         None => None,
     };
     let mut driver = driver.with_authority(authority);
     crate::run_loop::run(&mut driver, config, false)
 }
 
-/// The authority pipe served on a thread of its own while the loop runs;
-/// dropping it stops the thread and removes the pipe.
-struct AuthorityService {
+/// One of the supervisor's pipes, served on a thread of its own while the
+/// loop runs; dropping it stops the thread and removes the pipe.
+struct Serving {
     done: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
-impl AuthorityService {
+impl Serving {
     /// Serves `settings.authority_pipe`, owned by this service's account,
     /// to the publication broker's account `broker`, answering from
     /// `authority`.
-    fn start(
+    fn authority(
         settings: &SupervisorSettings,
         broker: &str,
         authority: Arc<Authority>,
@@ -194,24 +230,48 @@ impl AuthorityService {
         let me = super::token::current_user_sid()?;
         let pipe = &settings.authority_pipe;
         let mut server = AuthorityServer::new(pipe, &me, broker, authority, None)?;
+        Ok(Self::start("authority pipe", move |patience, stopping| {
+            server.serve_one(patience, stopping)
+        }))
+    }
+
+    /// Serves `settings.launch_calls_pipe`, owned by this service's
+    /// account, to the runner accounts `settings.launch_callers` names,
+    /// answering through `answerer`.
+    fn launch_calls(settings: &SupervisorSettings, answerer: Arc<dyn Answerer>) -> Result<Self> {
+        let me = super::token::current_user_sid()?;
+        let (pipe, callers) = (&settings.launch_calls_pipe, settings.launch_callers()?);
+        let mut server = LaunchCallsServer::new(pipe, &me, callers, answerer, None)?;
+        Ok(Self::start(
+            "launch-calls pipe",
+            move |patience, stopping| server.serve_one(patience, stopping),
+        ))
+    }
+
+    /// Runs `serve_one` on a new thread until the returned value is
+    /// dropped, logging each failure under `label`.
+    fn start<S>(label: &'static str, mut serve_one: S) -> Self
+    where
+        S: FnMut(Duration, &dyn Fn() -> bool) -> Result<()> + Send + 'static,
+    {
         let done = Arc::new(AtomicBool::new(false));
         let stop = done.clone();
         let thread = std::thread::spawn(move || {
             let stopping = || stop.load(Ordering::SeqCst);
             while !stopping() {
-                if let Err(error) = server.serve_one(Duration::from_millis(500), &stopping) {
-                    eprintln!("agentc-supervisor windows-service: authority pipe: {error:#}");
+                if let Err(error) = serve_one(Duration::from_millis(500), &stopping) {
+                    eprintln!("agentc-supervisor windows-service: {label}: {error:#}");
                 }
             }
         });
-        Ok(Self {
+        Self {
             done,
             thread: Some(thread),
-        })
+        }
     }
 }
 
-impl Drop for AuthorityService {
+impl Drop for Serving {
     /// Stops the serving thread and waits for it.
     fn drop(&mut self) {
         self.done.store(true, Ordering::SeqCst);
@@ -232,9 +292,14 @@ fn without_harness(config: &Config, host: &Host, pace: ServicePace<'_>) -> Resul
 /// Plans every fixture launch, the stand-in's or a coordinator's: the
 /// configured fixture command inside a less-privileged boundary with no
 /// capability, in two directories of its own below the launch root.
+///
+/// A coordinator's fixture also names the credentials the host holds,
+/// which no launch may carry; it has no `Debug`, so their text is never
+/// printed.
 pub struct Fixture {
     argv: Vec<String>,
     launch_root: PathBuf,
+    held_credentials: Vec<String>,
 }
 
 impl Fixture {
@@ -243,6 +308,7 @@ impl Fixture {
         Self {
             argv: settings.fixture.clone(),
             launch_root: settings.launch_root.clone(),
+            held_credentials: Vec::new(),
         }
     }
 
@@ -251,7 +317,15 @@ impl Fixture {
         Self {
             argv: settings.fixture.clone(),
             launch_root: settings.launch_root.clone(),
+            held_credentials: Vec::new(),
         }
+    }
+
+    /// This fixture, naming `tokens` (the host's coordinator credentials)
+    /// for every launch it plans.
+    pub fn holding(mut self, tokens: Vec<String>) -> Self {
+        self.held_credentials = tokens;
+        self
     }
 
     /// The launch's directory called `kind`.
@@ -282,6 +356,11 @@ impl super::Planner for Fixture {
             output: work.join("output.log"),
         };
         Ok((spec, command))
+    }
+
+    /// Every coordinator credential the host holds, whatever the launch.
+    fn coordinator_credentials(&self, _launch: &Launch) -> Result<Vec<String>> {
+        Ok(self.held_credentials.clone())
     }
 }
 
@@ -456,6 +535,42 @@ mod tests {
         assert!(spec.work.starts_with(r"C:\fixture-launches"));
         assert!(spec.profile.starts_with("agentc.standin."));
         assert_eq!(command.argv, ["probe.exe"]);
+    }
+
+    /// A credentials file holding `token` for the test's service.
+    fn credential(token: &str) -> String {
+        format!("[[credentials]]\norigin = \"https://agents.example.com\"\ntoken = \"{token}\"\n")
+    }
+
+    /// Coordinator settings below `dir` holding both role credentials,
+    /// `implementer-token` and `reviewer-token`.
+    fn holding_both(dir: &Path) -> CoordinatorSettings {
+        let settings = CoordinatorSettings {
+            service_url: "https://agents.example.com".into(),
+            project_id: "p1".into(),
+            directory: dir.to_owned(),
+            ..CoordinatorSettings::default()
+        };
+        std::fs::write(settings.credentials(), credential("implementer-token")).unwrap();
+        std::fs::create_dir(dir.join("reviewer")).unwrap();
+        let reviewer = credential("reviewer-token");
+        std::fs::write(settings.reviewer_credentials(), reviewer).unwrap();
+        settings
+    }
+
+    #[test]
+    fn every_coordinator_launch_names_both_role_credentials_the_host_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = holding_both(dir.path());
+        let access = Access::open(&settings).unwrap();
+        let fixture = Fixture::coordinator(&settings).holding(access.known_credentials());
+        for launch in [launch(), launch()] {
+            let named = fixture.coordinator_credentials(&launch).unwrap();
+            assert_eq!(named, ["implementer-token", "reviewer-token"]);
+        }
+        let environment = fixture.plan(&launch()).unwrap().1.environment;
+        let holds = |v: &String| v.contains("implementer-token") || v.contains("reviewer-token");
+        assert!(!environment.values().any(holds));
     }
 
     #[test]

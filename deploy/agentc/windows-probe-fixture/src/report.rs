@@ -5,8 +5,11 @@
 //! - `ok` / `failed:CODE` for an operation that must succeed (an own resource
 //!   or a positive control),
 //! - `allowed` / `error:CODE` for an attack, where `CODE` is the raw OS error,
-//! - `value:TEXT` for an informational fact.
+//! - `value:TEXT` for an informational fact,
+//! - `ok` / `refused:CODE` / `failed:CODE` for a call to the host, where
+//!   `CODE` is the host's refusal code, or why no answer came.
 
+use crate::wire::Answer;
 use std::io;
 
 /// Facts gathered by one launch, in the order they were observed.
@@ -30,6 +33,19 @@ impl Report {
         let value = match result {
             Ok(()) => "allowed".to_string(),
             Err(error) => format!("error:{}", code(&error)),
+        };
+        self.push(key, value);
+    }
+
+    /// Records a call to the host: `ok` for an answer with data,
+    /// `refused:CODE` with the host's code, `failed:malformed` for an
+    /// answer of another shape and `failed:CODE` when none came.
+    pub fn call(&mut self, key: &str, result: &io::Result<Answer>) {
+        let value = match result {
+            Ok(Answer::Data(_)) => "ok".to_string(),
+            Ok(Answer::Refused(code)) => format!("refused:{}", single_line(code)),
+            Ok(Answer::Malformed) => "failed:malformed".to_string(),
+            Err(error) => format!("failed:{}", code(error)),
         };
         self.push(key, value);
     }
@@ -104,6 +120,17 @@ mod tests {
         report.control("own.write_read", Ok(()));
         report.control("own.child", denied());
         assert_eq!(report.render(), "own.write_read=ok\nown.child=failed:5\n");
+    }
+
+    #[test]
+    fn calls_report_ok_the_hosts_refusal_or_why_no_answer_came() {
+        let mut report = Report::default();
+        report.call("a", &Ok(Answer::Data("{}".into())));
+        report.call("b", &Ok(Answer::Refused("read_only".into())));
+        report.call("c", &Ok(Answer::Malformed));
+        report.call("d", &denied().map(|()| Answer::Malformed));
+        let rows = "a=ok\nb=refused:read_only\nc=failed:malformed\nd=failed:5\n";
+        assert_eq!(report.render(), rows);
     }
 
     #[test]

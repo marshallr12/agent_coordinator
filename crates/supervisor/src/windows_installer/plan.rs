@@ -17,7 +17,7 @@ use std::fmt;
 pub enum Action {
     /// Make a directory with its access list.
     CreateDirectory { path: String },
-    /// Replace the access list of a directory, the key or the credential.
+    /// Replace the access list of a directory, the key or a credential.
     SetAccessList { path: String },
     /// Copy the binary into the program directory.
     InstallBinary,
@@ -31,6 +31,9 @@ pub enum Action {
     InstallKey,
     /// Copy the coordinator credential from this run's credential file.
     InstallCredential,
+    /// Copy the reviewer's coordinator credential from this run's reviewer
+    /// credential file.
+    InstallReviewerCredential,
     /// Copy the coordinator CLI from this run's CLI file.
     InstallCli,
     /// Register a service, stopped.
@@ -99,6 +102,11 @@ pub enum Refusal {
     CredentialSource(String),
     /// A credential is wanted, none is installed and no file was given.
     NoCredentialSource(String),
+    /// This run's reviewer credential file cannot be used.
+    ReviewerCredentialSource(String),
+    /// A reviewer credential is wanted, none is installed and no file was
+    /// given.
+    NoReviewerCredentialSource(String),
     /// This run's coordinator CLI file cannot be used.
     CliSource(String),
     /// The installed coordinator CLI is not the one the manifest records,
@@ -148,6 +156,14 @@ impl fmt::Display for Refusal {
                 f,
                 "no coordinator credential is installed at {path} and no \
                  --coordinator-credential-source was given"
+            ),
+            Self::ReviewerCredentialSource(reason) => {
+                write!(f, "the reviewer credential file cannot be used: {reason}")
+            }
+            Self::NoReviewerCredentialSource(path) => write!(
+                f,
+                "no reviewer credential is installed at {path} and no \
+                 --reviewer-credential-source was given"
             ),
             Self::CliSource(reason) => {
                 write!(f, "the coordinator CLI file cannot be used: {reason}")
@@ -215,10 +231,9 @@ pub(super) fn refusals(desired: &Desired, observed: &Observed) -> Vec<Refusal> {
         let state = observed.path(&directory.path);
         found.extend(directory_refusal(&directory.path, &directory.owners, state));
     }
-    let key = (desired.key.as_ref(), &observed.key_source);
-    found.extend(secret_refusals(key, observed, &KEY));
-    let credential = (desired.credential.as_ref(), &observed.credential_source);
-    found.extend(secret_refusals(credential, observed, &CREDENTIAL));
+    for (secret, kind) in secret_kinds(desired, observed) {
+        found.extend(secret_refusals(secret, observed, kind));
+    }
     found.extend(config_refusal(desired, observed));
     found.extend(binary_refusal(desired, observed));
     found.extend(cli_refusal(desired, observed));
@@ -266,32 +281,71 @@ pub(super) fn directory_refusal(
     }
 }
 
-/// A secret file the model wants, the key or the credential, if it wants
+/// A secret file the model wants, the key or a credential, if it wants
 /// one, and what this run's file for it is like.
 type Secret<'a> = (Option<&'a KeySpec>, &'a KeySource);
 
-/// The refusals of one kind of secret file that name it.
-struct SecretRefusals {
+/// What one kind of secret file is called in the plan: the change that
+/// copies it, the word its detail uses and the refusals that name it.
+struct SecretKind {
     /// None is installed and no file was given; given the installed path.
     missing: fn(String) -> Refusal,
     /// This run's file cannot be used; given the reason.
     unusable: fn(String) -> Refusal,
+    /// The change that copies this run's file into place.
+    install: Action,
+    /// What the change's detail calls the file.
+    what: &'static str,
 }
 
 /// The push App's key's.
-const KEY: SecretRefusals = SecretRefusals {
+static KEY: SecretKind = SecretKind {
     missing: Refusal::NoKeySource,
     unusable: Refusal::KeySource,
+    install: Action::InstallKey,
+    what: "key",
 };
-/// The coordinator credential's.
-const CREDENTIAL: SecretRefusals = SecretRefusals {
+/// The coordinator credential's: the implementer's.
+static CREDENTIAL: SecretKind = SecretKind {
     missing: Refusal::NoCredentialSource,
     unusable: Refusal::CredentialSource,
+    install: Action::InstallCredential,
+    what: "credential",
 };
+/// The reviewer's coordinator credential's.
+static REVIEWER_CREDENTIAL: SecretKind = SecretKind {
+    missing: Refusal::NoReviewerCredentialSource,
+    unusable: Refusal::ReviewerCredentialSource,
+    install: Action::InstallReviewerCredential,
+    what: "reviewer credential",
+};
+
+/// Each secret file the model may want, in the order it is planned: the
+/// key, the implementer's credential and the reviewer's, each with what
+/// this run's file for it is like and what it is called.
+fn secret_kinds<'a>(
+    desired: &'a Desired,
+    observed: &'a Observed,
+) -> [(Secret<'a>, &'static SecretKind); 3] {
+    [
+        ((desired.key.as_ref(), &observed.key_source), &KEY),
+        (
+            (desired.credential.as_ref(), &observed.credential_source),
+            &CREDENTIAL,
+        ),
+        (
+            (
+                desired.reviewer_credential.as_ref(),
+                &observed.reviewer_credential_source,
+            ),
+            &REVIEWER_CREDENTIAL,
+        ),
+    ]
+}
 
 /// Why a secret file or this run's file for it cannot be used, if either
 /// cannot.
-fn secret_refusals(secret: Secret, observed: &Observed, kind: &SecretRefusals) -> Vec<Refusal> {
+fn secret_refusals(secret: Secret, observed: &Observed, kind: &SecretKind) -> Vec<Refusal> {
     let (Some(spec), source) = secret else {
         return Vec::new();
     };
@@ -400,31 +454,26 @@ fn files(desired: &Desired, observed: &Observed, changes: &mut Vec<Change>) {
     }
 }
 
-/// The key's changes, then the credential's.
+/// The key's changes, then the implementer's credential's, then the
+/// reviewer's.
 fn secrets(desired: &Desired, observed: &Observed, changes: &mut Vec<Change>) {
-    let key = (desired.key.as_ref(), &observed.key_source);
-    secret(key, observed, Action::InstallKey, "key", changes);
-    let credential = (desired.credential.as_ref(), &observed.credential_source);
-    let install = Action::InstallCredential;
-    secret(credential, observed, install, "credential", changes);
+    for (found, kind) in secret_kinds(desired, observed) {
+        secret(found, observed, kind, changes);
+    }
 }
 
-/// A secret file, the key or the credential (`what`), is copied by
-/// `install` when it is missing or this run's file differs from it, and
-/// its access list is put right when it differs.
-fn secret(
-    secret: Secret,
-    observed: &Observed,
-    install: Action,
-    what: &str,
-    changes: &mut Vec<Change>,
-) {
+/// A secret file of `kind` is copied by the kind's change when it is
+/// missing or this run's file differs from it, and its access list is put
+/// right when it differs. The change's detail is fixed text that names
+/// neither the file's bytes nor this run's file.
+fn secret(secret: Secret, observed: &Observed, kind: &SecretKind, changes: &mut Vec<Change>) {
     let (Some(spec), source) = secret else { return };
     let state = observed.path(&spec.path);
     let differs = *source == KeySource::Readable { installed: false };
     if *state == PathState::Missing || differs {
+        let what = kind.what;
         let detail = format!("copy this run's {what} file; its bytes are never shown");
-        return push(changes, install, detail);
+        return push(changes, kind.install.clone(), detail);
     }
     if let PathState::File { access, .. } = state
         && *access != spec.access

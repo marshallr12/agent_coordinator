@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 use tokio::process::Command;
 
 use crate::{
-    Cli, ContextData, Failure, client_failure, config, load_required_state, replace_closed_session,
+    Cli, ContextData, Failure, client_failure, config, load_saved_state, replace_closed_session,
     require_success, session_closed, state,
 };
 
@@ -20,7 +20,9 @@ pub struct LaunchArgs {
 }
 
 pub async fn launch(cli: &Cli, context: &ContextData, args: &LaunchArgs) -> Result<Value, Failure> {
-    let (session_lock, path, mut saved) = load_required_state(cli, context)?;
+    // A session closed with `session close` is still loaded here: the service
+    // read below reports it closed and the launcher replaces it.
+    let (session_lock, path, mut saved) = load_saved_state(cli, context)?;
     if saved.pending.is_some() {
         return Err(Failure::invalid(
             "Resolve the saved pending CLI mutation with retry before launching an MCP client.",
@@ -45,7 +47,7 @@ pub async fn launch(cli: &Cli, context: &ContextData, args: &LaunchArgs) -> Resu
         ));
     }
     if session_closed(&response) {
-        // An idle-closed session cannot hold work; continue on a fresh one.
+        // A closed session can never be reopened; continue on a fresh one.
         replace_closed_session(context, &path, &mut saved).await?;
     }
     let token = config::token(

@@ -9,14 +9,17 @@
 //! which this module does not provide.
 use super::sys::{Descriptor, Handle, check};
 use super::text::wide;
-use anyhow::{Result, bail, ensure};
+use anyhow::{Result, ensure};
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::os::windows::io::BorrowedHandle;
 use std::path::Path;
 use windows_sys::Win32::Foundation::GENERIC_READ;
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_DIRECTORY,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
     FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle,
-    GetFinalPathNameByHandleW, OPEN_EXISTING, ReadFile,
+    GetFinalPathNameByHandleW, OPEN_EXISTING,
 };
 
 /// The longest real path the reader accepts, in UTF-16 units.
@@ -50,9 +53,20 @@ pub fn create_directory(path: &Path, sddl: &str) -> Result<()> {
     check(created, &format!("creating {}", path.display()))
 }
 
-/// Reads `relative` below `root` by handle: at most `limit` bytes of a
-/// regular, single-link file whose real path is inside the real `root`.
-pub fn validated_read(root: &Path, relative: &Path, limit: usize) -> Result<Vec<u8>> {
+/// What a read from an offset returned: the bytes and the file's length
+/// when the read began, so a caller can later read only what follows it.
+#[derive(Debug)]
+pub struct Part {
+    /// What the file held from where the read began.
+    pub bytes: Vec<u8>,
+    /// The file's length in bytes when the read began.
+    pub size: u64,
+}
+
+/// Reads `relative` below `root` by handle, as [`read_part`] does from
+/// `offset` with `limit`, of a regular, single-link file whose real path
+/// is inside the real `root`.
+pub fn validated_read(root: &Path, relative: &Path, offset: u64, limit: usize) -> Result<Part> {
     let file = open_unresolved(&root.join(relative))?;
     refuse_links(&file, false)?;
     let directory = open_unresolved(root)?;
@@ -61,7 +75,40 @@ pub fn validated_read(root: &Path, relative: &Path, limit: usize) -> Result<Vec<
     if !final_path(&file)?.starts_with(&prefix) {
         return refuse("outside the launch root");
     }
-    read(&file, limit)
+    read_part(&mut as_file(&file)?, offset, limit)
+}
+
+/// The validated `handle` as a [`File`]: a duplicate of it, so every read
+/// is of the object the checks examine.
+fn as_file(handle: &Handle) -> Result<File> {
+    // SAFETY: `handle` is live and owned by the caller for this call; the
+    // borrow ends once it is duplicated.
+    let borrowed = unsafe { BorrowedHandle::borrow_raw(handle.raw()) };
+    Ok(File::from(borrowed.try_clone_to_owned()?))
+}
+
+/// Where a read from `offset` of a file now `size` bytes long begins: at
+/// `offset`, or at the file's start when it is shorter than `offset`: such
+/// a file has been truncated or replaced, so all of it is new.
+pub fn start(size: u64, offset: u64) -> u64 {
+    if size < offset { 0 } else { offset }
+}
+
+/// Reads `source` from [`start`] of `offset`, refusing more than `limit`
+/// bytes, so a caller never passes over what it did not read. A `limit` of
+/// 0 reads nothing and answers the length alone.
+pub fn read_part(source: &mut (impl Read + Seek), offset: u64, limit: usize) -> Result<Part> {
+    ensure!(limit < u32::MAX as usize, "the read limit is too large");
+    let size = source.seek(SeekFrom::End(0))?;
+    let mut bytes = Vec::new();
+    if limit > 0 {
+        source.seek(SeekFrom::Start(start(size, offset)))?;
+        source.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+    }
+    if bytes.len() > limit {
+        return refuse("larger than the read limit");
+    }
+    Ok(Part { bytes, size })
 }
 
 /// Opens `path` for reading without resolving a final reparse point.
@@ -122,35 +169,6 @@ fn final_path(handle: &Handle) -> Result<String> {
     }
 }
 
-/// Reads the whole file through the validated handle, refusing more than
-/// `limit` bytes.
-fn read(handle: &Handle, limit: usize) -> Result<Vec<u8>> {
-    ensure!(limit < u32::MAX as usize, "the read limit is too large");
-    let mut bytes = vec![0_u8; limit + 1];
-    let mut filled = 0;
-    while filled <= limit {
-        let (rest, mut count) = (&mut bytes[filled..], 0_u32);
-        // SAFETY: `rest` is writable for its length; no overlapped I/O.
-        let read = unsafe {
-            let none = std::ptr::null_mut();
-            ReadFile(
-                handle.raw(),
-                rest.as_mut_ptr(),
-                rest.len() as u32,
-                &mut count,
-                none,
-            )
-        };
-        check(read, "ReadFile")?;
-        if count == 0 {
-            bytes.truncate(filled);
-            return Ok(bytes);
-        }
-        filled += count as usize;
-    }
-    bail!(PathRefused("larger than the read limit".into()))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -158,9 +176,58 @@ mod tests {
 
     /// Whether reading `relative` below `root` was refused as a path.
     fn refused(root: &Path, relative: &str) -> bool {
-        match validated_read(root, Path::new(relative), 64) {
+        match validated_read(root, Path::new(relative), 0, 64) {
             Err(error) => error.downcast_ref::<PathRefused>().is_some(),
             Ok(_) => false,
+        }
+    }
+
+    /// The bytes of `plain.txt` in `dir` from `offset` with `limit`.
+    fn plain(dir: &Path, offset: u64, limit: usize) -> Result<Vec<u8>> {
+        validated_read(dir, Path::new("plain.txt"), offset, limit).map(|part| part.bytes)
+    }
+
+    /// A source of `len` bytes of `a` that counts the bytes it serves and
+    /// panics past `1 << 16` of them, so an unbounded read fails fast.
+    struct Huge {
+        at: u64,
+        len: u64,
+        served: u64,
+    }
+
+    impl Huge {
+        /// A source claiming `1 << 40` bytes, none served yet.
+        fn new() -> Self {
+            Self {
+                at: 0,
+                len: 1 << 40,
+                served: 0,
+            }
+        }
+    }
+
+    impl Read for Huge {
+        /// Fills `buf` with `a` up to the end of the source, counting it.
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = buf.len().min(self.len.saturating_sub(self.at) as usize);
+            buf[..n].fill(b'a');
+            (self.at, self.served) = (self.at + n as u64, self.served + n as u64);
+            assert!(self.served <= 1 << 16, "served {} bytes", self.served);
+            Ok(n)
+        }
+    }
+
+    impl Seek for Huge {
+        /// Moves to `to`, measured as each [`SeekFrom`] says.
+        fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+            let (base, delta) = match to {
+                SeekFrom::Start(at) => (at, 0),
+                SeekFrom::End(delta) => (self.len, delta),
+                SeekFrom::Current(delta) => (self.at, delta),
+            };
+            let at = base.checked_add_signed(delta);
+            self.at = at.ok_or_else(|| std::io::Error::other("seek out of range"))?;
+            Ok(self.at)
         }
     }
 
@@ -168,14 +235,51 @@ mod tests {
     fn a_plain_file_is_read_within_its_limit() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("plain.txt"), b"plain").unwrap();
-        let read = validated_read(dir.path(), Path::new("plain.txt"), 64).unwrap();
-        assert_eq!(read, b"plain");
-        assert_eq!(
-            validated_read(dir.path(), Path::new("plain.txt"), 5).unwrap(),
-            b"plain"
-        );
-        let over = validated_read(dir.path(), Path::new("plain.txt"), 4).unwrap_err();
+        assert_eq!(plain(dir.path(), 0, 64).unwrap(), b"plain");
+        assert_eq!(plain(dir.path(), 0, 5).unwrap(), b"plain");
+        let over = plain(dir.path(), 0, 4).unwrap_err();
         assert!(over.downcast_ref::<PathRefused>().is_some());
+    }
+
+    #[test]
+    fn a_read_from_an_offset_is_bounded_by_its_limit_and_says_the_size() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("plain.txt"), b"0123456789").unwrap();
+        let part = validated_read(dir.path(), Path::new("plain.txt"), 4, 6).unwrap();
+        assert_eq!((part.bytes.as_slice(), part.size), (&b"456789"[..], 10));
+        assert_eq!(plain(dir.path(), 10, 1).unwrap(), b"", "nothing appended");
+        let over = plain(dir.path(), 4, 5).unwrap_err();
+        assert!(over.downcast_ref::<PathRefused>().is_some());
+    }
+
+    #[test]
+    fn a_read_takes_at_most_one_byte_past_its_limit_from_a_huge_source() {
+        let mut huge = Huge::new();
+        let over = read_part(&mut huge, 0, 64).unwrap_err();
+        assert!(over.downcast_ref::<PathRefused>().is_some(), "{over}");
+        assert!(huge.served <= 65, "served {}", huge.served);
+        let mut huge = Huge::new();
+        let part = read_part(&mut huge, 0, 0).unwrap();
+        assert_eq!((part.bytes.len(), part.size, huge.served), (0, 1 << 40, 0));
+    }
+
+    #[test]
+    fn a_file_shorter_than_the_offset_is_read_from_its_start() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("plain.txt"), b"0123").unwrap();
+        assert_eq!(plain(dir.path(), 5, 16).unwrap(), b"0123");
+        assert_eq!((start(4, 5), start(4, 4), start(4, 0)), (0, 4, 0));
+    }
+
+    #[test]
+    fn a_limit_of_zero_answers_the_size_alone_and_still_checks_the_path() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("plain.txt"), b"0123456789").unwrap();
+        let part = validated_read(dir.path(), Path::new("plain.txt"), 0, 0).unwrap();
+        assert_eq!((part.bytes.len(), part.size), (0, 10));
+        fs::hard_link(dir.path().join("plain.txt"), dir.path().join("b.txt")).unwrap();
+        let linked = validated_read(dir.path(), Path::new("plain.txt"), 0, 0).unwrap_err();
+        assert!(linked.downcast_ref::<PathRefused>().is_some());
     }
 
     #[test]

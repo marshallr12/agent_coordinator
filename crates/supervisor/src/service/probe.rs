@@ -1,10 +1,11 @@
 //! The role probe of step 8b: what the installed supervisor's probe mode
 //! asks of two runner services, one account per role, and what it must see.
 //!
-//! The round makes [`LAUNCHES`] at once, two implementer launches at the
+//! The round makes [`LAUNCHES`], two implementer launches at the
 //! implementer runner and one reviewer launch at the reviewer runner, each
-//! running the probe fixture's `peers` mode. Once all three are ready, each
-//! is given a spec ([`spec_text`]) naming its peers' victims, the role
+//! running the probe fixture's `peers` mode; the Windows driver adds step
+//! 8c's launches to them. Once every launch of the round is ready, each is
+//! given a spec ([`spec_text`]) naming its peers' victims, the role
 //! canaries and both runner accounts' hives; every row it reports is then
 //! judged against [`expect::checks`]. Nothing here calls an operating
 //! system: the Windows driver (`host_runtime::windows::probe_round`) only

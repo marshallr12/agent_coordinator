@@ -258,7 +258,7 @@ fn a_round_claims_launches_checkpoints_and_releases_then_the_task_is_left_out() 
     assert_eq!(iterate(&mut driver, &config), launched);
     assert_eq!(
         *calls.borrow(),
-        ["connect", "claim", "checkpoint", "release"]
+        ["connect", "claim", "checkpoint", "release", "session"]
     );
     assert_eq!(
         events(dir.path()),
@@ -267,7 +267,7 @@ fn a_round_claims_launches_checkpoints_and_releases_then_the_task_is_left_out() 
     // The clean exit without a submission holds the task: the next poll
     // asks `next` to leave it out, and nothing more is claimed.
     assert_eq!(iterate(&mut driver, &config), Outcome::Idle);
-    assert_eq!(calls.borrow().len(), 4);
+    assert_eq!(calls.borrow().len(), 5);
     assert!(LaunchRecord::load_all(&config).is_empty());
     assert_eq!(judged(dir.path()), Vec::<String>::new());
 }
@@ -314,7 +314,10 @@ fn a_fixture_that_exits_non_zero_is_claimed_once_then_held() {
     };
     assert_eq!(first, launched);
     assert_eq!(second, Outcome::Idle);
-    assert_eq!(calls, ["connect", "claim", "checkpoint", "release"]);
+    assert_eq!(
+        calls,
+        ["connect", "claim", "checkpoint", "release", "session"]
+    );
     assert_eq!(events, ["claim", "start", "checkpoint", "release"]);
     assert_eq!(started, [true]);
 }
@@ -327,7 +330,10 @@ fn a_start_that_fails_after_the_claim_is_claimed_once_then_held() {
         "{first:?}"
     );
     assert_eq!(second, Outcome::Idle);
-    assert_eq!(calls, ["connect", "claim", "checkpoint", "release"]);
+    assert_eq!(
+        calls,
+        ["connect", "claim", "checkpoint", "release", "session"]
+    );
     // The ledger shows the start asked for, and refused.
     assert_eq!(events, ["claim", "start", "checkpoint", "release"]);
     assert_eq!(started, [false]);
@@ -367,10 +373,12 @@ fn an_interrupted_launch_is_released_only_once_judged_ended_and_relaunched_only_
     let expected = [
         "checkpoint",
         "release",
+        "session",
         "connect",
         "claim",
         "checkpoint",
         "release",
+        "session",
     ];
     assert_eq!(*calls.borrow(), expected);
     let order = [

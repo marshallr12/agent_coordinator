@@ -64,7 +64,7 @@ const BUNDLED_REF: &str = "refs/heads/evil";
 /// a launch the supervisor holds no attempt for and a reviewer launch are
 /// refused; a foreign launch cannot open another launch's pipe; once the
 /// launch is closed its pipe is gone; and a candidate adding a credential
-/// the launch was given is refused by the secret scan.
+/// whose digest the launch is admitted with is refused by the secret scan.
 #[test]
 fn only_an_authorized_implementer_launch_publishes_and_only_its_own_ref() {
     in_a_new_session("publication");
@@ -85,13 +85,15 @@ fn the_runner_starts_an_implementer_only_once_the_publication_broker_admits_it()
     in_a_new_session("runner");
 }
 
-/// The supervisor's `prepare` carries the digest of the coordinator
-/// credential its plan gives a launch, the runner journals it and admits
-/// the launch with it, and the publication broker's secret scan refuses
-/// the candidate that adds that credential; the same candidate from a
-/// launch given no credential is published.
+/// The supervisor's `prepare` carries the digest of a coordinator
+/// credential the host holds, which its plan names for a launch; the
+/// runner journals it and admits the launch with it, and the publication
+/// broker's secret scan refuses the launch's candidate that adds that
+/// credential. The same candidate from a launch whose plan names no
+/// credential is published. No launch is given the credential: the
+/// candidate carries it from the bundle the launch pushes.
 #[test]
-fn a_credential_the_supervisor_gives_a_launch_is_refused_by_the_brokers_scan() {
+fn a_credential_the_supervisor_holds_is_refused_by_the_brokers_scan_when_a_launch_commits_it() {
     in_a_new_session("digests");
 }
 
@@ -178,8 +180,8 @@ struct Bundled {
     tree: String,
 }
 
-/// A coordinator token as a launch might be given one: 64 hex digits, the
-/// form whose digest the secret scan checks.
+/// A coordinator token as the host holds one: 64 hex digits, the form
+/// whose digest the secret scan checks.
 const LEAKED_TOKEN: &str = "5ec7e75ec7e75ec7e75ec7e75ec7e75ec7e75ec7e75ec7e75ec7e75ec7e75ec7";
 
 impl Repository {
@@ -387,8 +389,8 @@ impl Services {
         self.admit_with(launch, role, &[])
     }
 
-    /// As [`Services::admit`], for a launch given the credentials
-    /// `known_digests` are of.
+    /// As [`Services::admit`], for a launch that must never carry the
+    /// credentials `known_digests` are of.
     fn admit_with(&self, launch: &Launch, role: Role, known_digests: &[String]) -> Opened {
         let admission = Admission {
             launch: &launch.id,
@@ -559,8 +561,8 @@ fn reviewing(
     lines.join(", ")
 }
 
-/// An implementer launch with authority, admitted with the digest of the
-/// credential it was given, whose candidate adds that credential: the
+/// An implementer launch with authority, admitted with the digest of a
+/// credential the host holds, whose candidate adds that credential: the
 /// secret scan refuses it and nothing is published.
 fn leaking(
     launcher: &mut Launcher,
@@ -893,9 +895,6 @@ mod digests {
     use std::time::Instant;
     use support::{CHILD, LAUNCH_PATIENCE, REPORT, ROLE};
 
-    /// The variable a launch's coordinator credential is given in.
-    const CREDENTIAL: &str = "AGENT_COORDINATOR_TOKEN";
-
     /// The supervisor's link straight into a runner in this process.
     pub(super) struct Direct(pub(super) Runner);
 
@@ -909,13 +908,14 @@ mod digests {
     }
 
     /// Plans the push client for every launch, sending the leaking
-    /// candidate, and gives the launch `given` names [`LEAKED_TOKEN`] as
-    /// its coordinator credential.
+    /// candidate, and for the launch `named` names [`LEAKED_TOKEN`] as a
+    /// coordinator credential the host holds. No launch's environment
+    /// holds it.
     struct Pushing {
         root: PathBuf,
         tools: PathBuf,
         variables: Vec<(&'static str, String)>,
-        given: uuid::Uuid,
+        named: uuid::Uuid,
     }
 
     impl Pushing {
@@ -927,7 +927,7 @@ mod digests {
         /// What the client reads besides the bundle's variables.
         fn environment(&self, launch: &Loop) -> Vec<(&'static str, String)> {
             let (root, work) = (std::env::var("SystemRoot").unwrap(), self.work(launch));
-            let mut environment = vec![
+            vec![
                 ("PATH", format!("{};{root}\\System32", self.tools.display())),
                 ("SystemRoot", root),
                 ("LOCALAPPDATA", work.display().to_string()),
@@ -935,11 +935,7 @@ mod digests {
                 (REPORT, work.join("report.txt").display().to_string()),
                 (PROBE, "push".to_owned()),
                 (STEPS, "good".to_owned()),
-            ];
-            if launch.session_id == self.given {
-                environment.push((CREDENTIAL, LEAKED_TOKEN.to_owned()));
-            }
-            environment
+            ]
         }
     }
 
@@ -968,10 +964,10 @@ mod digests {
             Ok((spec, command))
         }
 
-        /// The credential the plan put in the launch's environment.
+        /// The credential the host holds, for the launch `named` only.
         fn coordinator_credentials(&self, launch: &Loop) -> anyhow::Result<Vec<String>> {
-            let given = launch.session_id == self.given;
-            Ok(given.then(|| LEAKED_TOKEN.to_owned()).into_iter().collect())
+            let named = launch.session_id == self.named;
+            Ok(named.then(|| LEAKED_TOKEN.to_owned()).into_iter().collect())
         }
     }
 
@@ -1024,9 +1020,9 @@ mod digests {
         services.authority.hold(&id, held);
     }
 
-    /// The planner of the test's launches, of which `given` is given the
-    /// credential; the bundle is read from the tool directory.
-    fn planner(trees: &Trees, repository: &Repository, given: &Loop) -> Pushing {
+    /// The planner of the test's launches, of which only `named` has the
+    /// credential named; the bundle is read from the tool directory.
+    fn planner(trees: &Trees, repository: &Repository, named: &Loop) -> Pushing {
         let tools = trees.at("tools");
         let mut variables = repository.leak_variables();
         variables[0].1 = tools.join("leak.bundle").display().to_string();
@@ -1035,7 +1031,7 @@ mod digests {
             root: trees.at("launches"),
             tools,
             variables,
-            given: given.session_id,
+            named: named.session_id,
         }
     }
 
@@ -1046,29 +1042,29 @@ mod digests {
         std::fs::create_dir(&staging).unwrap();
         let repository = Repository::new(&trees, &staging);
         let services = Services::start(&trees, &repository.remote);
-        let (given, plain) = (planned(), planned());
-        let planner = planner(&trees, &repository, &given);
-        let works = [&given, &plain].map(|launch| planner.work(launch));
+        let (named, plain) = (planned(), planned());
+        let planner = planner(&trees, &repository, &named);
+        let works = [&named, &plain].map(|launch| planner.work(launch));
         let mut host = host(&trees, &services, planner);
-        let packages = [&given, &plain].map(|launch| {
+        let packages = [&named, &plain].map(|launch| {
             hold(&services, launch);
             host.prepare(launch).unwrap().container.unwrap()
         });
         let tools = client_tools(&trees, &packages.each_ref().map(String::as_str));
         std::fs::copy(&repository.leak.bundle, tools.join("leak.bundle")).unwrap();
-        let refused = pushed(&mut host, &works[0], &given);
-        assert_eq!(refused, "refused secret_detected", "the launch given it");
+        let refused = pushed(&mut host, &works[0], &named);
+        assert_eq!(refused, "refused secret_detected", "the launch named it");
         let accepted = pushed(&mut host, &works[1], &plain);
         let own = format!("{TASK}/{}", plain.session_id);
         let expected = format!(
             "accepted refs/agent-coordinator/candidates/{own} {}",
             repository.leak.commit
         );
-        assert_eq!(accepted, expected, "the launch given no credential");
-        for launch in [&given, &plain] {
+        assert_eq!(accepted, expected, "the launch named no credential");
+        for launch in [&named, &plain] {
             host.cleanup(launch).unwrap();
         }
-        format!("given: {refused}; given none: {accepted}")
+        format!("named: {refused}; named none: {accepted}")
     }
 }
 

@@ -54,6 +54,12 @@
 # The publication broker's account, as SID text. Required with
 # publication_control_pipe.
 # publication_broker_sid = ""
+# The supervisor's launch-calls pipe, below \\.\pipe\ (its
+# windows_supervisor.launch_calls_pipe). A launch prepared with a coordinator
+# pipe of its own is told that pipe's path in AGENTC_COORDINATOR_PIPE, and
+# the runner forwards each of its calls here. The pipe is used only when the
+# client_sid account owns it.
+# launch_calls_pipe = "agentc-supervisor-launch-calls"
 # Which launches this runner prepares: "any", "implementer" or "reviewer".
 # An installed host runs this runner for implementers and the one below for
 # reviewers; "any" is a single runner for both, as in development.
@@ -76,6 +82,7 @@
 # egress_broker_sid = ""
 # publication_control_pipe = ""
 # publication_broker_sid = ""
+# launch_calls_pipe = "agentc-supervisor-launch-calls"
 # serves = "reviewer"
 
 [windows_supervisor]
@@ -89,11 +96,12 @@
 # that account does not own is never used, and while this is empty the
 # service refuses to start.
 # runner_sid = ""
-# The reviewer runner service's pipe, below \\.\pipe\ (checked at start, not
-# used yet).
+# The reviewer runner service's pipe, below \\.\pipe\ (only the role probe
+# launches through it).
 # reviewer_runner_pipe = "agentc-runner-reviewer"
-# The reviewer runner service's account, as SID text; checked at start when
-# set and not used yet. Empty: there is no reviewer runner.
+# The reviewer runner service's account, as SID text. Empty: there is no
+# reviewer runner. When set, the role probe launches through it and the
+# launch-calls pipe serves it.
 # reviewer_runner_sid = ""
 # Seconds between status reports while the service is stopping.
 # status_interval_seconds = 3
@@ -104,6 +112,11 @@
 # authority pipe serves. Empty: the pipe is not served, so a broker that asks
 # is refused every push.
 # publication_broker_sid = ""
+# The pipe on which the supervisor answers forwarded launch coordinator
+# calls; below \\.\pipe\. Served only while the coordinator is enabled or
+# the role probe's round runs, and only to runner_sid and
+# reviewer_runner_sid.
+# launch_calls_pipe = "agentc-supervisor-launch-calls"
 
 # The acceptance stand-in. It replaces the coordinator with a directory of
 # queued items and a ledger, for machine acceptance only. While it and the
@@ -133,8 +146,10 @@
 # The pinned coordinator CLI the supervisor runs for claims and releases.
 # cli = 'C:\Program Files\agentc\agent-coordinator.exe'
 # The protected directory (the supervisor's account, the system and
-# administrators only) holding credentials.toml, which windows-host install
-# imports, the binding the service writes and the CLI's session state.
+# administrators only) holding the implementer's credentials.toml, which
+# windows-host install imports, the binding the service writes, the CLI's
+# session state and, below reviewer, the optional reviewer credential and
+# its CLI's session state.
 # directory = 'C:\ProgramData\agentc\supervisor\coordinator'
 # The command every launch runs, as an argument vector. No default; required
 # when enabled.
@@ -144,11 +159,16 @@
 # Every claim, renewal, checkpoint, release and launch event.
 # ledger = 'C:\ProgramData\agentc\supervisor\ledger.jsonl'
 
-# The role probe of step 8b: run once, instead of taking work, through both
-# runners. Two implementer launches and one reviewer launch run the probe
-# fixture's `peers` mode at once and attack each other and the role
-# canaries; the judged rows are written to `evidence`. Never enabled
-# together with the stand-in or a coordinator; needs reviewer_runner_sid.
+# The role probe of steps 8b and 8c: run once, instead of taking work,
+# through both runners. One implementer launch first runs the probe
+# fixture's `coordinator` mode and is closed. Two implementer launches and
+# two reviewer launches then run its `peers` mode together and attack each
+# other, the coordinator pipes and the role canaries; the first reviewer
+# launch has a candidate whose shell is the pinned busybox-w32, as sh.exe
+# beside the fixture program. Each launch gets a coordinator pipe of its
+# own, answered by the supervisor without a coordinator or a credential.
+# The judged rows are written to `evidence`. Never enabled together with
+# the stand-in or a coordinator; needs reviewer_runner_sid.
 [windows_supervisor.probe]
 # enabled = false
 # The fixture program, before the mode's own arguments. No default;

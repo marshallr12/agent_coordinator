@@ -93,6 +93,8 @@ pub struct Observed {
     pub key_source: KeySource,
     /// This run's coordinator credential file.
     pub credential_source: KeySource,
+    /// This run's reviewer credential file.
+    pub reviewer_credential_source: KeySource,
     /// The installed coordinator CLI's SHA-256 in hex, when there is one.
     pub cli_sha256: Option<String>,
 }
@@ -111,6 +113,7 @@ impl Observed {
             update_open: false,
             key_source: KeySource::NotGiven,
             credential_source: KeySource::NotGiven,
+            reviewer_credential_source: KeySource::NotGiven,
             cli_sha256: None,
         }
     }

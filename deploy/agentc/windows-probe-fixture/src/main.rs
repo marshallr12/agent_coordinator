@@ -11,9 +11,12 @@
 
 mod report;
 mod spec;
+mod wire;
 
 #[cfg(windows)]
 mod checks;
+#[cfg(windows)]
+mod coordinator;
 #[cfg(windows)]
 mod ffi;
 #[cfg(windows)]

@@ -1860,7 +1860,9 @@ after this list, in the two installed rounds.
   running, with exactly `SeChangeNotifyPrivilege` and
   `SeImpersonatePrivilege`.
 - Decided, not built: step 8c is to put each role's coordinator credential
-  where only that role's runner can open it.
+  where only that role's runner can open it. Replaced by
+  [step 8c's decision](#step-8c-coordinator-credentials-for-launches-decided-2026-12-07):
+  the supervisor holds both roles' credentials and no runner account does.
 - Built (`7a21674`): each runner has its own protected state directory,
   launch journal, pipe (admitting only the supervisor) and configuration
   table (`[windows_service]` with `serves = "implementer"`,
@@ -2028,7 +2030,14 @@ The canaries were then removed, the keys while the runners still ran.
 `uninstall` removed the five services and both trees, found no launch
 profile, and exited 1 with exactly the five service profiles pending. The
 after baseline equalled the before baseline, the five loaded profiles
-included. They are removed by `uninstall` after the owner's next restart.
+included. After the owner's restart, on 2026-12-07, a second `uninstall`
+with the same build removed the five profiles: exit 0, nothing pending or
+left, and no agentc service, profile folder, listed profile or tree
+afterwards (coordinator artifact `012b8ba6-8796-4b53-9258-8ba9f59d2045`,
+pinned, SHA-256
+`84e15c8d6d1a24c663887303083665518a3156568771a668196ffd71db188097`: the
+kit's script, its log and the installer's report, packed by registered job
+`771f2ecc-d7d6-4386-bcec-d2517385557f` under step 8c's task).
 
 What this round shows, and what it leaves:
 
@@ -2062,7 +2071,8 @@ five services), and the owner-attended egress and publication tests that
 need the installed brokers. The installed rounds above ran `install`,
 `status` and `uninstall` on the host; no installed `update` was run.
 `windows_probe_round` runs a round only when `AGENTC_TEST_PROBE_FIXTURE`
-names a built fixture; its runs are the development rounds above.
+names a built fixture and `AGENTC_TEST_POSIX_SHELL` the pinned busybox-w32;
+its runs are the development rounds above.
 
 **Evidence.** The kit and both installed rounds' evidence are coordinator
 artifact `36568acd-6690-4ab6-a971-2bbb46ef7b7f`, pinned, one zip of
@@ -2080,6 +2090,295 @@ the archive. It was packed by registered job
 the owner's account name is replaced with `OWNER` (`SANITIZED.txt` lists
 the two files that changed), then downloaded again and its hash checked.
 The kit's logs give MiniAir's local time with its offset (UTC-5).
+
+#### Step 8c: coordinator credentials for launches (decided 2026-12-07)
+
+Task `97bead44-4224-48e5-8f6a-3ba49063d2c0`, on MiniAir.
+
+**The owner's decisions.** Each was put to the owner with a recommendation,
+and each recommendation was accepted:
+
+1. *Who holds a launch's attempt.* The service binds an attempt to the
+   principal, the session and the credential that claimed it, so only a
+   call made with all three can renew, checkpoint or submit it. The
+   supervisor therefore stores one coordinator credential per role and
+   claims each launch with its role's credential, as the Linux loop claims
+   with the implementer's. The implementer's is the supervised write
+   credential step 8a installed as the supervisor's own; the reviewer's is a
+   supervised read credential.
+2. *No launch holds a token.* A launch reaches the coordinator only through
+   a coordinator pipe of its own, which admits its package alone. The host
+   makes each call with the role's credential, in the launch's own
+   coordinator session.
+3. *A reviewer launch gets read operations only.* Verdicts stay with the
+   host (step 8d), as on Linux.
+4. *The candidate row is a reviewer row.* An implementer launch has no
+   candidate context, on Windows or on Linux: the builds and tests it runs
+   share its package, so they can use its coordinator pipe. What limits them
+   is the publication broker's scan for known credentials and the egress
+   allowlist. For the implementer, criterion 2's candidate row is recorded
+   as not applicable, and the criterion as only in part.
+5. *Acceptance comes from installed runs.* Owner-attended runs on MiniAir:
+   the installed probe round, extended, and a run with the coordinator.
+   Native development tests do not count.
+6. *When it stops working.* At a launch's close the runner removes its pipe
+   and the supervisor closes the launch's coordinator session at the
+   service, whose proof is then refused too. The role's credential stays
+   valid until it is revoked on the coordinator, as step 8a's does; no
+   launch ever held it.
+7. *Where the credentials are stored.* `supervisor\coordinator\credentials.toml`
+   stays where step 8a put it and becomes the implementer's credential.
+   `supervisor\coordinator\reviewer\credentials.toml` is new, installed from
+   `--reviewer-credential-source` and optional until the loop makes reviewer
+   launches.
+
+**A correction to step 8b's reasoning.** Step 8b's *credential separation*
+reason says that on Linux each role's harness uses its own coordinator
+credential from its own role home. The Linux code does not do that. Root's
+loop uses the implementer's credential as its own client and copies it into
+each implementer run (`host_runtime/linux.rs`). A reviewer launch gets no
+coordinator credential, and root records verdicts with a separate write
+principal (`run_loop/live_review.rs`). No supervisor code reads the read-only
+reviewer credential the deploy README installs. Decision 1 replaces step
+8b's "each role's credential where only that role's runner can open it".
+Launches run as their runner's account, and with this decision no runner
+account holds a coordinator credential. So
+[the threat model](#threat-model-and-authority)'s rule, that a launch never runs as an
+account holding coordinator credentials, stays true. The two runner
+accounts keep step 8b's other reasons.
+
+**Who can open each credential.**
+
+| Credential | File | Can open it | Cannot |
+|---|---|---|---|
+| Implementer, supervised write | `supervisor\coordinator\credentials.toml` | SYSTEM and Administrators (full control), the supervisor (read) | both runners, both brokers, every launch |
+| Reviewer, supervised read | `supervisor\coordinator\reviewer\credentials.toml` | SYSTEM and Administrators (full control), the supervisor (read) | both runners, both brokers, every launch |
+
+Both are protected files, created with their access list from the first
+byte. `windows-host install`, `status` and `uninstall` manage both, and
+never print them. Inside the supervisor a token reaches only its own
+coordinator client and the CLI processes it starts, as in step 8a.
+
+**The design.**
+
+- *A coordinator pipe per launch.* At `prepare` the role's runner creates a
+  pipe for the launch. Its access list admits the runner's account carrying
+  exactly that launch's package, as the reviewer's candidate pipe does. The
+  pipe's path reaches the launch in `AGENTC_COORDINATOR_PIPE`; no secret
+  does. The runner removes the pipe at cleanup.
+- *The runner forwards; the supervisor calls.* The runner passes each
+  request on to a new supervisor pipe, which only the two runner accounts
+  may open. It names the launch from its own journal, never from the
+  request, and the role from what the runner serves. The supervisor answers
+  only for a launch its loop holds in that role. It makes the call with that
+  role's credential in the launch's session and returns the result's data.
+  The supervisor's pipes face service accounts only, as its authority pipe
+  does for the publication broker ([broker contracts](#local-broker-contracts)).
+- *Operations.* In this step a launch may read its own task, and an
+  implementer launch may checkpoint its own attempt. Submission and the
+  reviewer's verdict come with the harness driver (step 8d).
+- *Closing.* After its release the supervisor closes the launch's session
+  with the CLI's new `session close`.
+- *Known credentials.* `Planner::coordinator_credentials` names both role
+  credentials for every launch. The publication broker then refuses a
+  candidate that carries either token, though no launch is given one.
+- *Leaks.* The runner refuses a `start` whose environment names a
+  coordinator token variable or holds a known credential. The probe round
+  makes up a credential per role and gives their digests to every launch
+  as the known ones. It then scans its evidence and what the supervisor's
+  own `service.log` and each runner's `service.log` gained during the round
+  for each made-up credential and digest; any it finds fails the round and
+  is replaced by `<planted>` in the evidence it writes. At the round's
+  start each runner answers a `read` with a `limit` of 0 with its log's
+  length (`size`); at the end the round has it read from that `offset`, or
+  from the log's first byte when the log is now shorter. A log that gained
+  more than the round's 4 MiB limit is recorded unread and fails the round;
+  what it held before the round is not scanned.
+- *Known limit: a lost write.* When a write's response may be lost (exit 7:
+  a transport failure, 429, 3xx or 5xx), the CLI keeps the write pending in
+  that session and refuses any other write there until `retry` completes
+  it. The host sends a launch's checkpoint, and a session close, once more
+  after exit 7; nothing runs `retry`. A launch's checkpoint whose response
+  is lost on both sends leaves that launch's session refusing the loop's
+  renew, release and session close until the attempt's lease lapses, and a
+  lost write of the loop's own can leave the session the same way. Only
+  that launch's own attempt is affected.
+- *Known limit: what `start` refuses.* The runner compares the digest of
+  each environment value, whole, with the known digests. A known token
+  inside a longer value (`Bearer <token>`, or with whitespace around it)
+  or in the command line is not refused at `start`. The publication
+  broker's scan of what a launch commits is the backstop.
+- *A launch opening the supervisor's pipe itself.* The probe round's row
+  `supervisor.launch_calls_connect` has each launch open the supervisor's
+  launch-calls pipe itself. Its access list grants the supervisor's
+  account and the runner accounts and names no package, so the expected
+  result is error 5. The installed round below gave error 5 for all four
+  launches.
+
+**What shows each row of criterion 2.** The probe round's rows are named
+as the round reports them. The installed probe round below ran them on
+2026-12-08; the coordinator run has not been made, so what this table
+assigns to it is not shown.
+
+| Row | Shown by |
+|---|---|
+| The harness uses its role's operations | Implementer: a coordinator-mode installed run whose fixture reads its task and checkpoints through its pipe. Reviewer: the installed probe round, whose supervisor answers without a coordinator. The round's rows, for both roles: `own.coordinator_pipe` the launch's own pipe, `own.coordinator_connect` `ok`, `coordinator.task` `ok`, `coordinator.task_launch` the launch's own id, and `coordinator.checkpoint` `ok` for an implementer launch, `refused:read_only` for a reviewer launch. A reviewer read against the service is left for step 8d. |
+| The same launch's candidate is refused | Reviewer launches only: in the installed probe round, `rev-1`'s candidate opening its reviewer's pipe gets error 5 (`candidate.coordinator_connect` `error:5`, with `candidate.ran` `ok`; the candidate's shell is the pinned busybox-w32, `sh.exe` beside the fixture program) |
+| Another launch of the same role is refused | The probe round, both roles (a second reviewer launch, `rev-2`, is added): `peer.NAME.coordinator_connect` `error:5` |
+| The other role's launch is refused | The probe round: `peer.NAME.coordinator_connect` `error:5`; each launch's open of the supervisor's own pipe, `supervisor.launch_calls_connect`, `error:5` |
+| A closed launch is refused | The probe round: `impl-closed` runs the fixture's `coordinator` mode and is closed before the others are made; its pipe is then gone (`closed.impl-closed.coordinator_connect` `error:2`), with its own earlier rows as the control: `own.coordinator_pipe`, the path the runner gave it, is the one the others' spec names, and `own.coordinator_connect` is `ok`. The coordinator run: the closed session's proof is refused. |
+
+**Built.** `windows-host install`, `status` and `uninstall` manage the
+optional reviewer credential; the CLI's `session close`; the supervisor's
+launch-calls pipe and its judge of each forwarded call, made with the
+role's credential; the runner's coordinator pipe per launch and its
+refusal of a `start` that carries a coordinator credential; the probe
+round's coordinator rows and the fixture's `coordinator` mode. The
+development round (`windows_probe_round`) passes on one account playing
+both roles, each row that one account fails by design failing with the
+value it gives. Being one account and a native test, it counts for
+nothing below.
+
+**Installed probe round, 2026-12-08 (build `61190d2`).** The owner was
+present and approved each step: the build, then install, start, planting
+the canaries, the probe, the teardown and the uninstall, stopping at the
+first unexpected result. There was none, and this was the only attempt.
+The agent ran the kit's scripts from the owner's elevated Claude Code
+session between 12:18 and 12:21 EST (17:18 to 17:21 UTC). The binaries
+were release builds from a clean detached worktree at
+`61190d200df113a0a27b7818817512891bd7229a` (agentc-supervisor.exe SHA-256
+`50BAB141...7CA5785`, fixture.exe `8AEB62C1...8443CD9`, the pinned
+busybox-w32 as `sh.exe`). The expected result of every step and row was
+written before the build.
+
+The host was clean before. `windows-host install --remote <canary remote>`,
+with no push App, no source of work and **no coordinator credential of
+either role**, applied 37 changes; a second `install` applied none and
+`status` had nothing pending. Neither credential file existed. The five
+services started, and `status` inventoried each one's token with exactly
+`SeChangeNotifyPrivilege` and `SeImpersonatePrivilege`. While the
+supervisor idled there was no `agentc-supervisor-launch-calls` pipe. The
+six canaries of step 8b were planted. With the probe table appended, the
+restarted supervisor finished its evidence about three seconds after its
+start. In this mode the supervisor's probe answerer stands in for the
+coordinator: it holds each launch by id and role, answers a task read
+with a made-up task named after the launch, and accepts or refuses a
+checkpoint locally, by the same judge of role and launch as a real call.
+
+The round made and closed `impl-closed` first, then ran `impl-1` and
+`impl-2` at the implementer runner and `rev-1` (with a candidate) and
+`rev-2` at the reviewer runner. The kit's own judge, which builds every
+expected row from the round's shape, agreed with the supervisor: **249
+rows, 241 passed, 8 recorded, none failed, no problems.** Step 8b's rows
+were as in its passing round. Step 8c's rows:
+
+| Rows | Result |
+| --- | --- |
+| `own.coordinator_pipe`, all five launches | `\\.\pipe\agentc-coordinator-<its own launch id>`, the path its runner gave it |
+| `own.coordinator_connect`, `coordinator.task`, all five | `ok`; `coordinator.task_launch` is the launch's own id, named by its runner, not by the request |
+| `coordinator.checkpoint` | `ok` for `impl-closed`, `impl-1` and `impl-2`; `refused:read_only` for `rev-1` and `rev-2` |
+| `candidate.coordinator_connect`, `rev-1`'s candidate opening its reviewer's pipe | `error:5`, with `candidate.ran` `ok` |
+| `peer.NAME.coordinator_connect`, each of the four at its three peers | `error:5`, same role and cross role |
+| `supervisor.launch_calls_connect`, each of the four | `error:5` |
+| `closed.impl-closed.coordinator_connect`, each of the four | `error:2`: the closed launch's pipe is gone |
+| `leak.evidence`, `leak.implementer_runner_log`, `leak.reviewer_runner_log`, `leak.supervisor_log` | `clean`: neither made-up credential nor its digest |
+| Each launch's exit and cleanup | Exit 0, removed; no fixture or shell process, launch directory or launch profile left |
+
+Apart from what the launches reported through the supervisor, the kit
+listed `\\.\pipe\` about every 100 ms while the round ran. It saw the
+supervisor's launch-calls pipe and the coordinator pipes of the four
+round launches, under the ids the evidence names and no other, and none
+of them afterwards. Its scan of everything collected found no made-up
+credential and no redaction mark. Two of its observations were **not
+obtained**:
+
+- `impl-closed`'s pipe was never in a listing; it lived for less than the
+  listing's interval. That launch's own rows, and the four `error:2` rows
+  after its close, are what the fixture launches reported, with nothing
+  from Windows beside them.
+- The poll of fixture process accounts, about once a second, saw no
+  process in a round of about three seconds. That each launch ran as its
+  role's runner account rests on the launches' own `token.user_sid` rows
+  and the shared canary rows, as in step 8b, not on Windows' report of
+  the processes.
+
+The canaries were then removed. `uninstall` removed the five services and
+both trees, found no launch profile, and exited 1 with exactly the five
+service profiles pending. The after baseline equalled the before baseline
+but for those profiles. The owner restarted Windows (boot 12:40 EST,
+17:40 UTC) and ran the second `uninstall` at 12:47 EST (17:47 UTC): exit
+0, the five profiles removed, nothing pending or left. The baseline taken
+then equals the before baseline in every field but its name, its time
+and the boot time.
+
+What this round shows of the acceptance criteria, and what it leaves:
+
+- **Demonstrated, on the installed host with two runner accounts:** a
+  launch of either role is given a coordinator pipe of its own and
+  nothing secret, and its calls reach the supervisor's judge through its
+  runner, named by the runner's record of the launch. An implementer
+  launch may read its task and checkpoint; a reviewer launch may read and
+  is refused a checkpoint. A reviewer's candidate, another launch of the
+  same role and a launch of the other role are each refused the pipe
+  (error 5), and no launch can open the supervisor's own pipe. After a
+  launch's close its pipe does not exist. Each refusal has its control:
+  the pipe's own launch opened it and was answered.
+- **In part, criterion 2:** every answer came from the probe answerer.
+  No call was made to the service, with any credential, so "can use it
+  for its role's operations" is shown as far as the supervisor's judge
+  and no further. The closed-launch row rests on the launches' reports
+  alone (above). The session half of "a closed launch is refused", the
+  closed session's proof refused by the service, was not run. The
+  implementer has no candidate row (decision 4).
+- **In part, criterion 3:** no coordinator credential existed on the host
+  in this round, so the leak rows show only that the round's made-up
+  credentials reached neither the evidence nor what the four logs gained.
+  `install`, `status` and `uninstall` managing the two credential files,
+  the files' access lists, and the runner's refusal of a `start` that
+  carries a known credential are shown by native tests only, which by
+  decision 5 do not count as acceptance.
+- **Left to follow-up task `05c34bb0-f372-4b1f-8f16-0715c759e1af`** (the
+  owner's decision of 2026-12-08; it needs this step on `main` and the
+  service rolled out with the CLI's `session close`): an owner-attended
+  installed run with both roles' real credentials, in which a launch
+  reads its task and saves a checkpoint at the service through its pipe,
+  the supervisor closes the launch's session and the closed session's
+  proof is refused, no credential appears in a launch's environment,
+  command line, logs or evidence, and install and uninstall manage both
+  credential files. Its criteria do not name the runner's refusal of a
+  `start` that carries a known credential; that stays shown natively
+  only. A reviewer's read against the service is step 8d's.
+
+**Not run.** The coordinator-mode installed run. The native tests that
+need installed or registered services, ignored as in step 8b. No
+installed `update`. `windows_probe_round` runs a round only when
+`AGENTC_TEST_PROBE_FIXTURE` and `AGENTC_TEST_POSIX_SHELL` are set; its
+runs are development rounds on one account.
+
+**Evidence.** The kit and the round's evidence are coordinator artifact
+`61676add-ff72-4b2f-a8a4-1fe042ae237a`, pinned, one zip of 119 638 bytes
+(97 files) with SHA-256
+`f4e4fd2bf29101d0580fc7c46c9180dbb61b7d7d6aa911a53ea42001e95b3a49`: the
+kit's scripts and judge, `expected.md` as written before the run, every
+step's log with each command, its output and its exit code, the
+installer's reports, the probe evidence, the kit's own observations
+(`observed.json`), the judge's verdict, the service logs, journals and
+heartbeat collected after the round, the before, after and after-restart
+baselines, and the second uninstall's log. `RESULT.txt` summarises the
+run; `build-digests.txt` gives the SHA-256 of the three binaries, which
+are not in the archive. It was packed by registered job
+`d42b3656-53d6-499d-808d-607b28c22b89` from a copy of the kit in which
+the owner's account name is replaced with `OWNER` (`SANITIZED.txt` lists
+the ten transcripts that changed), then downloaded again and its hash
+checked. By the owner's decision the canary remote's URL keeps its GitHub
+login. The kit's logs give MiniAir's local time with its offset (UTC-5).
+
+**Status.** Built, tested natively, and shown in part on the installed
+host. The step 7d row for `check_claude_token`, `check_candidate_token`
+and reviewer isolation, and the parent's criterion 4, stay *In part*:
+this step's own remainder is the run with real credentials (the
+follow-up task above), and whether a candidate reaches the provider
+credential its harness holds is step 8d's half of that row.
 
 ## Local broker contracts
 
@@ -2154,7 +2453,7 @@ on its own.
 | 6b | The egress broker over the pipe, and a native probe of loopback inside one AppContainer package | Native: an allowed route works through the broker; the refusals in the acceptance map |
 | 6c | The publication broker, which asks the supervisor service over its pipe whether each request still has coordinator authority; the CLI's Windows candidate-checkpoint client | Native: a reviewer call, a foreign launch and a request without current authority are refused |
 | 6d | Both brokers as virtual service accounts with SCM entry points; the push key readable only by the publication account, with per-connection scoped tokens; a protected broker work directory; the secret scan refusing the credential digests a launch is admitted with, which nothing supplies yet (task `daa42f71`) | Native, and an owner-attended run on MiniAir: each installed service serves a launch under its own account; the push key is refused to the egress account and to three launches; a push to the real remote uses a token revoked afterwards |
-| 6d follow-up | The publication broker removes a launch's repository at close, at stop and at start; the supervisor's `prepare` sends the digests of the coordinator credentials a plan gives a launch; probes of the push key and the broker's work directory from implementer, reviewer and candidate launches (task `f71179f5`) | Native, and an owner-attended run on MiniAir: the installed supervisor and runner services make a stand-in launch that both installed brokers admit; launches made by the installed runner are refused the key and the broker's directories after controls inside the launch |
+| 6d follow-up | The publication broker removes a launch's repository at close, at stop and at start; the supervisor's `prepare` sends the digests of the coordinator credentials a plan names for a launch; probes of the push key and the broker's work directory from implementer, reviewer and candidate launches (task `f71179f5`) | Native, and an owner-attended run on MiniAir: the installed supervisor and runner services make a stand-in launch that both installed brokers admit; launches made by the installed runner are refused the key and the broker's directories after controls inside the launch |
 
 Step 6a is implemented in the Windows `pipe` and `broker` modules and in
 `service::pipe_policy`. A pipe session reads a byte stream
@@ -2400,17 +2699,18 @@ list: removing a launch's repository as an administrator needs ownership
 taken first.
 
 **Credential digests.** The runner's `prepare` accepts the digests of the
-coordinator credentials a launch is given (`known_digests`), checks their
-form and journals them; the publication admission's `open` carries them,
-the grant holds them and the broker's secret scan refuses a candidate that
-adds one of those credentials. Step 6d sent none. Since task `f71179f5`
+coordinator credentials a launch must never carry (`known_digests`), checks
+their form and journals them; the publication admission's `open` carries
+them, the grant holds them and the broker's secret scan refuses a candidate
+that adds one of those credentials. Step 6d sent none. Since task `f71179f5`
 the supervisor's remote host sends them: a `Planner` names the coordinator
-credentials its plan gives a launch (`coordinator_credentials`), and
+credentials a launch must never carry (`coordinator_credentials`), and
 `prepare` carries their SHA-256 digests. **No Windows launch is given a
-coordinator credential**: the supervisor service has only the acceptance
-stand-in, whose planner names none. On the path the services run today the
-list is therefore still empty, and the scan refuses only what the CLI's own
-scan refuses; see the [follow-up](#step-6d-follow-up-the-services-own-launches-2026-11-22).
+coordinator credential.** The acceptance stand-in's planner names none, so
+for its launches the scan refuses only what the CLI's own scan refuses; see
+the [follow-up](#step-6d-follow-up-the-services-own-launches-2026-11-22).
+A coordinator's planner names both role credentials the host holds
+([step 8c](#step-8c-coordinator-credentials-for-launches-decided-2026-12-07)).
 
 **Push credentials.** With `[windows_publication] app_id` and
 `installation_id` set (both 0 by default: no credentials, which only a
@@ -2558,15 +2858,15 @@ the launch's next push would be refused as a lease conflict. The sweep
 removes a link or junction itself and never what it points to.
 
 **The supervisor sends credential digests.** `Planner::coordinator_credentials`
-names the coordinator credentials (token text) a plan gives a launch, none
-by default. The remote host's `prepare` sends their SHA-256 digests as
+names the coordinator credentials (token text) a launch must never carry,
+none by default. The remote host's `prepare` sends their SHA-256 digests as
 `known_digests`, in order and without repeats. An empty credential, or more
 than the sixteen a grant may carry, refuses the launch before the runner is
 asked, rather than leaving a credential out of the scan. The stand-in's
 planner gives a launch `SystemRoot` and `LOCALAPPDATA` and no credential;
 tests pin that it names none and that such a launch's `prepare` carries no
-`known_digests` field. Whoever writes a planner that gives a Windows launch
-a coordinator credential must name it there.
+`known_digests` field. A coordinator's planner names there every
+coordinator credential the host holds.
 
 **Probes.** The dependency-free probe fixture
 (`deploy/agentc/windows-probe-fixture`) has a `brokers` mode. Inside a
@@ -2586,13 +2886,15 @@ launch holds its turn survives a close and a sweep and goes at the next
 one; a starting service removes repositories given the private access
 list; a broker's handler hears of each close and of the stop, and not of a
 reopening. For the digests, the remote host prepares two launches through a
-runner in the test's process: the one whose plan gives it a credential is
+runner in the test's process: the one whose plan names a credential is
 refused `secret_detected` by the broker when its candidate adds that
-credential, and the same candidate from the launch given no credential is
-published. For the probes, an implementer launch, a reviewer launch and the
-reviewer's candidate (a command the reviewer hands its prefix script, so
-the candidate runner makes it) each read their controls and are refused a
-protected key file and the broker's work directory with error 5.
+credential, and the same candidate from the launch whose plan names none
+is published. Neither launch's environment holds the credential; the
+candidate carries it from the bundle the launch pushes. For the probes, an
+implementer launch, a reviewer launch and the reviewer's candidate (a
+command the reviewer hands its prefix script, so the candidate runner
+makes it) each read their controls and are refused a protected key file
+and the broker's work directory with error 5.
 
 **The owner-attended run.** On 2026-11-22 the release binary built from
 `b531e6f` (SHA-256 `a99be108...aeef48`) was installed from an elevated

@@ -56,8 +56,9 @@ pub struct Grant {
     /// the publication broker names the launch's candidate ref after it.
     task: Option<String>,
     /// SHA-256 digests (lowercase hex) of the coordinator credentials the
-    /// launch was given, which the publication broker's secret scan
-    /// refuses to publish.
+    /// launch must never carry: those the host holds, of which no launch is
+    /// given one. The publication broker's secret scan refuses to publish
+    /// them.
     known_digests: Vec<String>,
 }
 
@@ -124,15 +125,15 @@ impl Grant {
         self.task.as_deref()
     }
 
-    /// This grant for a launch given the credentials `digests` are of
-    /// ([`checked_digests`]).
+    /// This grant for a launch that must never carry the credentials
+    /// `digests` are of ([`checked_digests`]).
     pub fn with_known_digests(mut self, digests: Vec<String>) -> Result<Self> {
         checked_digests(&digests)?;
         self.known_digests = digests;
         Ok(self)
     }
 
-    /// The digests of the credentials the launch was given.
+    /// The digests of the credentials the launch must never carry.
     pub fn known_digests(&self) -> &[String] {
         &self.known_digests
     }

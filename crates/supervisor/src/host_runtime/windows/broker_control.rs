@@ -46,7 +46,8 @@ enum Request {
         /// The task the launch works on; absent for a launch with none.
         #[serde(default)]
         task: Option<String>,
-        /// Digests of the credentials the launch was given; none by default.
+        /// Digests of the credentials the launch must never carry; none by
+        /// default.
         #[serde(default)]
         known_digests: Vec<String>,
     },
@@ -255,7 +256,7 @@ pub struct Admission<'a> {
     pub generation: u64,
     /// The task the launch works on, if any.
     pub task: Option<&'a str>,
-    /// Digests of the credentials the launch was given.
+    /// Digests of the credentials the launch must never carry.
     pub known_digests: &'a [String],
 }
 

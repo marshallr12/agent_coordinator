@@ -12,7 +12,10 @@
 //!
 //! The workload is still a fixture: a provider harness driver is step 8d.
 //! A fixture never submits, so every launch ends with a checkpoint saying
-//! how it exited, then a release.
+//! how it exited, then a release, after which the launch's session is
+//! closed at the service (step 8c). A launch holds no coordinator token:
+//! the calls it makes reach the coordinator through the host
+//! ([`launch_calls`]).
 use super::authority::{AttemptReader, AttemptView};
 use super::stand_in::Ledger;
 use super::supervisor::Work;
@@ -27,6 +30,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 mod access;
+pub mod launch_calls;
 pub use access::{Access, ProcessCli, ServiceApi};
 
 /// The CLI's exit code for an HTTP 409: the attempt is no longer active.
@@ -49,8 +53,10 @@ pub struct CoordinatorSettings {
     pub project_id: String,
     /// The pinned coordinator CLI.
     pub cli: PathBuf,
-    /// The protected directory holding `credentials.toml`, the binding the
-    /// CLI reads and the CLI's session state (`state`).
+    /// The protected directory holding the implementer's
+    /// `credentials.toml`, the binding the CLI reads, the CLI's session
+    /// state (`state`) and, below `reviewer`, the optional reviewer
+    /// credential and its CLI's session state.
     pub directory: PathBuf,
     /// The command every launch runs, as an argument vector. Empty: the
     /// coordinator cannot be enabled.
@@ -106,9 +112,21 @@ impl CoordinatorSettings {
         }
     }
 
-    /// The credential file the installer puts in place.
+    /// The implementer's credential file, which the installer puts in place.
     pub fn credentials(&self) -> PathBuf {
         self.directory.join("credentials.toml")
+    }
+
+    /// The reviewer's credential file, which the installer puts in place
+    /// only when the owner gives one.
+    pub fn reviewer_credentials(&self) -> PathBuf {
+        self.directory.join("reviewer").join("credentials.toml")
+    }
+
+    /// The session state and mutation journals of the CLI run with the
+    /// reviewer's credential.
+    pub fn reviewer_state(&self) -> PathBuf {
+        self.directory.join("reviewer").join("state")
     }
 
     /// The binding file the service writes for the CLI.
@@ -279,7 +297,9 @@ impl<A: Api, C: Cli> Work for CoordinatorWork<A, C> {
     }
 
     /// Checkpoints, then releases with the handoff on standard input; a 409
-    /// means the attempt had already ended.
+    /// means the attempt had already ended. Once the release is recorded
+    /// the launch's session is closed; a release that failed keeps its
+    /// session for the next try.
     fn release(&mut self, launch: &Launch, lease: &Lease, summary: &str) -> Result<()> {
         self.checkpoint(launch, lease, summary)?;
         let args = attempt_args("release", lease, true);
@@ -291,12 +311,93 @@ impl<A: Api, C: Cli> Work for CoordinatorWork<A, C> {
             "release failed: {}",
             output.failure()
         );
-        self.record(
-            "release",
-            launch,
-            lease,
-            json!({"summary": summary, "ended": ended}),
-        )
+        let fields = json!({"summary": summary, "ended": ended});
+        self.record("release", launch, lease, fields)?;
+        self.close_session(launch, lease);
+        Ok(())
+    }
+}
+
+impl<A: Api, C: Cli> CoordinatorWork<A, C> {
+    /// Closes `launch`'s coordinator session at the service, so its proof
+    /// is refused from now on. What came of it is recorded and logged,
+    /// never returned: the release stands either way.
+    fn close_session(&self, launch: &Launch, lease: &Lease) {
+        let close = self.run_close(launch);
+        if let Close::Failed(detail) = &close {
+            eprintln!("agentc-supervisor windows-service: session close: {detail}");
+        }
+        let fields = json!({"ok": close.ok(), "close": close.name()});
+        if let Err(error) = self.record("session_close", launch, lease, fields) {
+            eprintln!("agentc-supervisor windows-service: record the session close: {error:#}");
+        }
+    }
+
+    /// Runs `session close` in `launch`'s session, and runs it once more
+    /// when the first run's response is lost: the CLI sends a repeated
+    /// close to the service as well.
+    fn run_close(&self, launch: &Launch) -> Close {
+        let args = ["session".to_owned(), "close".to_owned()];
+        let first = self.cli.run(&session(launch), &args, b"");
+        if (first.as_ref()).is_ok_and(|output| output.code == Some(LOST_EXIT)) {
+            return Close::of(self.cli.run(&session(launch), &args, b""));
+        }
+        Close::of(first)
+    }
+}
+
+/// The CLI's exit code for a local failure, such as a session with no
+/// saved state.
+const LOCAL_EXIT: i32 = 2;
+/// The CLI's exit code for a transport failure, whose response may have
+/// been lost.
+const LOST_EXIT: i32 = 7;
+/// What `session close` reports for a session with no saved state.
+const SESSION_MISSING: &str = "local_session_missing";
+
+/// What closing a launch's session came to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Close {
+    /// The service closed it.
+    Closed,
+    /// The CLI holds no saved state for it: nothing to close.
+    NoSession,
+    /// It could not be closed: the CLI's exit and error code, or that the
+    /// CLI could not be run. Never the CLI's message.
+    Failed(String),
+}
+
+impl Close {
+    /// The outcome of one run of `session close`.
+    fn of(run: Result<CliOutput>) -> Self {
+        let Ok(output) = run else {
+            return Self::Failed("the CLI could not be run".to_owned());
+        };
+        if output.succeeded() {
+            return Self::Closed;
+        }
+        let failure = output.failure();
+        if failure.exit == Some(LOCAL_EXIT) && failure.code == SESSION_MISSING {
+            return Self::NoSession;
+        }
+        let exit = failure
+            .exit
+            .map_or("none".to_owned(), |code| code.to_string());
+        Self::Failed(format!("exit {exit}, error code {:?}", failure.code))
+    }
+
+    /// Whether the session is closed or never existed.
+    fn ok(&self) -> bool {
+        !matches!(self, Self::Failed(_))
+    }
+
+    /// The outcome as the ledger names it.
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Closed => "closed",
+            Self::NoSession => "nothing_to_close",
+            Self::Failed(_) => "failed",
+        }
     }
 }
 
@@ -375,7 +476,15 @@ fn bounded(summary: &str) -> String {
 
 /// The fields of a ledger event the service log names, in this order. The
 /// release's summary is left out: it is in the ledger and the coordinator.
-const LOGGED: [&str; 6] = ["task", "session", "attempt", "generation", "ok", "ended"];
+const LOGGED: [&str; 7] = [
+    "task",
+    "session",
+    "attempt",
+    "generation",
+    "ok",
+    "ended",
+    "close",
+];
 
 /// The service-log line for ledger `event` with `fields`, such as
 /// `agentc-supervisor coordinator: renew task=T session=S attempt=A generation=2`.

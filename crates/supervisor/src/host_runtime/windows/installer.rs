@@ -22,7 +22,7 @@ use crate::windows_installer::observed::ProfileState;
 use super::reader;
 use crate::windows_installer::Host;
 use crate::windows_installer::config_text;
-use crate::windows_installer::model::{Desired, ServiceSpec};
+use crate::windows_installer::model::{Desired, KeySpec, ServiceSpec};
 use crate::windows_installer::observed::{KeySource, PathState, ServiceState};
 use crate::windows_installer::plan::Action;
 use crate::windows_installer::release::Releases;
@@ -89,10 +89,11 @@ impl WindowsHost {
         files::install_key(source, &key.path, &key.access.creation_sddl()?)
     }
 
-    /// Copies this run's coordinator credential file into place under the
-    /// credential's access list, as the key is copied.
-    fn install_credential(desired: &Desired) -> Result<()> {
-        let spec = desired.credential.as_ref().context("no credential")?;
+    /// Copies this run's file for the coordinator credential `spec`, the
+    /// implementer's or the reviewer's, into place under that credential's
+    /// access list, as the key is copied.
+    fn install_credential(spec: Option<&KeySpec>) -> Result<()> {
+        let spec = spec.context("no such credential in the model")?;
         let source = spec.source.as_deref().context("no credential file")?;
         files::install_key(source, &spec.path, &spec.access.creation_sddl()?)
     }
@@ -164,7 +165,10 @@ impl Host for WindowsHost {
             }
             Action::WriteConfig { .. } => Self::write_config(desired),
             Action::InstallKey => Self::install_key(desired),
-            Action::InstallCredential => Self::install_credential(desired),
+            Action::InstallCredential => Self::install_credential(desired.credential.as_ref()),
+            Action::InstallReviewerCredential => {
+                Self::install_credential(desired.reviewer_credential.as_ref())
+            }
             Action::InstallCli => Self::install_cli(desired),
             other => {
                 let name = other.service().context("a change without a target")?;
