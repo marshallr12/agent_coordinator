@@ -33,6 +33,7 @@ use std::time::Duration;
 
 mod access;
 pub mod candidates;
+mod lapse;
 pub mod launch_calls;
 pub mod mirror;
 mod pending;
@@ -335,10 +336,7 @@ impl<A: Api, C: Cli> Work for CoordinatorWork<A, C> {
     /// while, and no claim is sent after it; one that is being sent has
     /// [`LATE_CLAIM`] left.
     fn claim(&mut self, launch: &Launch) -> Result<Lease> {
-        let mut connect = vec!["connect".to_owned(), format!("--harness={HARNESS}")];
-        let workstation = self.workstation.as_ref();
-        connect.extend(workstation.map(|name| format!("--workstation={name}")));
-        self.call(&self.interrupt.at_once(), launch, &connect, b"")?;
+        self.call(&self.interrupt.at_once(), launch, &self.connect_args(), b"")?;
         let claiming = self.interrupt.letting_end(LATE_CLAIM);
         let lease = Lease::parse(&self.call(&claiming, launch, &claim_args(launch), b"")?)?;
         self.record("claim", launch, &lease, json!({}))?;
@@ -371,10 +369,11 @@ impl<A: Api, C: Cli> Work for CoordinatorWork<A, C> {
     }
 
     /// Checkpoints, then releases with the handoff on standard input; a 409
-    /// means the attempt had already ended. Once the release is recorded
-    /// the launch's session is closed; a release that failed keeps its
-    /// session for the next try. After a stop all of it has
-    /// [`LATE_RELEASE`].
+    /// means the attempt had already ended; one whose lease ran out is
+    /// recovered and released ([`lapse`]). Once the release is recorded the
+    /// launch's session is closed; a release that failed keeps its session
+    /// for the next try. After a stop all of it has [`LATE_RELEASE`], and a
+    /// lapsed attempt, whose recovery is a claim, is left to the next start.
     fn release(&mut self, launch: &Launch, lease: &Lease, summary: &str) -> Result<()> {
         let limit = self.interrupt.closing(LATE_RELEASE);
         self.checkpoint(&limit, launch, lease, summary)?;
@@ -387,6 +386,13 @@ impl<A: Api, C: Cli> Work for CoordinatorWork<A, C> {
             "release failed: {}",
             output.failure()
         );
+        let lapsed = ended && output.failure().code == lapse::LAPSED;
+        if lapsed {
+            (self.interrupt.check()).context("leave the lapsed attempt to the next start")?;
+        }
+        if lapsed {
+            self.settle_lapse(&limit, launch, lease, summary)?;
+        }
         let fields = json!({"summary": summary, "ended": ended});
         self.record("release", launch, lease, fields)?;
         self.close_session(&limit, launch, lease);
@@ -395,6 +401,15 @@ impl<A: Api, C: Cli> Work for CoordinatorWork<A, C> {
 }
 
 impl<A: Api, C: Cli> CoordinatorWork<A, C> {
+    /// `connect` of a launch's session. Connecting again gives the CLI the
+    /// project's present policy.
+    fn connect_args(&self) -> Vec<String> {
+        let mut connect = vec!["connect".to_owned(), format!("--harness={HARNESS}")];
+        let workstation = self.workstation.as_ref();
+        connect.extend(workstation.map(|name| format!("--workstation={name}")));
+        connect
+    }
+
     /// Closes `launch`'s coordinator session at the service, so its proof
     /// is refused from now on. What came of it is recorded and logged,
     /// never returned: the release stands either way.

@@ -114,7 +114,8 @@ impl Api for Queue {
     }
 
     fn task(&self, _project: &str, _task: &str) -> Result<Value> {
-        anyhow::bail!("no task detail in this test")
+        let ended = json!({"id": "a1", "generation": 1, "state": "released"});
+        Ok(json!({"revision": 1, "attempts": [ended]}))
     }
 }
 
@@ -442,7 +443,7 @@ fn a_recovered_attempt_that_already_ended_counts_as_released() {
         iterate(&mut driver, &config)
     });
     assert!(died.is_err());
-    // The lease ran out while the host was down: the release is refused
+    // The attempt had ended while the host was down: the release is refused
     // with a conflict, which settles the record all the same.
     let cli = Commands {
         releases: RefCell::new(VecDeque::from([refused(5, "lease_expired")])),

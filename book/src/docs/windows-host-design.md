@@ -5645,6 +5645,67 @@ and the owner decided on 2026-12-28 to accept this without one. So it is
 **not shown** that an installed host releases the attempt before it stops.
 Recovery after the boot is unchanged.
 
+#### A lapsed lease of the host's own, 2026-12-28
+
+When the network is away for longer than the lease, the host ends its launch
+once the service answers again, and the service refuses the release with
+`lease_expired`. In round `network-lapse` of step 8h the task then stayed
+`recovery_required`: the loop claims ordinary work only, because a recovery
+needs evidence of what the earlier holder left (task `1bfab1e8`).
+
+Of its own attempt the host has that evidence. It releases only after the
+launch has ended, it keeps none of the launch's files, and it registers no job.
+So after a release refused with `lease_expired` it now does this in the
+launch's session:
+
+1. It reads the task. If the newest attempt is another session's, or has ended,
+   it stops here.
+2. It connects the session again, to have the project's present policy, and
+   claims the task with `--mode=recovery` at the revision it read.
+3. It resolves the recovery with the disposition `restart`, since nothing of the
+   launch is kept.
+4. It releases the attempt with the summary of the refused release. The task
+   is then ready, and the next launch begins afresh.
+
+The service gives the same answer about an attempt that was released, such as
+one whose release arrived although its answer was lost. The host reads the
+attempt's state first and recovers none that was released.
+
+The recovery is an attempt too, and it can be cut off: the host may be ended in
+the middle, or an answer may be lost. The launch's record therefore stays until
+the service has given a final answer. A later try finds the recovery attempt by
+the launch's session and goes on with the step that is missing. If that attempt
+lapsed as well, it is recovered in the same way. A later try releases with the
+text of a recovered launch; the first summary is in the ledger.
+
+As with any release that failed, there are five tries, one at each poll, and
+five more after a restart. Until one gets its final answer the launch counts
+against the concurrency limit, which is one: the host claims nothing meanwhile,
+and after five failed tries nothing until it is restarted. A CLI of another
+build than the service wants is such a failure, since it sends nothing: the host
+goes on after its restart with the right CLI.
+
+The ledger's `lapse_recovery` line says what came of each try. A refusal by the
+service is final: the launch then counts as settled. A project whose
+`recovery_mode` is `manual` refuses the claim, and the task waits for a person.
+A task with an open decision refuses the resolution after the claim was made, so
+the host's recovery attempt holds it until that lease has run out, and then the
+task waits for another recovery. The launch's session stays open in both cases,
+since the service closes none that has an unresolved attempt. The same path runs
+when a supervisor that was down for longer than the lease settles its record at
+its next start. A service that was asked to stop claims no recovery: it keeps
+the launch's record, and its next start settles that.
+
+A reviewer's lapsed review needs none of this: unless the project's recovery is
+manual, the service offers it to reviewers again. A candidate that the launch had
+already pushed stays on its own reference and is not handed in.
+
+The host's part is tested with a scripted CLI. The same commands were run by
+hand with the real CLI on a local server with a lease of 30 seconds, with the
+CLI ended while it waited for the claim, for the resolution and for the release,
+and with a recovery that lapsed: each time the task was ready at the end. No
+installed host has done it yet.
+
 #### Owner runbook for phase 4c
 
 This is what the owner runs on MiniAir from an **elevated** session. Task
