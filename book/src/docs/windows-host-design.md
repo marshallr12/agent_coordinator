@@ -4107,7 +4107,7 @@ owner's decision to accept the row as it is:
 | --- | --- |
 | An update's rename of the program is refused when another program reads the file at that moment ("Access is denied"), and is asked for once only: 4 of 6 tries without a file trace and 1 of 18 under one, on the evening of 2026-12-26; none in `run4`; one more for certain in a rehearsal. Seen directly once, with Intel's `esrv_svc.exe` as the reader. Each refused update began to undo itself; the kit stopped it there, and the next update finished the undo. Nothing was lost. Once, in the rehearsal, the undo itself stopped, with every service stopped until the next update; that a refused rename caused it is inferred | `6bba4e5d`: fixed on 2026-12-28 by repeating the rename, see [step 7b](#step-7b-update-rollback-and-uninstall-2026-11-24); not yet run on an installed host |
 | The launch shell refuses every Bash here-document, since Claude Code leaves `< /dev/null` out of its command form for one. A commit command with an address in `<` and `>` was refused the same way each time; that the `<` causes it there is inferred. In the launch outputs that were kept all 16 commands refused so had one, and no command without one was. It fails closed. One launch handed in nothing because of it | `666996db`: fixed on 2026-12-28, [the `<` was the cause](#the-forms-of-a-command-with-a--in-it-2026-12-28); not yet run on an installed host |
-| After a cold boot the first clone can fail: its 300 s limit includes the check of the pinned tools. The loop's next try works | `ce6e3332` |
+| After a cold boot the first clone can fail: its 300 s limit includes the check of the pinned tools. The loop's next try works | `ce6e3332`: fixed on 2026-12-28, see [the wait for a clone](#the-wait-for-a-clone-2026-12-28); not yet run on an installed host |
 | At preshutdown the runner can be gone before the supervisor sees its launch end, so the release waits for recovery after the boot | `b6859bed` |
 | A stop is acted on only after a running check of the pinned tools, once about 9 minutes | `0d61e6a1`: fixed on 2026-12-28, see [a stop during a preparation](#a-stop-during-a-preparation-2026-12-28); not yet run on an installed host |
 | An implementer's own commands can open the processes that hold its provider token, as in step 8d | None: for the owner to judge |
@@ -5565,6 +5565,50 @@ reported at once but acted on only when the round has ended, so the 60 seconds
 do not hold for them.
 
 This has not yet been timed on an installed host.
+
+#### The wait for a clone, 2026-12-28
+
+A clone's process first holds the pinned tools to their record and only then
+runs Git. The supervisor allowed 300 seconds for both together, and after a
+restart on 2026-12-25 a preparation failed with "the clone took too long",
+which did not say in which part (task `ce6e3332`).
+
+The process now says how far it is, about once a second, on its standard
+output. The runner passes the newest report on in its answer to `cloned`, and
+the supervisor waits by it:
+
+| Part | Given up when | The error says |
+| --- | --- | --- |
+| The check of the pinned tools | It has not advanced for 120 seconds. One step is a file looked at or 64 KiB of one read | "its check of the pinned tools did not advance", and after how many steps |
+| Git | It is not done 300 seconds after the check | "its Git was not done" |
+
+The check itself is the same: every file is still hashed before Git runs, and
+a report can only lengthen the wait. A check that advances has no limit of its
+own, since an implementer's task is claimed only after the preparation. A
+review is claimed before it, and its lease of one hour is not renewed, so a
+review's 45 minutes now count from the start of the preparation instead of
+from the launch's start. A preparation that used them up starts no launch. This
+is looked at when the preparation ends: one that advances is not ended at 45
+minutes. On a disk so slow that it takes longer than the lease, the review's
+lease runs out and another reviewer may be given the review; the release that
+follows here is then refused.
+
+For each clone that was made the supervisor's log gives the time of both parts.
+One that failed is logged with its error.
+
+Measured on MiniAir on 2026-12-28 with the real clone process, a pinned copy
+of step 8h's tools (28,352 files) and this repository's mirror:
+
+| File cache | Check of the tools | Git |
+| --- | --- | --- |
+| Cold | 560 s and 512 s | 8 s and 7 s |
+| Warm | 14 s and 15 s | 6 s and 6 s |
+
+For the cold runs Windows' file cache was emptied first (the modified pages
+written, the system's cache trimmed, the standby list purged). That is a cold
+file cache without a restart, so what else a boot does at that time is not in
+the numbers. The check alone was over the old limit of 300 seconds in both
+cold runs, and it advanced all the time.
 
 #### Owner runbook for phase 4c
 

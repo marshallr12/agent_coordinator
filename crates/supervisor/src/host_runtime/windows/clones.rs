@@ -4,7 +4,9 @@
 //! and the runner service serves its pipe on one thread that may never
 //! wait that long. So the runner starts each clone as a process of its
 //! own, this program's `windows-launch-clone` ([`super::launch_clone`]),
-//! and a client asks how it goes. The process runs as the runner's
+//! and a client asks how it goes: the process says how far it is
+//! ([`super::clone_progress`]), which a thread of its own reads, so nothing
+//! here waits for it. The process runs as the runner's
 //! account, outside every launch: it may read the mirror and write the
 //! launch's directories, which the launch's own processes then work in.
 //!
@@ -15,16 +17,22 @@
 //! Each clone and the Git it runs are in a job of their own, so a clone that
 //! is given up leaves no Git behind that still writes the launch's
 //! directories.
+use super::clone_progress::{Part, Progress};
 use super::job::Job;
 use super::launch_clone::{At, Origin, is_commit_id};
 use super::pinned::Pinned;
 use crate::service::coordinator::candidates::path_with;
-use anyhow::{Context, Result, bail, ensure};
+use crate::service::interrupt::read;
+use anyhow::{Context, Result, ensure};
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Read};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 /// The process creation flag that gives a console program no window.
 const NO_WINDOW: u32 = 0x0800_0000;
@@ -46,10 +54,104 @@ pub struct CloneSettings {
     pub tools: Option<Pinned>,
 }
 
-/// A clone being made: its process, and the job that also holds its Git.
+/// How a clone goes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Going {
+    /// It is being made and is this far.
+    Making(Progress),
+    /// It was made.
+    Made(Made),
+}
+
+impl Going {
+    /// The runner's answer that says this.
+    pub fn answer(&self) -> Value {
+        match self {
+            Self::Making(progress) => {
+                json!({"done": false, "part": progress.part, "steps": progress.steps})
+            }
+            Self::Made(made) => {
+                let ms = |part: Duration| u64::try_from(part.as_millis()).unwrap_or(u64::MAX);
+                json!({"done": true, "base": made.base,
+                       "check_ms": ms(made.check), "git_ms": ms(made.git)})
+            }
+        }
+    }
+}
+
+/// A clone that was made.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Made {
+    /// The commit it was made at.
+    pub base: String,
+    /// How long its process took to start and to check the pinned tools.
+    pub check: Duration,
+    /// How long Git took after that.
+    pub git: Duration,
+}
+
+/// What a clone's process has said so far.
+struct Said {
+    progress: Progress,
+    /// When it said that Git runs.
+    git_since: Option<Instant>,
+    /// Every line that is no progress: the commit.
+    answer: String,
+}
+
+/// [`Said`], shared with the thread that reads the process.
+#[derive(Clone)]
+struct Heard(Arc<Mutex<Said>>);
+
+impl Heard {
+    /// Nothing heard yet.
+    fn new() -> Self {
+        Self(Arc::new(Mutex::new(Said {
+            progress: Progress::START,
+            git_since: None,
+            answer: String::new(),
+        })))
+    }
+
+    /// What was said, also after a thread failed while holding it.
+    fn said(&self) -> MutexGuard<'_, Said> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Takes in one line.
+    fn take(&self, line: &str) {
+        let mut said = self.said();
+        let Some(progress) = Progress::parse(line) else {
+            said.answer.push_str(line);
+            return;
+        };
+        said.progress = progress;
+        if progress.part == Part::Git {
+            said.git_since.get_or_insert_with(Instant::now);
+        }
+    }
+
+    /// Reads `pipe` to its end on a thread of its own.
+    fn listen(&self, pipe: impl Read + Send + 'static) -> JoinHandle<()> {
+        let heard = self.clone();
+        std::thread::spawn(move || {
+            let lines = BufReader::new(pipe).lines();
+            lines
+                .map_while(Result::ok)
+                .for_each(|line| heard.take(&line));
+        })
+    }
+}
+
+/// A clone being made: its process, the job that also holds its Git, and
+/// what it says.
 struct Making {
     child: Child,
     job: Job,
+    began: Instant,
+    heard: Heard,
+    listener: JoinHandle<()>,
+    errors: JoinHandle<Vec<u8>>,
 }
 
 impl Making {
@@ -62,7 +164,34 @@ impl Making {
             let _ = child.kill();
             return Err(error);
         }
-        Ok(Self { child, job })
+        let heard = Heard::new();
+        let stdout = child.stdout.take().context("the clone has no output")?;
+        Ok(Self {
+            listener: heard.listen(stdout),
+            errors: read(child.stderr.take()),
+            began: Instant::now(),
+            child,
+            job,
+            heard,
+        })
+    }
+
+    /// What the process, which has ended, came to. Whatever it left running
+    /// is ended first, so that its pipes are closed.
+    fn result(mut self) -> Result<Made> {
+        let ended = Instant::now();
+        self.job.terminate(GONE);
+        let status = self.child.wait().context("read the clone's exit")?;
+        let _ = self.listener.join();
+        let errors = self.errors.join().unwrap_or_default();
+        let errors = String::from_utf8_lossy(&errors);
+        ensure!(status.success(), "the clone failed: {}", errors.trim());
+        let said = self.heard.said();
+        let base = said.answer.trim().to_owned();
+        ensure!(is_commit_id(&base), "the clone named no commit");
+        let git_since = said.git_since.unwrap_or(self.began);
+        let (check, git) = (git_since - self.began, ended - git_since);
+        Ok(Made { base, check, git })
     }
 }
 
@@ -106,35 +235,19 @@ impl Clones {
         Ok(())
     }
 
-    /// How `launch`'s clone goes: `None` while it is being made, then,
-    /// once, the commit it was made at. A clone that failed is an error
-    /// saying why, also once.
-    pub fn poll(&mut self, launch: &str) -> Result<Option<String>> {
+    /// How `launch`'s clone goes: how far it is while it is being made,
+    /// then, once, what was made. A clone that failed is an error saying
+    /// why, also once.
+    pub fn poll(&mut self, launch: &str) -> Result<Going> {
         let making = self.running.get_mut(launch);
         let making = making.with_context(|| format!("no clone was started for launch {launch}"))?;
-        if making
-            .child
-            .try_wait()
-            .context("ask after the clone")?
-            .is_none()
-        {
-            return Ok(None);
+        let ended = making.child.try_wait().context("ask after the clone")?;
+        if ended.is_none() {
+            return Ok(Going::Making(making.heard.said().progress));
         }
-        let making = self
-            .running
-            .remove(launch)
-            .expect("the clone was just found");
-        let output = making
-            .child
-            .wait_with_output()
-            .context("read the clone's answer")?;
-        let said = |bytes: &[u8]| String::from_utf8_lossy(bytes).trim().to_owned();
-        if !output.status.success() {
-            bail!("the clone failed: {}", said(&output.stderr));
-        }
-        let base = said(&output.stdout);
-        ensure!(is_commit_id(&base), "the clone named no commit");
-        Ok(Some(base))
+        let making = self.running.remove(launch);
+        let making = making.expect("the clone was just found");
+        making.result().map(Going::Made)
     }
 
     /// Ends the clone being made for `launch`, if one is, with its Git. A
@@ -315,6 +428,42 @@ mod tests {
     }
 
     #[test]
+    fn a_clone_says_how_far_it_is_until_it_is_made_and_how_long_each_part_took() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("clone.cmd");
+        let commit = "c".repeat(40);
+        let wait = "@ping -n 3 127.0.0.1 > nul";
+        let lines = [
+            "@echo progress tools 1",
+            wait,
+            "@echo progress tools 2",
+            wait,
+            "@echo progress git 2",
+            wait,
+            &format!("@echo {commit}"),
+        ];
+        std::fs::write(&script, lines.join("\r\n")).unwrap();
+        let mut clones = Clones::run_by(Some(settings()), &script);
+        clones.start("l1", &main(), Path::new("x")).unwrap();
+        let mut seen = Vec::new();
+        let made = loop {
+            match clones.poll("l1").unwrap() {
+                Going::Making(progress) if seen.last() == Some(&progress) => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Going::Making(progress) => seen.push(progress),
+                Going::Made(made) => break made,
+            }
+        };
+        let said = |part, steps| Progress { part, steps };
+        let (one, two) = (said(Part::Tools, 1), said(Part::Tools, 2));
+        assert!(seen.ends_with(&[one, two, said(Part::Git, 2)]), "{seen:?}");
+        assert_eq!(made.base, commit);
+        let second = Duration::from_secs(1);
+        assert!(made.check > 3 * second && made.git > second, "{made:?}");
+    }
+
+    #[test]
     fn a_clone_that_fails_is_reported_once_with_what_it_said() {
         let shell = PathBuf::from(std::env::var("ComSpec").unwrap());
         let mut clones = Clones::run_by(Some(settings()), &shell);
@@ -327,7 +476,7 @@ mod tests {
         );
         let failed = loop {
             match clones.poll("l1") {
-                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
+                Ok(Going::Making(_)) => std::thread::sleep(Duration::from_millis(50)),
                 other => break other,
             }
         };

@@ -434,13 +434,27 @@ fn a_launch_past_its_limit_is_ended() {
         ..Case::default()
     };
     let (reviewer, seen, _work) = reviewer(case);
-    let mut reviewer = reviewer.within(Duration::ZERO);
+    let mut reviewer = reviewer.within(Duration::from_millis(200));
     let outcome = review::review(&mut reviewer, &RunConfig::default());
     assert!(
         matches!(outcome, ReviewOutcome::Requeued { .. }),
         "{outcome:?}"
     );
     assert!(lines(&seen).contains(&"host terminate".to_owned()));
+}
+
+#[test]
+fn a_launch_whose_preparation_used_up_the_limit_is_not_started() {
+    let (reviewer, seen, _work) = reviewer(Case::default());
+    let mut reviewer = reviewer.within(Duration::ZERO);
+    let outcome = review::review(&mut reviewer, &RunConfig::default());
+    assert!(
+        matches!(outcome, ReviewOutcome::Requeued { .. }),
+        "{outcome:?}"
+    );
+    let lines = lines(&seen);
+    assert!(!lines.contains(&"host start".to_owned()), "{lines:?}");
+    assert!(lines.contains(&"host cleanup".to_owned()), "{lines:?}");
 }
 
 #[test]

@@ -51,8 +51,10 @@ use uuid::Uuid;
 
 /// The harness name a review's session connects with.
 pub const HARNESS: &str = "agentc-supervisor-windows-reviewer";
-/// The longest a reviewer launch runs before it is ended and its review
-/// released: well inside the one-hour review lease, which is not renewed.
+/// The longest a review's launch may take, its preparation included, before
+/// it is ended and its review released: well inside the one-hour review
+/// lease, which is not renewed. A preparation is not ended at this limit; one
+/// that took longer starts no launch.
 pub const MAX_REVIEW: Duration = Duration::from_secs(45 * 60);
 /// The most refused submissions remembered; one more forgets them all,
 /// so each is looked at again.
@@ -124,7 +126,7 @@ impl<H: HostRuntime, C: Cli> HostReviewer<H, C> {
         }
     }
 
-    /// This reviewer, ending a launch after `limit`.
+    /// This reviewer, ending a launch `limit` after its preparation began.
     pub fn within(mut self, limit: Duration) -> Self {
         self.limit = limit;
         self
@@ -216,9 +218,14 @@ impl<H: HostRuntime, C: Cli> HostReviewer<H, C> {
     /// Prepares, prompts, starts and waits for `launch`, and returns what
     /// its harness wrote.
     fn run(&mut self, launch: &Launch, review: &Review, claim: &ReviewClaim) -> Result<String> {
+        let began = Instant::now();
         self.host
             .prepare(launch)
             .context("prepare the reviewer launch")?;
+        ensure!(
+            began.elapsed() <= self.limit,
+            "its preparation left the reviewer launch no time"
+        );
         let prompt = review::render_contract(
             review::WINDOWS_REVIEWER_CONTRACT,
             &self.parts.project,
@@ -229,7 +236,7 @@ impl<H: HostRuntime, C: Cli> HostReviewer<H, C> {
         self.host
             .start(launch)
             .context("start the reviewer launch")?;
-        self.wait(launch)?;
+        self.wait(launch, began)?;
         let output = self
             .host
             .output(launch)
@@ -238,12 +245,11 @@ impl<H: HostRuntime, C: Cli> HostReviewer<H, C> {
     }
 
     /// Waits until `launch` ended. It is ended here, and the review
-    /// fails, when the limit passes or the host is stopping.
-    fn wait(&mut self, launch: &Launch) -> Result<()> {
-        let started = Instant::now();
+    /// fails, when the limit since `began` passes or the host is stopping.
+    fn wait(&mut self, launch: &Launch, began: Instant) -> Result<()> {
         while self.host.observe(launch) == Observation::Running {
             let go_on = (self.parts.tick)();
-            if !go_on || started.elapsed() > self.limit {
+            if !go_on || began.elapsed() > self.limit {
                 self.host.terminate(launch);
                 bail!("the reviewer launch was stopped before it finished");
             }

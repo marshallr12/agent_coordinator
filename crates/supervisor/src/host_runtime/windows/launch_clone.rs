@@ -15,6 +15,7 @@
 //!
 //! Before Git runs, the tools are held to their pins ([`super::pinned`]),
 //! and Git reads neither the system's settings nor the account's.
+use super::clone_progress::Teller;
 use super::launch_submit::BASE_REF;
 use super::pinned::Pinned;
 use crate::clone;
@@ -23,6 +24,7 @@ use crate::service::coordinator::mirror::{commit_ref, plain_branch};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 /// The name of an implementer launch's clone in its working directory.
 pub const CLONE_DIR: &str = "clone";
@@ -68,11 +70,19 @@ pub struct Wanted {
 }
 
 /// Makes the tree `wanted` describes and returns the commit it was made
-/// at: what the `windows-launch-clone` subcommand prints.
+/// at: what the `windows-launch-clone` subcommand prints, after the lines
+/// that say how far it is ([`super::clone_progress`]).
 pub fn run(wanted: &Wanted) -> Result<String> {
+    let teller = Rc::new(Teller::default());
     if let Some(tools) = &wanted.tools {
-        tools.check().context("Git is not run")?;
+        let steps = teller.clone();
+        let step = move || {
+            steps.step();
+            Ok(())
+        };
+        tools.check_stepping(step).context("Git is not run")?;
     }
+    teller.git();
     let (from, at) = ((&wanted.origin, &*wanted.mirror), &*wanted.revision);
     match &wanted.branch {
         Some(branch) => create(from, (branch, at), &wanted.dest)?,

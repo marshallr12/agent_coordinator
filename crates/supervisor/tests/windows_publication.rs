@@ -693,7 +693,7 @@ fn lost() -> String {
 
 mod hand_in {
     use super::*;
-    use agentc_supervisor::host_runtime::windows::clones::{CloneSettings, Clones};
+    use agentc_supervisor::host_runtime::windows::clones::{CloneSettings, Clones, Going};
     use agentc_supervisor::host_runtime::windows::launch_calls_pipe::LaunchCallsServer;
     use agentc_supervisor::host_runtime::windows::launch_clone::{self, At, Origin};
     use agentc_supervisor::host_runtime::windows::launch_coordinator_pipe::{
@@ -842,8 +842,8 @@ mod hand_in {
         clones.start("l1", &at, dest).unwrap();
         loop {
             match clones.poll("l1").unwrap() {
-                Some(base) => return base,
-                None => std::thread::sleep(Duration::from_millis(100)),
+                Going::Made(made) => return made.base,
+                Going::Making(_) => std::thread::sleep(Duration::from_millis(100)),
             }
         }
     }
