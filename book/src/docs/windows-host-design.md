@@ -2950,6 +2950,13 @@ writes one ledger line, `limit_exceeded` with `limits`, before the
 launch's `exited` line. The launch is then released and cleaned up like
 any launch that exited non-zero.
 
+Since task `d50b8d1f` the reason is found in three places: that ledger line; the
+runner's `service.log` ("launch … exceeded processes; it is stopped"), to which
+the runner service now sends its standard error as the other services do; and the
+summary of the release ("the launch exited with code 1, stopped by the host for
+going over its limit on processes"). A reviewer's launch that was stopped before
+it gave its verdict is released with the same words.
+
 Microsoft documents that delivery of these three messages to the port is
 not guaranteed. A lost message means a launch that ran into a bound is
 not stopped for it and no line is written; the bound itself still holds.
@@ -4241,6 +4248,13 @@ nor saved. No sign-out, restart or power cut was asked for: **the owner accepts
 as they are, not shown,** the power cut in the middle of an update's write
 (blocker 10) and a restart that shows `b6859bed`'s change.
 
+**The owner's decisions (2026-12-29, after the runs).** Blocker 4 is accepted without
+another run with the firewall service stopped. Blocker 11 is accepted too: the default
+limits stay, and a project of this size raises its caps. Blocker 8 stays open for a
+later run at which the owner is there for a sign-out, a restart and a power cut. The
+six findings with a task below are to be fixed in code; showing the fixes on an
+installed host takes a new approval.
+
 **The twelve blockers.** "Shown" means by the installed host at `eb4e64b`.
 
 | Blocker | State | What was seen |
@@ -4248,14 +4262,14 @@ as they are, not shown,** the power cut in the middle of an update's write
 | 1. The reviewer's own credential | Shown | The reviewer's harness holds the reviewer's own token: the control (`candidate`). From the candidate's own command 42 tries on the registry (both role accounts, the owner's, one service's key) and on the five secret files, by long and short name, were refused with "access denied"; both controls opened (`candidate-2`). Its own account's hive and the service's key can be read, by design |
 | 2. Clipboard, atoms, registry within a role | Shown | A launch can open the clipboard but cannot write to it (5), so it leaves nothing there for the next, and it read nothing. An atom that an earlier launch of the same role left is not found by the next (`attack-1`, then `attack-1b`, under the same runner processes); that the job's own atom table is the cause is read from the code. Both role accounts' registry refused from each role with a real launch's capability, but for reads of the launch's own hive, by design. Launches of one role ran one after the other, as the host runs them |
 | 3. Races, handles and links | Shown, each role | A name swapped between a directory and a junction to a guarded one, 1000 times in the implementer's launch and 816 in the reviewer's: opens were made and refused, and nothing was planted. An existing junction and symbolic link to a guarded directory were refused; the same links to an open one worked (`attack-1b`). Handles on the host's directory and the mirror could not be opened. Through a handle on a directory it may read, creating a file and deleting one that is there were refused (5) (`attack-3`, which ran on the same program while the undo of `last` was unfinished) |
-| 4. The network policy | Shown, **but for the firewall service** | In both runner accounts an app container **with** the internet and private-network capabilities was refused public IPv4 (TCP and UDP), public IPv6 and the local network by a filter (10013); with the policy removed all four connected; `install` put exactly the policy back (`policy-effect-2`). Loopback was not tried there. From a launch of each role IPv6, loopback and the local network were refused (`attack-1b`). **The firewall service stopped was not repeated at this commit**, and is open: it takes a restart. [Step 8e](#step-8e-the-launch-network-policy-decided-2026-12-08) has the earlier run |
+| 4. The network policy | Shown, **but for the firewall service** | In both runner accounts an app container **with** the internet and private-network capabilities was refused public IPv4 (TCP and UDP), public IPv6 and the local network by a filter (10013); with the policy removed all four connected; `install` put exactly the policy back (`policy-effect-2`). Loopback was not tried there. From a launch of each role IPv6, loopback and the local network were refused (`attack-1b`). **The firewall service stopped was not repeated at this commit**, and was not shown again; the owner accepts that. [Step 8e](#step-8e-the-launch-network-policy-decided-2026-12-08) has the earlier run |
 | 5. The brokers and the credentials | Shown | A reviewer's launch has no way to ask for a push, and five forbidden or forged connections were each answered 403, with a 200 for the control. The push pipe of an ended launch is gone (`attack-1b`, `attack-2`). A missing publication broker refuses the implementer (`no-publication`); a broker that answers wrongly refuses the implementer, and for egress both roles (`wrong-publication-2`, `wrong-egress`). The push key, both coordinator credentials and both provider tokens were refused to a launch of each role (`attack-1b`) and to the reviewer's candidate (`candidate-2`). Each runner account opens its own role's provider token and no other secret (`runner-secrets`) |
 | 6. The attacks from a reviewer's launch | Shown, but for the hooks | 127 attacks in a launch of each role: none got through, none was void (`attack-1b`, and again with the publication broker's directory there, `attack-2`, and in `attack-3`). Among them are the five secrets by short name, plain deletes of two files of the mirror, of the shell of the tools and of the configuration, and the owner's processes, which could not be opened and so gave no token; the network filters could not be reached (1753). `run5`'s set was run besides them in the same rounds, each role: every attack in it was refused and its controls were allowed. A launch whose boundary cannot be made is refused, each role (`no-boundary`). A launch that went for more than 16 processes, or for more memory than it may have, ended whole, each role. That the limit ended it is inferred: no log of these rounds names one, and what was seen is the launch's end with status 1 while its program was at it. With raised caps the program with the same 20 children lived, and the one for memory lived with a quarter of the memory (`limit-*`). `run6`'s failed control on the push key was taken: the file is there, and the candidate is refused it (`candidate-2`). A planted `CLAUDE.md` of 257 786 bytes was not in the reviewer's first request of 9 175 tokens. Hooks were planted for eight events and none left a mark over the six tool calls that were kept (`candidate`); **not every event occurred, and that these hooks work at all was not shown** |
 | 7. Installer drift | Shown | 29 cases of 25 kinds. `install` repaired 28, of 24 kinds, each exactly, with a clean `status` after it; for six of them the owner's source file is named again. A changed program it refuses, and the owner updates instead (`drift`, `drift-2`) |
-| 8. Crashes and interruptions with real work | **In part** | See the next table. Not run: an ordinary update during an implementer's request, push or hand-in; a sign-out, a restart or a power cut during a request, a push or a hand-in, or aimed at a reviewer's launch; whether a launch can use a publication broker that came back; a crash of the egress or the publication broker during a hand-in, and of the egress broker during a reviewer's verdict |
+| 8. Crashes and interruptions with real work | **In part** | See the next table. Not run: an ordinary update during an implementer's request, push or hand-in; a sign-out, a restart or a power cut during a request, a push or a hand-in, or aimed at a reviewer's launch; whether a launch can use a publication broker that came back; a crash of the egress or the publication broker during a hand-in, and of the egress broker during a reviewer's verdict; an update during a reviewer's verdict; a crash of the publication broker during an implementer's provider request; a loss shorter than the lease during a hand-in or a verdict |
 | 9. A loss that the brokers' traffic meets | Shown, **but for a launch that ends early in a long loss** | See the next table. A loss longer than the lease was recovered without a person twice, when the launch ended about when the network was back or after it, so that a release got an answer (`push-lapse`). When the launch ended early in the loss, the host gave up its five tries and waited for a restart by hand (`network-lapse`, a finding below) |
 | 10. The undo stopped at other stages | Shown but for the cut the owner accepts | The undo killed at `halted` (twice), `remeasured` and `restarted`: the next run ended it each time, on the installed release, with no record left (`undo-1`, `-2`, `-4`, `-5`). A kill meant for `reverting` came one stage late; an undo that had given up at `reverting`, not killed, gave up once more while the reason lasted, and the run after that ended it (`last`) |
-| 11. The workspace under the default limits | **Tried: it does not build** | The implementer's launch was ended after it had begun 23 crates; that a limit ended it is inferred. The reviewer's candidate failed with `rustc-LLVM ERROR: out of memory` (`build`). It built with 128 processes, 8 GiB a process and 20 GiB a launch (step 8h). A project of this size needs its caps raised |
+| 11. The workspace under the default limits | **Tried: it does not build** | The implementer's launch was ended after it had begun 23 crates; that a limit ended it is inferred. The reviewer's candidate failed with `rustc-LLVM ERROR: out of memory` (`build`). It built with 128 processes, 8 GiB a process and 20 GiB a launch (step 8h). A project of this size needs its caps raised; the owner keeps the defaults and accepts that |
 | 12. An unsupported harness or role | Shown | With Codex chosen the host makes no launch and says why, each role (`codex-implementer`, `codex-reviewer`). A runner that serves the other role refuses (`other-role`) |
 
 **The interruptions with the real loop and Claude launches.** Each strike came
@@ -4283,7 +4297,7 @@ each canary task that was handed in. The canary repository's `main` never moved.
 | No network for the supervisor, longer than the lease; the harness frozen meanwhile, then let go | It asked for a push twice after its lease, and both were refused as not authorized: the supervisor could not vouch for the attempt. 33 s after the network was back the host recovered the attempt, and claimed the task again, without a person (`push-lapse`) | Not run |
 | The same while the hand-in is held for 704 s | The hand-in after the lease made no submission. Recovered and claimed again without a person. The next launch's hand-in was refused three times for a reason of its own, a finding below, and the one after handed in (`push-lapse`) | Not run |
 | Cap 0; the daily spend reached | No launch, and the host says why (`cap-zero`, `spend`) | The cap of 0 is the host's. A reviewer's costs were not recorded on Windows then, so its daily cap could not trip ([step 8d](#step-8d-the-provider-harness-driver-2026-12-12)) |
-| The process cap, by a launch at work | The launch was ended at the script that went over 16; with 64 allowed the same script ran (`limits`, `budget`) | |
+| The process cap, by a launch at work | The launch was ended at the script that went over 16; with 64 allowed the same script ran (`limits`, `budget`). The reason is found in the ledger, and since `d50b8d1f` in the runner's `service.log` and in the release ([step 8f](#step-8f-resource-caps-and-quiet-hours-proposed-2026-12-10)) | |
 | Quiet hours; the budget | Asked to stop 0.3 s and 1 s after the bound; both handed in within the drain. Nothing was claimed until the quiet hours were over (`quiet`, `budget`) | |
 
 **A launch that outlives the egress broker's crash cannot use it again.** Its
@@ -4311,13 +4325,13 @@ Windows' own restart is shown for at most the first two crashes of a service.
 
 | Finding | Task |
 | --- | --- |
-| The runner's own messages reach no file, and the release of a launch that a limit ended says only that it exited with code 1. The supervisor's ledger names the limit | `d50b8d1f` |
+| The runner's own messages reach no file, and the release of a launch that a limit ended says only that it exited with code 1. The supervisor's ledger names the limit | `d50b8d1f`, changed since; not yet run on an installed host |
 | While a runner stays stopped, the supervisor renews the lease of the launch that died with it, 15 minutes here, until someone starts the runner or the budget is spent | `f1347402`, [changed since](#a-runner-that-stays-stopped-2026-12-29); not yet run on an installed host |
 | A reviewer's launch that outlives a supervisor crash runs on unwatched and without a budget; its verdict is lost and its directories stay until the runner starts again, more than a second after its stop. [Step 8d](#step-8d-the-provider-harness-driver-2026-12-12) lists this as open; it was seen here for the first time | `766582d1`, [changed since](#a-reviewers-launch-that-was-left-2026-12-29); not yet run on an installed host |
 | A release that never reached the service uses up one of the five tries. When a launch ends during a longer loss, the host gives up within two minutes and does nothing more until someone restarts it, also when the network is back | `fd3697fa`, changed since; not yet run on an installed host |
 | A push that hangs keeps the publication broker from stopping. An update and its undo then give up after 150 s each, with the other services stopped, until they are run again after the push has ended. The hang was the kit's doing | `63fe317c`, [changed since](#a-push-that-hangs-at-a-stop-2026-12-29); not yet run on an installed host |
 | The publication broker waits one second for the supervisor to confirm an attempt, and the supervisor asks the coordinator first. Three hand-ins of one launch were refused so while the attempt was current, and its finished work was lost to the next launch | `5d26be38`, changed since; not yet run on an installed host |
-| Before one reviewer's clone of a tool round the supervisor waited 8.6 minutes (`attack-2`), elsewhere the check of the tools took up to 63 seconds. New Defender signatures had been installed at that time, and the wait ended about when another script of the kit asked the supervisor to stop. The cause was not found | None |
+| Before one reviewer's clone of a tool round the supervisor waited 8.6 minutes (`attack-2`); the same step took under 2 seconds elsewhere (`NOTE-delay.txt`). New Defender signatures had been installed at that time, and the wait ended about when another script of the kit asked the supervisor to stop. The cause was not found | None |
 
 **Faults of the kit.** Some logs say something that is not so, or end with a
 finding that is the kit's and not the host's. For the rounds with a harness a note
@@ -4644,10 +4658,11 @@ so one that hung kept the service from stopping, and an update gave up after
 
 | What is under way | What happens |
 | --- | --- |
+| A push whose request or bundle is still being sent | The launch is told `bad_request` or `bundle_invalid`, as if it had stopped sending; nothing was published |
 | A push that has not begun to write | The launch is told `internal`: the broker is closing the launch, and nothing was published |
-| Git at the remote | All its commands of that push together have 20 seconds more (`REMOTE_GRACE`), from the first look at the remote for the secret scan on; then Git and everything it started is ended |
+| Git at the remote | All its commands of that push together have 20 seconds more (`REMOTE_GRACE`), from the fetch of the commits its bundle builds on; then Git and everything it started is ended |
 | A push that ends in that time | The remote is looked at as always, and the launch has 5 seconds to read the answer |
-| A command that was ended before the push | The launch is told `internal` or `push_failed`, by the step it was; nothing was published |
+| A command that was ended before the push | Nothing was published. The launch is told `bundle_invalid` for that fetch, `internal` for the secret scan's look at the remote and `push_failed` for the look at its ref. The text of the first blames the bundle or the remote, although the stop was the cause |
 | A push that was ended | The launch is told `push_failed`, never that it was accepted |
 | Git's work on the bundle in the broker's own repository | It is not cut short, but a stop does not wait for it beyond the limit below |
 
@@ -4658,11 +4673,12 @@ of the same limit; the runner is told that the close failed. The 90 seconds begi
 once the broker's control loop has seen the stop, which is normally at once. Two
 things can hold it: an answer that the runner does not read, for ten seconds, and
 the removal of the repository of a launch that has just closed, which is local
-work without a limit of its own. With the ten seconds it is 100 in all, less than
-the 120 Windows allows at preshutdown and the 150 an update waits. While no stop is asked for, a close still waits until the session
-has ended. A session of a
-hanging push normally needs about 25; revoking its token can add 30. If the
-process ends before a token was revoked, the token lapses by itself within an
+work without a limit of its own. With the ten seconds it is 100, less than the 120
+Windows allows at preshutdown and the 150 an update waits. The broker then removes
+the repositories it need not keep, which is local work without a limit too and is
+not in that sum. While no stop is asked for, a close still waits until the session
+has ended. A session of a hanging push normally needs about 25 seconds; revoking
+its token can add 30. If the process ends before a token was revoked, the token lapses by itself within an
 hour, as after a crash.
 
 A push that was ended may still have reached the remote. Its intent says so, and
@@ -4674,7 +4690,9 @@ removes the repository. A push of work in progress has no intent: its ref names
 the commit, so a second push of the same commit finds it there.
 
 The tests use a real Git push to a local repository whose hook does not return,
-or returns in time, and a remote that never answers Git's first question. This has not run on an installed host yet.
+or returns in time, and a remote that never answers Git's first question. No test
+reads the answer over a real pipe after a stop. This has not run on an installed
+host yet.
 
 **State directories.** A missing state directory is made with a protected
 access list for the broker's account, the system and administrators. Every
@@ -5992,6 +6010,9 @@ try was counted as well, and a launch that ended early in a longer loss left the
 host idle until someone restarted it (seen in
 [step 8j](#step-8j-the-blockers-of-step-8h-run-2026-12-29)). The change is
 tested with a stand-in for the CLI; it has not run on an installed host yet.
+
+A session file that the CLI cannot read or write for the moment is reported like a
+lost answer, so it is tried again at each poll too, and each try is in the log.
 
 Any other failure counts: after five of them the host claims nothing until it is
 restarted, and has five more tries then. A CLI of another build than the service

@@ -39,8 +39,6 @@ use crate::service::settings::ServiceSettings;
 use crate::service::startup;
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
-use std::fs::OpenOptions;
-use std::io::Write;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -165,25 +163,23 @@ fn ensure_state_directory(directory: &Path, owner: &str) -> Result<()> {
     reader::create_directory(directory, &sddl::state_directory(owner)?)
 }
 
-/// The service's log: standard error, which a service has nowhere to show,
-/// and `service.log` in the state directory when it can be opened.
-struct Log(Option<std::fs::File>);
+/// The service's log: this process's standard error, which goes to
+/// `service.log` in the state directory once that is opened. What the
+/// launcher and the runner say there, such as the limit a launch was
+/// stopped for, is then in the same file.
+pub struct Log;
 
 impl Log {
-    fn open(state: &Path) -> Self {
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(state.join("service.log"));
-        Self(file.ok())
+    /// Sends standard error to the log below `state`. A service whose log
+    /// cannot be opened runs without one.
+    pub fn open(state: &Path) -> Self {
+        let _ = scm::errors_to(&state.join("service.log"));
+        Self
     }
 
-    fn line(&mut self, text: &str) {
-        let line = format!("{} {text}", chrono::Utc::now().to_rfc3339());
-        eprintln!("agentc-supervisor windows-service: {line}");
-        if let Some(file) = self.0.as_mut() {
-            let _ = writeln!(file, "{line}");
-        }
+    /// Writes `text` with the time.
+    pub fn line(&mut self, text: &str) {
+        eprintln!("{} {text}", chrono::Utc::now().to_rfc3339());
     }
 }
 
@@ -397,7 +393,7 @@ mod tests {
             let (tell, ended) = channel();
             std::thread::spawn(move || {
                 let runner = Runner::new(&directory).unwrap();
-                let hub = Hub::new(&settings, host, runner, Log(None));
+                let hub = Hub::new(&settings, host, runner, Log);
                 let _ = tell.send(hub.work(served));
             });
             Self {

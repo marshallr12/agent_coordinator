@@ -110,6 +110,8 @@ struct Scripted {
     loses_records: bool,
     /// Whether a launch is removed when that is asked for.
     removes: bool,
+    /// The bounds its launch ran into.
+    exceeded: Vec<String>,
     /// How many times the host says an earlier launch may still run.
     lingers: Cell<u32>,
     started: Cell<bool>,
@@ -159,6 +161,10 @@ impl HostRuntime for Scripted {
         }
         self.looks -= 1;
         Observation::Running
+    }
+
+    fn exceeded(&mut self, _launch: &Launch) -> Vec<String> {
+        self.exceeded.clone()
     }
 
     fn request_stop(&mut self, _launch: &Launch) {}
@@ -247,6 +253,8 @@ struct Case {
     loses_records: bool,
     /// Whether the host removes the launch when asked.
     removes: bool,
+    /// The bounds the launch ran into.
+    exceeded: Vec<String>,
     /// How many times the host says an earlier launch may still run.
     lingers: u32,
 }
@@ -265,6 +273,7 @@ impl Default for Case {
             prepares: true,
             loses_records: false,
             removes: true,
+            exceeded: Vec::new(),
             lingers: 0,
             signal: Arc::default(),
         }
@@ -303,6 +312,7 @@ fn reviewer(case: Case) -> (HostReviewer<Scripted, Recording>, Seen, tempfile::T
         prepares: case.prepares,
         loses_records: case.loses_records,
         removes: case.removes,
+        exceeded: case.exceeded,
         lingers: Cell::new(case.lingers),
         started: Cell::default(),
         config: parts.config.clone(),
@@ -419,6 +429,26 @@ fn a_submission_without_a_candidate_of_this_host_is_refused_before_any_claim() {
         let held = review::review(&mut reviewer, &settings);
         assert_eq!(held, ReviewOutcome::Idle, "the submission is passed over");
     }
+}
+
+#[test]
+fn a_launch_stopped_for_a_limit_names_it_unless_it_gave_its_verdict_before() {
+    let ran = |output: String| {
+        let case = Case {
+            output,
+            exceeded: vec!["process_memory".into()],
+            ..Case::default()
+        };
+        let (mut reviewer, seen, _work) = reviewer(case);
+        review::review(&mut reviewer, &RunConfig::default());
+        lines(&seen).pop().unwrap()
+    };
+    let released = ran("{\"type\":\"system\"}\n".into());
+    let named = "stopped by the host for going over its limit on process_memory";
+    assert!(released.starts_with("cli reviews release"), "{released}");
+    assert!(released.contains(named), "{released}");
+    let decided = ran(approval());
+    assert!(decided.starts_with("cli reviews decide"), "{decided}");
 }
 
 #[test]

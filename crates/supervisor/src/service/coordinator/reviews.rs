@@ -33,7 +33,7 @@
 use super::Cli;
 use super::launch_calls::submit::CANDIDATE_REFS;
 use crate::config::Config;
-use crate::host_runtime::{HostRuntime, Observation};
+use crate::host_runtime::{HostRuntime, Observation, stopped_for};
 use crate::run_loop::review::{self, Review, ReviewClaim, ReviewDriver, Strikes};
 use crate::run_loop::review_cost::ReviewLaunch;
 use crate::run_loop::select::Choice;
@@ -420,7 +420,8 @@ impl<H: HostRuntime, C: Cli> ReviewDriver for HostReviewer<H, C> {
     }
 
     /// Writes the launch down, names its candidate, runs it to its end and
-    /// settles it, whatever its end was.
+    /// settles it, whatever its end was. One stopped for a limit before it
+    /// gave its verdict fails with that limit's name.
     fn run_reviewer(&mut self, review: &Review, claim: &ReviewClaim) -> Result<String> {
         let candidate = candidate_of(&claim.submission)?;
         let launch = self.launch_of(review, claim);
@@ -428,8 +429,15 @@ impl<H: HostRuntime, C: Cli> ReviewDriver for HostReviewer<H, C> {
         (recorded.save(&self.parts.config)).context("record the review launch")?;
         (self.parts.name)(claim.session, Some(candidate));
         let output = self.run(&launch, review, claim, &mut recorded);
+        let limits = stopped_for(&self.host.exceeded(&launch));
         self.settle(&launch, &recorded);
-        output
+        let output = output?;
+        if !limits.is_empty()
+            && review::final_verdict(claim.choice.vendor.harness, &output).is_err()
+        {
+            bail!("the reviewer launch ended without a verdict{limits}");
+        }
+        Ok(output)
     }
 
     /// Ends and removes what an earlier supervisor's reviews left.

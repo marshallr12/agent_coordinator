@@ -289,9 +289,9 @@ impl Driver for LiveDriver {
         renewal::retry_once(|| self.read_attempt_state(launch, lease))
     }
 
-    /// Releases through the CLI with the handoff on standard input, after a
-    /// renewal or release of the session that never got its answer
-    /// ([`unanswered::change`]). A 409 means that the attempt has ended: the
+    /// Releases through the CLI with the handoff on standard input, after
+    /// the session's request that never got its answer, whatever it was: also
+    /// a checkpoint or a submission of the agent ([`unanswered::change`]). A 409 means that the attempt has ended: the
     /// agent submitted or released it, or its lease ran out.
     fn release(&mut self, launch: &Launch, lease: &Lease, summary: &str) -> Result<()> {
         let cli = self.config.bin_dir.join("agent-coordinator");
