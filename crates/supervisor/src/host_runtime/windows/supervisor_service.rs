@@ -353,6 +353,14 @@ impl Fixture {
     }
 }
 
+/// The one capability every launch of the loop is given. Without it a
+/// less-privileged AppContainer is refused the machine registry keys that
+/// Win32 process creation reads, and every `CreateProcessW` in the launch
+/// fails with "Access is denied" (`tests/windows_child_start.rs`). It lets
+/// the launch read the registry keys whose access lists name it, which is
+/// most of the machine hive and of its own account's; it grants no write.
+const CHILD_START_CAPABILITY: &str = "registryRead";
+
 impl super::Planner for Fixture {
     /// The same plan for the same launch, so a restarted supervisor names
     /// the same directories. Every fixture launch's profile has the
@@ -362,7 +370,7 @@ impl super::Planner for Fixture {
         let spec = LaunchSpec {
             profile: format!("agentc.standin.{}", launch.session_id.simple()),
             less_privileged: true,
-            capabilities: Vec::new(),
+            capabilities: vec![CHILD_START_CAPABILITY.to_owned()],
             limits: self.limits,
             control: self.directory(launch, "control"),
             work: work.clone(),
@@ -481,7 +489,7 @@ mod tests {
     }
 
     #[test]
-    fn a_stand_in_launch_runs_the_fixture_in_its_own_directories_with_no_capability() {
+    fn a_stand_in_launch_runs_the_fixture_in_its_own_directories_with_registry_read_alone() {
         let settings = StandInSettings {
             fixture: vec!["fixture.exe".into(), "run".into()],
             launch_root: PathBuf::from(r"C:\launches"),
@@ -489,7 +497,8 @@ mod tests {
         };
         let (fixture, launch) = (Fixture::stand_in(&settings), launch());
         let (spec, command) = fixture.plan(&launch).unwrap();
-        assert!(spec.less_privileged && spec.capabilities.is_empty());
+        assert!(spec.less_privileged);
+        assert_eq!(spec.capabilities, ["registryRead"]);
         let id = launch.session_id.to_string();
         assert_eq!(
             spec.work,

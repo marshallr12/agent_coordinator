@@ -53,6 +53,21 @@ unsafe extern "system" {
     pub fn OpenEventW(access: u32, inherit: Bool, name: *const u16) -> Handle;
     pub fn VirtualAlloc(address: *mut c_void, size: usize, kind: u32, protect: u32) -> *mut c_void;
     pub fn LocalFree(memory: *mut c_void) -> *mut c_void;
+    pub fn CreateProcessW(
+        application: *const u16,
+        command_line: *mut u16,
+        process_security: *const c_void,
+        thread_security: *const c_void,
+        inherit: Bool,
+        flags: u32,
+        environment: *const c_void,
+        directory: *const u16,
+        startup: *const StartupInfo,
+        information: *mut ProcessInformation,
+    ) -> Bool;
+    pub fn WaitForSingleObject(handle: Handle, milliseconds: u32) -> u32;
+    pub fn GetExitCodeProcess(process: Handle, code: *mut u32) -> Bool;
+    pub fn TerminateProcess(process: Handle, code: u32) -> Bool;
     pub fn LoadLibraryW(name: *const u16) -> Handle;
     pub fn GetProcAddress(module: Handle, name: *const u8) -> *mut c_void;
 }
@@ -107,6 +122,79 @@ pub const OBJ_CASE_INSENSITIVE: u32 = 0x0040;
 unsafe extern "system" {
     pub fn NtOpenKey(key: *mut Handle, access: u32, attributes: *const ObjectAttributes) -> i32;
     pub fn RtlNtStatusToDosError(status: i32) -> u32;
+    pub fn RtlGetLastNtStatus() -> i32;
+    pub fn NtClose(handle: Handle) -> i32;
+}
+
+/// `STARTUPINFOW`: how a new process's first window and handles are set up.
+/// The fixture only ever passes it zeroed, with its size.
+#[repr(C)]
+pub struct StartupInfo {
+    pub size: u32,
+    reserved: *mut u16,
+    desktop: *mut u16,
+    title: *mut u16,
+    position: [u32; 7],
+    flags: u32,
+    show_window: u16,
+    reserved_bytes: u16,
+    reserved_pointer: *mut u8,
+    standard: [Handle; 3],
+}
+
+/// `PROCESS_INFORMATION`: the handles and ids of a created process.
+#[repr(C)]
+pub struct ProcessInformation {
+    pub process: Handle,
+    pub thread: Handle,
+    pub process_id: u32,
+    pub thread_id: u32,
+}
+
+/// Starts `application` with `command_line`, inheriting no handle and
+/// with no window, in the caller's directory and environment. Returns the
+/// new process and its first thread.
+pub fn create_process(application: &[u16], command_line: &mut [u16]) -> io::Result<(Owned, Owned)> {
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    // SAFETY: both structures are plain data for which all-zero is valid.
+    let mut startup: StartupInfo = unsafe { std::mem::zeroed() };
+    startup.size = size_of::<StartupInfo>() as u32;
+    let mut information: ProcessInformation = unsafe { std::mem::zeroed() };
+    let none = std::ptr::null();
+    // SAFETY: both strings are NUL-terminated and outlive the call, and
+    // `information` receives the handles.
+    succeeded(unsafe {
+        let (name, line) = (application.as_ptr(), command_line.as_mut_ptr());
+        let flags = CREATE_NO_WINDOW;
+        CreateProcessW(
+            name,
+            line,
+            none,
+            none,
+            0,
+            flags,
+            none,
+            none.cast(),
+            &startup,
+            &mut information,
+        )
+    })?;
+    Ok((Owned(information.process), Owned(information.thread)))
+}
+
+/// Waits up to `milliseconds` for `process` and returns its exit code; a
+/// process still running then is ended and reported as `u32::MAX`.
+pub fn exit_code(process: &Owned, milliseconds: u32) -> u32 {
+    let mut code = u32::MAX;
+    // SAFETY: the handle is live for the borrow and `code` outlives the calls.
+    unsafe {
+        if WaitForSingleObject(process.0, milliseconds) != 0 {
+            TerminateProcess(process.0, 1);
+            return u32::MAX;
+        }
+        GetExitCodeProcess(process.0, &mut code);
+    }
+    code
 }
 
 /// Opens the registry key at the full native path `path` (such as

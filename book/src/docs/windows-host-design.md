@@ -2900,6 +2900,8 @@ What the run does not show, and what it found:
   and to give the refusal a task of its own
   (`f98aae4e-d9b7-4e35-b0af-7f4e9a7d84ea`). It also matters to step 8d: a
   provider harness that starts helper processes would fail the same way.
+  That task found the cause and showed the bound on the installed host
+  the next day: [a launch's child processes](#a-launchs-child-processes-2026-12-11).
 - **Processor time under the cap.** The capped loop was charged twice the
   processor time of the uncapped one for the same count (in the second
   installation, 11,875 ms against 9,468 ms). The rate held both times;
@@ -2915,9 +2917,117 @@ What the run does not show, and what it found:
 stopped and reported; the processor cap as a measured rate; a cap of 0
 refusing admission; quiet hours stopping admission and draining a running
 launch at `drain_seconds`; the time budget draining a launch. Shown
-natively only: the process bound. The step 7d rows that name this step
+natively only in this step's run: the process bound, which task
+`f98aae4e` then showed on the installed host. The step 7d rows that name this step
 ("Limits set from configured caps" under child cleanup, and "caps and
 quiet hours" under the parent's criterion 6) stay *In part*.
+
+#### A launch's child processes (2026-12-11)
+
+Task `f98aae4e-d9b7-4e35-b0af-7f4e9a7d84ea`, on MiniAir: why a launch of the
+installed runner could start no child process in step 8f's run.
+
+**The cause.** A less-privileged AppContainer whose package has no
+`registryRead` capability is refused every `CreateProcessW`, with error 5
+(`STATUS_ACCESS_DENIED`, `0xC0000022`). The supervisor's stand-in launch
+was given no capability at all; every other launch this document records
+starting children (the prototype's, the containment probe's, a reviewer's
+candidate, `tests/windows_host.rs`) carried `registryRead`. It is not the
+runner's service account, session 0, the job or its limits, the desktop,
+or the access list of the program started: the refusal is the same for the
+owner's account in an interactive session, and it goes away with the one
+capability. No launch of an installed runner had been asked to start a
+child before step 8f (the parity map leaves that to step 8h), so nothing
+regressed.
+
+**The evidence** is native and needs no installed service.
+`tests/windows_child_start.rs` makes real contained launches through the
+interface the loop uses, differing only in their capabilities:
+
+| Launch | `cmd /c exit 3` from the launch's shell | `CreateProcessW` by full path, no shell (the fixture's `spawn-diag`) |
+|---|---|---|
+| No capability | "Access is denied.", the shell reports 5 | The fixture itself and `System32\cmd.exe`: both refused, error 5, status `0xC0000022` |
+| `registryRead` | Started; its exit code 3 came back | Both started and exited 0. A second child of the fixture, in its `child` mode, exited 0 (`spawn.boundary`): it found itself in an AppContainer with the launch's package SID, and in a job |
+| `lpacAppExperience` alone | "Access is denied.", 5 | Not run |
+
+The shell column runs wherever the test does. The other column needs the
+fixture, which the test takes from `AGENTC_TEST_PROBE_FIXTURE`; the gate
+does not set it, so that column was checked by a separate registered run
+on the candidate.
+
+The same `spawn-diag` rows show what the capability changes. Without it
+the launch is refused (error 5) `Session Manager`, `Image File Execution
+Options`, `AppCompatFlags`, the `Safer` policy key, `SideBySide` and
+`Windows NT\CurrentVersion` in the machine hive; with it each opens. Which
+of the keys process creation cannot do without was not narrowed down:
+the capability is one grant, and no narrower one exists for these keys.
+
+**Two rows of step 8f's diagnostic launches were not refused starts.** A
+`cmd` that is given another program *by its full path*, and a `dir` of its
+own work directory, both print "Access is denied." in a launch that has
+`registryRead` too, while a program named without a path starts and the
+fixture starts programs by full path. That is `cmd.exe` in this boundary
+and not process creation; why `cmd` refuses is not known, and nothing here
+depends on it. A harness should not be given `cmd` as its way to list a
+directory or to run a full path.
+
+**The change.** Every launch the supervisor's loop plans now carries
+`registryRead` and nothing else (`supervisor_service.rs`,
+`CHILD_START_CAPABILITY`), as the [launch boundary](#launch-boundary)
+already says a launch does. What it costs: such a launch can read the
+registry keys whose lists name the capability, most of the machine hive
+and of its runner account's own hive, where before the package was
+refused them. Credentials are kept out of the registry for that reason,
+and the other role's account hive stays refused by the account. Such a
+launch can also start Winsock, which a launch with no capability cannot
+([step 8e](#step-8e-the-launch-network-policy-decided-2026-12-08) found
+that): from here on it is the launch network policy that keeps a loop
+launch off the network, not the absence of a socket. Step 8e's installed
+run made its network attempts from a reviewer's candidate, which carries
+`registryRead`, and all were refused; an implementer's launch with the
+capability has not been set against the policy on the installed host, and
+this run sent nothing to the network. The role round's launches still
+carry no capability, on purpose: their rows are about the package alone.
+
+**The installed runs (2026-12-11).** With the owner's go-ahead for each,
+a release build was installed on MiniAir with defaults, by the agent in
+the owner's elevated session, with no restart and no firewall change; the
+kit is step 8f's, cut down to four rounds. There were two runs, each one
+installation with every round once, in the order below, a launch of the
+implementer runner each time; no round of either recorded a finding. Run
+1 was a build of `5382898`. It did not ask whether a started child is
+inside the launch's package, so the fixture gained the `spawn.boundary`
+row and run 2, a build of `4238975`, repeated all four rounds. The table
+is run 2; run 1's rows are the same without `spawn.boundary`. Evidence for
+both: pinned artifact `2915d1f4-1365-4414-b08c-5029d9fb7f4a`, SHA-256
+`242005baef4119902a7fb1351a437142a2f629d574178df63f258f8f95efe798`; its
+`ATTEMPTS.txt` tells the runs apart (run 2: agentc-supervisor.exe SHA-256
+`87F4D3F8...0F08497F`, fixture.exe `B09C12CB...B7B6714C`). Artifact
+`52a86620-a171-4c7b-86ac-c28a79ce05f4` is run 1 alone, published before
+run 2.
+
+| Round | The launch's first process | What the launch's output and the ledger show |
+|---|---|---|
+| within | `fixture.exe sleeper 15` | Ran to its own end, exit 0, no `limit_exceeded` |
+| children | `fixture.exe spawn-diag 25` | `spawn.self=started,exit:0` and `spawn.system=started,exit:0`: the fixture started itself and `System32\cmd.exe` with `CreateProcessW` by full path. `spawn.boundary=started,exit:0`: a child of the launch found itself in an AppContainer with the launch's package SID, and in a job. The six machine keys opened (`AppCertDlls` is absent, error 2). Exit 0, released and cleaned up |
+| shell-child | `cmd /v:on /d /c "cmd /c exit 3 & echo child=!errorlevel! & ..."` | `child=3` and no "Access is denied.": the child shell started and its exit code came back. Exit 0 |
+| processes | `fixture.exe brood 20`, the default bound of 16 | The fixture's output: "started 15 of 20; then: Not enough quota is available to process this command. (os error 1816)", sixteen processes with the fixture itself. One `limit_exceeded` line naming `processes` directly before `exited` (code 1, the runner's kill), 1.0 s after `start_result`; released and cleaned up, no launch process left |
+
+The stand-in's judge accepted the ledger after every round. `install
+--no-stand-in` then left nothing pending and `uninstall` removed
+everything but the five loaded service profiles, which wait for a restart
+as on every uninstall of this host; no policy filter was left.
+
+**Status.** Demonstrated on the installed host: a launch of the installed
+implementer runner starts child processes, from the fixture and from a
+shell; a child is in the launch's package and in a job; and the process
+bound of step 8f is stopped and reported in the stand-in's ledger. That
+the job a child reports is the launch's own is shown by the bound, which
+counted the children. Not shown: a reviewer runner's launch (none was
+queued), an implementer's launch with the capability against the network
+policy, a provider harness's own helper processes (step 8d), and which
+registry key process creation needs. The step 7d rows that name step 8f stay *In part* for the
+reasons that step gives other than the process bound.
 
 ## Local broker contracts
 
