@@ -472,13 +472,18 @@ human-required interventions: `count`, `stalled_tasks`, `lapsed_activities`,
 all ended (released, blocked, expired or canceled) without a submission.
 `no_progress` (code `stalled_queue`, counted in `stalled_queue`): the project has
 ready work (an open, unarchived, unblocked task with its dependencies done, no
-live attempt, and not waiting on review or integration) and no task progress,
+live attempt, and not waiting on review or integration) that a supervisor could
+claim, and no task progress,
 meaning a claim, checkpoint, submission, review decision or integration
 authorization or result, for more than N hours. The idle clock starts at the
 later of the last progress and the time the oldest ready task became ready (never
 before that task's `opened_at`, so a planned task admitted long after creation is not
 counted as stalled for the time it was planned), so an empty queue, or one that just
-filled, does not count. One continuing stall is
+filled, does not count. Three kinds of task are not ready work here, as in `next`:
+a `human_delivered` task; a task scoped by a decision that is unanswered, denied,
+deferred, expired or stale; and an objective with a required child that is not
+done. Once the decision is allowed or the child is done the task counts again.
+One continuing stall is
 one item, with `ready_tasks`, `idle_hours`, `threshold_hours`,
 `last_progress_at` and `stalled_since`; it clears on the next progress. N
 defaults to 6 hours and is set with `--stall-hours` or `COORDINATOR_STALL_HOURS`
