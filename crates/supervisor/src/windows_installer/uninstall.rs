@@ -23,6 +23,7 @@ use super::control::{self, RunState, STOP_ORDER, Services};
 use super::coordinator::CLI;
 use super::install::Machine;
 use super::model::{BINARY, CONFIG, Inputs, Layout, RETIRED_RUNNER, Role, Sids};
+use super::network_policy::Keys;
 use super::observed::{PathState, ProfileState};
 use super::plan;
 use super::service_sid::service_sid;
@@ -93,6 +94,7 @@ pub fn uninstall(
         ..UninstallReport::default()
     };
     remove_services(host, services, layout, &mut report)?;
+    remove_network_policy(host, layout, &mut report)?;
     reclaim_cli_state(host, layout, &mut report)?;
     for root in [&layout.program_dir, &layout.state_root] {
         remove_root(host, root, &mut report)?;
@@ -296,6 +298,21 @@ fn remove_services(
     for name in registered {
         host.delete_service(&name)?;
         report.removed.push(format!("service {name}"));
+    }
+    Ok(())
+}
+
+/// Removes the launch network policy from the filter engine, when the
+/// engine holds any of it. Its keys follow from the layout's prefix, so no
+/// record is needed. It goes after the services: no runner is left that
+/// could start a launch without it.
+fn remove_network_policy(
+    host: &mut dyn Machine,
+    layout: &Layout,
+    report: &mut UninstallReport,
+) -> Result<()> {
+    if host.remove_network_policy(&Keys::of(&layout.prefix))? {
+        report.removed.push("the launch network policy".into());
     }
     Ok(())
 }

@@ -5,6 +5,7 @@
 use super::coordinator;
 use super::journal::{Journal, Stage};
 use super::model::{Desired, Inputs, KeySpec, Layout, Overrides, ServiceSpec};
+use super::network_policy::{Keys, Spec, State};
 use super::observed::{KeySource, Observed, PathState, ProfileState, ServiceState};
 use super::plan::{self, Action, Change, Refusal};
 use anyhow::{Context, Result, bail};
@@ -27,6 +28,9 @@ pub trait Host {
     /// can be used, and whether the one at `installed` already holds the
     /// same bytes.
     fn key_source(&self, source: &str, installed: Option<&str>) -> KeySource;
+    /// What the filter engine holds of the launch network policy `spec`,
+    /// its objects' access lists included.
+    fn network_policy(&self, spec: &Spec) -> Result<State>;
     /// The names of every privilege the token of `process` holds.
     fn privileges(&self, process: u32) -> Result<Vec<String>>;
     /// Makes one change.
@@ -68,6 +72,9 @@ pub trait Machine: Host {
     /// Deletes the registered service `name`; one that is not registered,
     /// or is already marked for deletion, is done.
     fn delete_service(&mut self, name: &str) -> Result<()>;
+    /// Removes the launch network policy under `keys` from the filter
+    /// engine; `false` when the engine held none of it.
+    fn remove_network_policy(&mut self, keys: &Keys) -> Result<bool>;
     /// Where the profile of the account with `sid` stands.
     fn profile(&self, sid: &str) -> Result<ProfileState>;
     /// Deletes the unloaded profile of the account with `sid`.
@@ -139,6 +146,7 @@ pub fn observe(host: &dyn Host, desired: &Desired) -> Result<Observed> {
     }
     observe_directories(host, desired, &mut seen)?;
     observe_files(host, desired, &mut seen)?;
+    seen.network_policy = host.network_policy(&desired.network_policy)?;
     for service in &desired.services {
         let state = host.service(&service.name)?;
         seen.services.insert(service.name.clone(), state);

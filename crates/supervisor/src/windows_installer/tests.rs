@@ -97,7 +97,8 @@ fn a_clean_host_gets_the_whole_plan_in_order() {
     assert_eq!(files[2], Action::RecordRelease);
     assert!(matches!(files[3], Action::WriteConfig { .. }));
     assert_eq!(files[4], Action::InstallKey);
-    let services = &planned[directories + 5..];
+    assert_eq!(planned[directories + 5], Action::ApplyNetworkPolicy);
+    let services = &planned[directories + 6..];
     assert_eq!(services.len(), 20, "{services:?}");
     for (spec, four) in desired.services.iter().zip(services.chunks(4)) {
         let service = spec.name.clone();
@@ -406,8 +407,9 @@ fn the_generated_configuration_loads_and_carries_only_what_differs_from_its_defa
     let file: toml::Table = text.parse().unwrap();
     let keys =
         |table: &str| -> Vec<String> { file[table].as_table().unwrap().keys().cloned().collect() };
-    let reviewer_entries = ["client_sid", "egress_broker_sid", "egress_control_pipe"];
-    let mut implementer = reviewer_entries.to_vec();
+    let mut reviewer_entries = vec!["client_sid", "egress_broker_sid", "egress_control_pipe"];
+    reviewer_entries.extend(["network_policy", "network_policy_accounts"]);
+    let mut implementer = reviewer_entries.clone();
     implementer.extend(["name", "pipe_name", "serves", "state_dir"]);
     implementer.extend(["publication_broker_sid", "publication_control_pipe"]);
     implementer.sort();
@@ -922,6 +924,12 @@ fn a_change_that_does_not_take_effect_ends_the_run() {
         }
         fn key_source(&self, source: &str, installed: Option<&str>) -> KeySource {
             self.0.key_source(source, installed)
+        }
+        fn network_policy(
+            &self,
+            spec: &super::network_policy::Spec,
+        ) -> anyhow::Result<super::network_policy::State> {
+            self.0.network_policy(spec)
         }
         fn privileges(&self, process: u32) -> anyhow::Result<Vec<String>> {
             self.0.privileges(process)

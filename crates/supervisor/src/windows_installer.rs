@@ -23,6 +23,7 @@ pub mod coordinator;
 pub mod install;
 pub mod journal;
 pub mod model;
+pub mod network_policy;
 pub mod observed;
 pub mod plan;
 pub mod release;
@@ -36,6 +37,8 @@ mod fake;
 mod tests;
 #[cfg(test)]
 mod tests_coordinator;
+#[cfg(test)]
+mod tests_network_policy;
 #[cfg(test)]
 mod tests_update;
 

@@ -20,9 +20,12 @@ use crate::windows_installer::control::{RunState, Services};
 use crate::windows_installer::observed::ProfileState;
 
 use super::reader;
+use super::wfp::Engine;
+use super::wfp::policy::Policy;
 use crate::windows_installer::Host;
 use crate::windows_installer::config_text;
 use crate::windows_installer::model::{Desired, KeySpec, ServiceSpec};
+use crate::windows_installer::network_policy::{Keys, Spec, State};
 use crate::windows_installer::observed::{KeySource, PathState, ServiceState};
 use crate::windows_installer::plan::Action;
 use crate::windows_installer::release::Releases;
@@ -106,6 +109,13 @@ impl WindowsHost {
         files::copy_file(source, &cli.path)
     }
 
+    /// Puts the launch network policy into the filter engine, persistent,
+    /// in place of whatever is under its keys.
+    fn apply_network_policy(desired: &Desired) -> Result<()> {
+        let policy = Policy::of(desired.network_policy.clone());
+        policy.apply(&Engine::open(false)?)
+    }
+
     /// Makes one change to a registered service.
     fn set_service(spec: &ServiceSpec, action: &Action) -> Result<()> {
         match action {
@@ -147,6 +157,10 @@ impl Host for WindowsHost {
         files::key_source(source, installed)
     }
 
+    fn network_policy(&self, spec: &Spec) -> Result<State> {
+        Policy::of(spec.clone()).audited(&Engine::open(false)?)
+    }
+
     fn privileges(&self, process: u32) -> Result<Vec<String>> {
         tokens::privileges(process)
     }
@@ -170,6 +184,7 @@ impl Host for WindowsHost {
                 Self::install_credential(desired.reviewer_credential.as_ref())
             }
             Action::InstallCli => Self::install_cli(desired),
+            Action::ApplyNetworkPolicy => Self::apply_network_policy(desired),
             other => {
                 let name = other.service().context("a change without a target")?;
                 let spec = desired
@@ -225,6 +240,13 @@ impl Machine for WindowsHost {
 
     fn delete_service(&mut self, name: &str) -> Result<()> {
         services::delete(name)
+    }
+
+    /// The policy is found by its keys alone: the accounts it names do not
+    /// matter to its removal, so the system's stands in for them.
+    fn remove_network_policy(&mut self, keys: &Keys) -> Result<bool> {
+        let policy = Policy::new(*keys, &["S-1-5-18".to_owned()])?;
+        policy.remove(&Engine::open(false)?)
     }
 
     fn profile(&self, sid: &str) -> Result<ProfileState> {

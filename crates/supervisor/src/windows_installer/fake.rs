@@ -6,6 +6,7 @@ use super::config_text;
 use super::control::{RunState, Services, start_line};
 use super::install::{Host, Machine};
 use super::model::{Desired, KeySpec, Layout, Recovery, Role, ServiceSpec, StartType};
+use super::network_policy::{Keys, Spec, State};
 use super::observed::{KeySource, PathState, ProfileState, ServiceState};
 use super::plan::Action;
 use super::release::Releases;
@@ -46,6 +47,8 @@ pub struct FakeHost {
     pub fail_at: Option<usize>,
     /// How many changes were applied.
     pub applied: usize,
+    /// What the filter engine holds of the launch network policy.
+    pub network_policy: State,
 }
 
 impl FakeHost {
@@ -65,6 +68,7 @@ impl FakeHost {
             tokens: BTreeMap::new(),
             fail_at: None,
             applied: 0,
+            network_policy: State::Absent,
         }
     }
 
@@ -169,6 +173,7 @@ impl FakeHost {
                 return self.install_credential(desired.reviewer_credential.as_ref(), desired);
             }
             Action::InstallCli => return self.install_cli(desired),
+            Action::ApplyNetworkPolicy => self.network_policy = State::Present,
             other => bail!("{other:?} is a service change"),
         }
         Ok(())
@@ -235,6 +240,10 @@ impl Host for FakeHost {
     fn key_source(&self, source: &str, _installed: Option<&str>) -> KeySource {
         let named = self.sources.get(source);
         named.unwrap_or(&self.key_source).clone()
+    }
+
+    fn network_policy(&self, _spec: &Spec) -> Result<State> {
+        Ok(self.network_policy.clone())
     }
 
     fn privileges(&self, process: u32) -> Result<Vec<String>> {
@@ -372,6 +381,11 @@ impl Machine for FakeHost {
     fn delete_service(&mut self, name: &str) -> Result<()> {
         self.services.remove(name);
         Ok(())
+    }
+
+    fn remove_network_policy(&mut self, _keys: &Keys) -> Result<bool> {
+        let held = std::mem::take(&mut self.network_policy);
+        Ok(held != State::Absent)
     }
 
     fn profile(&self, sid: &str) -> Result<ProfileState> {

@@ -45,6 +45,7 @@ fn helper_mode(words: &[&str]) -> i32 {
         ["read-handle", value] => read_handle(value),
         ["scheduler-connect"] => checks::scheduler::helper_status(),
         ["coordinator-connect", pipe] => crate::coordinator::connect_mode(pipe),
+        ["net-attempt", kind, target] => checks::network::attempt_mode(kind, target),
         ["exit"] => 0,
         _ => 2,
     }

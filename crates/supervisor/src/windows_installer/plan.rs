@@ -5,6 +5,7 @@
 use super::access::{ADMINISTRATORS, SYSTEM};
 use super::config_text;
 use super::model::{Desired, KeySpec, ServiceSpec};
+use super::network_policy::State;
 use super::observed::{KeySource, Observed, PathState, ServiceState};
 use super::release::Releases;
 use serde::Serialize;
@@ -36,6 +37,9 @@ pub enum Action {
     InstallReviewerCredential,
     /// Copy the coordinator CLI from this run's CLI file.
     InstallCli,
+    /// Put the launch network policy into the filter engine, whole, in
+    /// place of whatever is under its keys.
+    ApplyNetworkPolicy,
     /// Register a service, stopped.
     CreateService { service: String },
     /// Set a service's command line.
@@ -215,6 +219,7 @@ pub fn plan(desired: &Desired, observed: &Observed) -> Result<Vec<Change>, Vec<R
     files(desired, observed, &mut changes);
     secrets(desired, observed, &mut changes);
     cli(desired, observed, &mut changes);
+    network_policy(observed, &mut changes);
     for service in &desired.services {
         service_changes(service, observed.service(&service.name), &mut changes);
     }
@@ -503,6 +508,18 @@ fn cli(desired: &Desired, observed: &Observed, changes: &mut Vec<Change>) {
         let detail = format!("found SHA-256 {found}; wanted {}", cli.sha256);
         push(changes, Action::InstallCli, detail);
     }
+}
+
+/// The launch network policy is applied when the filter engine holds none
+/// of it or holds it damaged. It comes before every service, so a host
+/// whose install stopped part-way has no runner without it.
+fn network_policy(observed: &Observed, changes: &mut Vec<Change>) {
+    let detail = match &observed.network_policy {
+        State::Present => return,
+        State::Absent => "the filter engine holds none of it".to_owned(),
+        State::Damaged(faults) => format!("damaged: {}", faults.join("; ")),
+    };
+    push(changes, Action::ApplyNetworkPolicy, detail);
 }
 
 /// Makes the change to one setting of the service it is given.

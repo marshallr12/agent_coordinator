@@ -5,7 +5,8 @@
 use super::coordinator::launch_calls;
 use super::lifecycle::Limits;
 use super::pipe_policy::{checked_sid, pipe_path};
-use anyhow::{Result, ensure};
+use crate::windows_installer::network_policy::{Keys, Spec};
+use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -63,6 +64,15 @@ pub struct ServiceSettings {
     /// `reviewer`. An installed host runs one runner per role, each
     /// serving only its own (step 8b).
     pub serves: Serves,
+    /// The service prefix of the host whose launch network policy must be
+    /// in the filter engine before the runner prepares or starts a launch
+    /// (step 8e). Empty: the runner asks for no policy, as in development
+    /// and in tests; a launch's token still has no network capability.
+    /// `windows-host install` sets it with the policy it installs.
+    pub network_policy: String,
+    /// The accounts that policy names, as SID text: the two runners'.
+    /// Required with `network_policy`.
+    pub network_policy_accounts: Vec<String>,
 }
 
 /// The launches a runner prepares, by role.
@@ -115,6 +125,8 @@ impl ServiceSettings {
             publication_control_pipe: String::new(),
             publication_broker_sid: String::new(),
             launch_calls_pipe: launch_calls::DEFAULT_PIPE.into(),
+            network_policy: String::new(),
+            network_policy_accounts: Vec::new(),
         }
     }
 }
@@ -157,6 +169,21 @@ impl ServiceSettings {
         broker_pair("publication", pair)
     }
 
+    /// The launch network policy the runner asks for, when it asks for
+    /// one; an error when only one of its two entries is set or an account
+    /// is not SID text.
+    pub fn launch_policy(&self) -> Result<Option<Spec>> {
+        let (prefix, accounts) = (&self.network_policy, &self.network_policy_accounts);
+        match (prefix.is_empty(), accounts.is_empty()) {
+            (true, true) => Ok(None),
+            (false, false) => Spec::new(Keys::of(prefix), accounts).map(Some),
+            _ => bail!(
+                "windows_service.network_policy and network_policy_accounts go together: set \
+                 both or neither"
+            ),
+        }
+    }
+
     /// Refuses settings the service could not honor. The service calls it
     /// before it opens anything.
     pub fn validate(&self) -> Result<()> {
@@ -170,6 +197,7 @@ impl ServiceSettings {
         pipe_path(&self.launch_calls_pipe)?;
         self.egress()?;
         self.publication()?;
+        self.launch_policy()?;
         ensure!(
             self.status_interval_seconds >= 1,
             "windows_service.status_interval_seconds must be at least 1"
@@ -337,6 +365,32 @@ mod tests {
         assert_eq!(read.table.serves, Serves::Reviewer);
         let unknown = toml::from_str::<Holder>("[table]\nnmae = 'x'");
         assert!(unknown.is_err(), "unknown entries are still refused");
+    }
+
+    #[test]
+    fn a_runner_asks_for_no_network_policy_by_default_and_for_a_whole_one_or_none() {
+        for mut settings in [ServiceSettings::default(), ServiceSettings::reviewer()] {
+            assert_eq!(settings.launch_policy().unwrap(), None);
+            settings.network_policy = "agentc".into();
+            assert!(
+                settings.launch_policy().is_err(),
+                "a prefix without accounts"
+            );
+            settings.network_policy_accounts = vec!["S-1-5-80-1-2".into()];
+            let policy = settings.launch_policy().unwrap().unwrap();
+            assert_eq!(policy.keys, Keys::of("agentc"));
+            settings.network_policy = String::new();
+            assert!(
+                settings.launch_policy().is_err(),
+                "accounts without a prefix"
+            );
+            settings.network_policy = "agentc".into();
+            settings.network_policy_accounts = vec!["WD".into()];
+            assert!(
+                settings.launch_policy().is_err(),
+                "an account that is no SID"
+            );
+        }
     }
 
     #[test]

@@ -274,12 +274,16 @@ supervisor_sid = "S-1-5-80-3306791472-2437056731-757402864-3670258214-3591831055
 client_sid = "S-1-5-80-3306791472-2437056731-757402864-3670258214-3591831055"
 egress_broker_sid = "S-1-5-80-1897209490-1139552037-2514284598-2277624500-1663993593"
 egress_control_pipe = "agentc-egress-control"
+network_policy = "agentc"
+network_policy_accounts = ["S-1-5-80-3121910587-1885421601-361127671-679912157-2738331146", "S-1-5-80-98028746-2285156463-597573916-1049293888-2622348257"]
 
 [windows_service]
 client_sid = "S-1-5-80-3306791472-2437056731-757402864-3670258214-3591831055"
 egress_broker_sid = "S-1-5-80-1897209490-1139552037-2514284598-2277624500-1663993593"
 egress_control_pipe = "agentc-egress-control"
 name = "agentc-runner-implementer"
+network_policy = "agentc"
+network_policy_accounts = ["S-1-5-80-3121910587-1885421601-361127671-679912157-2738331146", "S-1-5-80-98028746-2285156463-597573916-1049293888-2622348257"]
 pipe_name = "agentc-runner-implementer"
 publication_broker_sid = "S-1-5-80-2610527295-3093505124-3895824955-3994243965-1923114604"
 publication_control_pipe = "agentc-publication-control"
@@ -306,7 +310,17 @@ broker at all. The reviewer runner's SID, `reviewer_runner_sid`, is written
 in `[windows_egress]` and `[windows_supervisor]` because its default is
 empty: no reviewer runner, and an egress broker that lets `runner_sid` open
 launches of both roles. `[windows_publication]` has no such entry: its
-`runner_sid` opens implementer launches only, in every configuration.
+`runner_sid` opens implementer launches only, in every configuration. Each
+runner's `network_policy` and `network_policy_accounts` are written because
+their defaults are empty, which has a runner ask for no launch network
+policy: they name the host's service prefix, from which the policy's keys
+follow, and the two runner accounts the policy applies to. A runner that has
+them prepares and starts a launch only while the filter engine holds the
+whole policy (see [the launch network policy](windows-host-design.md#step-8e-the-launch-network-policy-decided-2026-12-08)).
+The host also needs the Windows Defender Firewall service (`MpsSvc`)
+running, as Windows has it by default: while that service is stopped
+Windows creates no AppContainer profile, so a runner refuses every launch.
+Running the host without it is not supported.
 
 With a coordinator, the file also has a `[windows_supervisor.coordinator]`
 table: `enabled = true`, `service_url`, `project_id` and `fixture` as

@@ -10,6 +10,7 @@
 use super::access::{ADMINISTRATORS, AccessList, FULL, MODIFY, READ, READ_EXECUTE, SYSTEM, USERS};
 use super::config_text::{self, Settings};
 use super::coordinator::{self, CliSpec};
+use super::network_policy::{Keys, Spec};
 use super::service_sid::service_sid;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -503,6 +504,9 @@ pub struct Desired {
     pub reviewer_credential: Option<KeySpec>,
     /// The coordinator CLI, when there is a coordinator.
     pub cli: Option<CliSpec>,
+    /// The launch network policy: the filters that leave a launch of
+    /// either runner no socket (step 8e).
+    pub network_policy: Spec,
 }
 
 impl Desired {
@@ -527,6 +531,7 @@ impl Desired {
             credential: coordinator::credential(&layout, &inputs, &sids),
             reviewer_credential: coordinator::reviewer_credential(&layout, &inputs, &sids),
             cli: coordinator::cli(&layout, &inputs),
+            network_policy: network_policy(&layout, &sids)?,
             manifest: inputs.manifest()?,
             commit: coordinator_core::BUILD_SOURCE_COMMIT.to_owned(),
             binary_sha256,
@@ -584,6 +589,14 @@ impl Desired {
     pub fn service(&self, name: &str) -> Option<&ServiceSpec> {
         self.services.iter().find(|s| s.name == name)
     }
+}
+
+/// The launch network policy of the host: it names the two runner accounts,
+/// which every launch runs as, under the keys that follow from the layout's
+/// prefix.
+fn network_policy(layout: &Layout, sids: &Sids) -> Result<Spec> {
+    let accounts = Role::RUNNERS.map(|role| sids.get(role).to_owned());
+    Spec::new(Keys::of(&layout.prefix), &accounts)
 }
 
 /// How `role`'s service is registered.

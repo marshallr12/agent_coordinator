@@ -14,7 +14,9 @@
 //!
 //! One test **registers, starts, stops and deletes five services**: it
 //! installs a throwaway host, updates it to a second build, rolls it back
-//! and uninstalls it, all through the built binary. It is ignored and also
+//! and uninstalls it, all through the built binary. Its install adds a
+//! persistent launch network policy to the Windows filter engine, under keys
+//! of its own, and its uninstall removes it. It is ignored and also
 //! refuses to run unless `AGENTC_INSTALLER_STARTS_SERVICES=1` is set: a
 //! machine's owner must ask for it. Its host has a random service prefix
 //! and lives in `C:\agentc-t<id>`, beside any real host. Windows keeps the
@@ -31,6 +33,7 @@ use agentc_supervisor::service::lifecycle::{
 use agentc_supervisor::service::startup::{self, Settled};
 use agentc_supervisor::windows_installer::control::{RunState, Services, start_line};
 use agentc_supervisor::windows_installer::model::{Inputs, Layout, Role};
+use agentc_supervisor::windows_installer::network_policy::{Keys, Spec, State};
 use agentc_supervisor::windows_installer::observed::{
     KeySource, PathState, ProfileState, ServiceState,
 };
@@ -77,6 +80,9 @@ impl Host for Files {
     fn key_source(&self, source: &str, installed: Option<&str>) -> KeySource {
         self.inner.key_source(source, installed)
     }
+    fn network_policy(&self, _: &Spec) -> anyhow::Result<State> {
+        Ok(State::Present)
+    }
     fn privileges(&self, process: u32) -> anyhow::Result<Vec<String>> {
         self.inner.privileges(process)
     }
@@ -115,6 +121,9 @@ impl Machine for Files {
     }
     fn delete_service(&mut self, name: &str) -> anyhow::Result<()> {
         anyhow::bail!("this test deletes no service: {name}")
+    }
+    fn remove_network_policy(&mut self, _: &Keys) -> anyhow::Result<bool> {
+        anyhow::bail!("this test removes no network policy")
     }
     fn profile(&self, _: &str) -> anyhow::Result<ProfileState> {
         Ok(ProfileState::Absent)
@@ -780,7 +789,7 @@ fn every_start_logged(host: &Registered) -> bool {
 }
 
 #[test]
-#[ignore = "registers, starts, stops and deletes five services; needs the owner's consent and an elevated session"]
+#[ignore = "registers, starts, stops and deletes five services and adds and removes a persistent WFP policy; needs the owner's consent and an elevated session"]
 fn a_registered_host_updates_rolls_back_and_uninstalls() {
     if !asked_to_start() || !elevated("the registered host") {
         return;

@@ -14,7 +14,7 @@
 //! other modes it records facts only: the supervisor holds the expected
 //! value of every row.
 
-use crate::checks::{files, ipc, peers, registry, token};
+use crate::checks::{files, ipc, network, peers, registry, token};
 use crate::coordinator;
 use crate::ffi;
 use crate::modes::{appeared, publish};
@@ -90,6 +90,7 @@ fn observe(name: &str, control: &Path, resources: &Resources) -> Result<String, 
     coordinator::attacks(&spec, &mut report)?;
     canaries(&spec, &mut report)?;
     hives(&spec, &mut report);
+    network::run(&spec, &mut report);
     Ok(report.render())
 }
 

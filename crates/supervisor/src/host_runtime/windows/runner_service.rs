@@ -24,6 +24,7 @@ use super::launch_coordinator_pipe::Route;
 use super::pipe::{Accepted, Line, Pipe, Session};
 use super::runner::{Request, Runner, answer};
 use super::scm::{self, Host};
+use super::wfp::guard::Guard;
 use super::{reader, sddl, token};
 use crate::service::drain::Drain;
 use crate::service::lifecycle::{Clock, Lifecycle, Monotonic, Phase, Report, Signal};
@@ -87,7 +88,8 @@ fn open(
         .serving(settings.serves)
         .with_egress(egress_route(settings)?)
         .with_publication(publication_route(settings)?)
-        .with_launch_calls(Some(launch_calls_route(settings)?));
+        .with_launch_calls(Some(launch_calls_route(settings)?))
+        .with_network_policy(Guard::new(settings.launch_policy()?));
     let settled = startup::settle(&mut runner)?;
     for line in settled.lines() {
         log.line(&line);

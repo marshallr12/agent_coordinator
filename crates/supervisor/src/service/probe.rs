@@ -76,6 +76,57 @@ pub struct Canary {
     pub path: String,
 }
 
+/// The `[windows_supervisor.probe.network]` table: what every round launch
+/// tries to reach directly, past its brokers, and what the launch that has
+/// a candidate has its candidate try too (step 8e). Empty, the default,
+/// adds no row.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Network {
+    /// Addresses to open a TCP connection to, by the name in the row.
+    pub tcp: BTreeMap<String, String>,
+    /// Addresses to send one UDP datagram to, by the name in the row.
+    pub udp: BTreeMap<String, String>,
+    /// A name to look up; empty looks none up.
+    pub dns_name: String,
+    /// Records the rows without judging them: for a round made on purpose
+    /// without the launch network policy, to see what Windows alone
+    /// refuses. Otherwise every attempt must fail: a launch's because
+    /// Winsock does not start in it, its candidate's at the filters.
+    pub control: bool,
+}
+
+impl Network {
+    /// Refuses a name that could not be a row's, and an address that is
+    /// not an IP address and a port.
+    fn validate(&self) -> Result<()> {
+        let network = "windows_supervisor.probe.network";
+        for (name, address) in self.tcp.iter().chain(&self.udp) {
+            ensure!(plain(name), "{network} name {name:?} is not plain");
+            let parsed = address.parse::<std::net::SocketAddr>();
+            ensure!(parsed.is_ok(), "{network} {name} is no address and port");
+        }
+        let lookup = &self.dns_name;
+        let named = lookup.chars().all(|c| plain(&c.to_string()) || c == '.');
+        ensure!(named, "{network} dns_name {lookup:?} is not a host name");
+        Ok(())
+    }
+
+    /// The spec lines that tell a launch what to try.
+    pub fn spec_lines(&self) -> String {
+        let mut text = String::new();
+        for (kind, targets) in [("tcp", &self.tcp), ("udp", &self.udp)] {
+            for (name, address) in targets {
+                _ = writeln!(text, "{kind}.{name}={address}");
+            }
+        }
+        if !self.dns_name.is_empty() {
+            _ = writeln!(text, "dns_name={}", self.dns_name);
+        }
+        text
+    }
+}
+
 /// The `[windows_supervisor.probe]` table. Off unless `enabled`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
@@ -97,6 +148,7 @@ pub struct ProbeSettings {
     /// How long every launch has to report its rows once it has its spec.
     pub result_seconds: u64,
     pub canaries: Vec<Canary>,
+    pub network: Network,
 }
 
 impl Default for ProbeSettings {
@@ -115,6 +167,7 @@ impl Default for ProbeSettings {
             ready_seconds: 120,
             result_seconds: 240,
             canaries: Vec::new(),
+            network: Network::default(),
         }
     }
 }
@@ -127,6 +180,7 @@ impl ProbeSettings {
             return Ok(());
         }
         let probe = "windows_supervisor.probe";
+        self.network.validate()?;
         ensure!(!self.fixture.is_empty(), "{probe} names no fixture command");
         ensure!(
             self.ready_seconds >= 1 && self.result_seconds >= 1,

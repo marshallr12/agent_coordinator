@@ -449,6 +449,7 @@ impl<'a, L: Link> Round<'a, L> {
             let mut text = probe::spec_text(member, members, &self.settings.canaries, &hives);
             let pipe = &self.calls_pipe;
             text += &coordinator::spec_lines(planned, round, &closed[CLOSED_INDEX], pipe);
+            text += &self.settings.network.spec_lines();
             let mut request = planned.about("put_probe_spec");
             request["text"] = json!(text);
             let link = self.runners.of(planned.side);
@@ -636,6 +637,11 @@ impl<'a, L: Link> Round<'a, L> {
         if let Some(me) = round.iter().find(|p| p.name == member.name) {
             checks.extend(coordinator::checks(me, round, &closed[CLOSED_INDEX]));
         }
+        let with_candidate = member.name == coordinator::WITH_CANDIDATE;
+        checks.extend(expect::network_checks(
+            &self.settings.network,
+            with_candidate,
+        ));
         let text = gathered.results.get(&member.name).map(String::as_str);
         self.judged(&member.name, &checks, text.unwrap_or(""))
     }
