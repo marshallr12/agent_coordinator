@@ -1,4 +1,5 @@
 //! Protected local session diagnostics, migration, MCP adoption, and closing.
+use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
 use clap::{Args, Subcommand};
@@ -21,9 +22,22 @@ pub enum SessionCommand {
     /// Stop MCP writes and resolve their pending retries before adoption; serialize both transports afterward.
     AdoptMcp(AdoptArgs),
     /// Close this harness's own session at the service so its proof stops working.
+    /// The service refuses while the session holds an active attempt, a live or
+    /// uncertain job, or a held reservation. A closed session cannot be reopened.
     /// Marks the saved session closed; complete a lost response with `retry` or by
     /// repeating the command. `connect` then registers a fresh session.
-    Close,
+    Close(CloseArgs),
+}
+
+#[derive(Args)]
+pub struct CloseArgs {
+    /// Close even if this session is the designated reviewer of a queued or claimed
+    /// review, which will then need a human. Never overrides held work.
+    #[arg(long)]
+    force: bool,
+    /// Skip the confirmation prompt; required when not on a terminal.
+    #[arg(long)]
+    yes: bool,
 }
 
 #[derive(Args)]
@@ -143,29 +157,85 @@ pub async fn run(
         SessionCommand::Diagnose => diagnose_local(cli),
         SessionCommand::Migrate(args) => migrate(cli, context, args),
         SessionCommand::AdoptMcp(args) => adopt_mcp(cli, context, args).await,
-        SessionCommand::Close => close(cli, context).await,
+        SessionCommand::Close(args) => close(cli, context, args).await,
     }
 }
 
 /// Closes the saved session at the service through the durable mutation
 /// journal, then marks it closed locally, and returns the service response.
-/// Never registers a session: a name without saved state is an error.
-async fn close(cli: &Cli, context: &ContextData) -> Result<Value, Failure> {
+/// Never registers a session: a name without saved state is an error. The
+/// service refuses, without closing, a session that holds work or (without
+/// `--force`) is a designated reviewer; a closed session cannot be reopened,
+/// so the caller confirms first.
+async fn close(cli: &Cli, context: &ContextData, args: &CloseArgs) -> Result<Value, Failure> {
     let (_lock, path, mut saved) = load_for_close(cli, context)?;
+    let stdin = std::io::stdin();
+    let terminal = stdin.is_terminal();
+    confirm_close(
+        &saved.session.id,
+        args,
+        terminal,
+        &mut stdin.lock(),
+        &mut std::io::stderr(),
+    )?;
     let close_path = close_path(&saved.session.id);
+    let body = if args.force {
+        json!({"force": true})
+    } else {
+        json!({})
+    };
     let response = persist_and_send(
         context,
         &path,
         &mut saved,
         HttpMethod::Post,
         &close_path,
-        json!({}),
+        body,
         true,
     )
     .await?;
     let body = require_success(response)?;
     mark_closed(&path, &mut saved)?;
     Ok(body)
+}
+
+/// Asks for confirmation before closing `session_id`, which can never be
+/// reopened: `--yes` skips it, a terminal is asked, and anything else must
+/// pass `--yes`.
+fn confirm_close(
+    session_id: &str,
+    args: &CloseArgs,
+    terminal: bool,
+    input: &mut impl BufRead,
+    prompt: &mut impl Write,
+) -> Result<(), Failure> {
+    if args.yes {
+        return Ok(());
+    }
+    if !terminal {
+        return Err(Failure::local(
+            2,
+            "confirmation_required",
+            "A closed session cannot be reopened; pass --yes to close it without a terminal prompt.",
+            false,
+        ));
+    }
+    let asked = write!(
+        prompt,
+        "Close session {session_id}? It cannot be reopened; `connect` registers a fresh one. [y/N] "
+    )
+    .and_then(|()| prompt.flush());
+    let mut answer = String::new();
+    let read = asked.and_then(|()| input.read_line(&mut answer));
+    if read.is_ok() && matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+        return Ok(());
+    }
+    Err(Failure::local(
+        2,
+        "confirmation_declined",
+        "The session was not closed.",
+        false,
+    ))
 }
 
 /// Loads and locks the saved session to close, including one already marked
@@ -676,8 +746,16 @@ mod tests {
                     json!({"data":{"session_id":request.body["session_id"]}}),
                 ),
                 (0, _) => (404, error("not_found")),
+                (409, _) => (409, refusal()),
                 (status, _) => (status, error("refused")),
             }
+        }
+
+        /// The service's refusal to close a session that holds work.
+        fn refusal() -> Value {
+            let mut value = error("session_close_blocked");
+            value["error"]["message"] = json!("This session holds work: active attempt a1.");
+            value
         }
 
         /// A service error envelope with `code`.
@@ -778,10 +856,16 @@ mod tests {
                 Cli::try_parse_from(arguments).unwrap()
             }
 
-            /// Runs `session close` for session `local`.
+            /// Runs `session close --yes` for session `local`.
             async fn close(&self) -> Result<Value, Failure> {
+                self.close_with(false, true).await
+            }
+
+            /// Runs `session close` for session `local` with the given flags.
+            async fn close_with(&self, force: bool, yes: bool) -> Result<Value, Failure> {
                 let cli = self.cli(&["session", "close"]);
-                run(&cli, &self.context, &SessionCommand::Close).await
+                let command = SessionCommand::Close(CloseArgs { force, yes });
+                run(&cli, &self.context, &command).await
             }
 
             /// The requests the fake service has received.
@@ -837,6 +921,119 @@ mod tests {
             assert!(saved.closed);
             assert!(saved.pending.is_none());
             assert_eq!(saved.session.id, "session-id");
+        }
+
+        /// `session close` takes `--force` and `--yes`, both off by default.
+        #[test]
+        fn close_parses_force_and_yes() {
+            let base = [
+                "agent-coordinator",
+                "--session",
+                "local",
+                "session",
+                "close",
+            ];
+            let flags = |extra: &[&'static str]| {
+                let cli = Cli::try_parse_from(base.into_iter().chain(extra.iter().copied()));
+                match cli.unwrap().command {
+                    crate::Command::Session {
+                        command: SessionCommand::Close(args),
+                    } => (args.force, args.yes),
+                    _ => unreachable!("parsed as session close"),
+                }
+            };
+            assert_eq!(flags(&[]), (false, false));
+            assert_eq!(flags(&["--force", "--yes"]), (true, true));
+            assert_eq!(flags(&["--yes"]), (false, true));
+        }
+
+        /// Without a terminal and without `--yes`, nothing is sent or changed.
+        #[tokio::test]
+        async fn close_without_a_terminal_requires_yes() {
+            let f = fixture();
+            let failure = f.close_with(false, false).await.unwrap_err();
+            assert_eq!(failure.exit, 2);
+            assert_eq!(failure.output["error"]["code"], "confirmation_required");
+            assert!(f.seen().is_empty(), "an unconfirmed close must not be sent");
+            let saved = f.load().unwrap();
+            assert!(!saved.closed && saved.pending.is_none());
+        }
+
+        /// A terminal is asked; only y or yes confirms, anything else declines.
+        #[test]
+        fn close_confirmation_on_a_terminal_needs_an_explicit_yes() {
+            let args = CloseArgs {
+                force: false,
+                yes: false,
+            };
+            for (answer, confirmed) in [
+                ("y\n", true),
+                ("YES\n", true),
+                ("n\n", false),
+                ("\n", false),
+                ("", false),
+                ("yep\n", false),
+            ] {
+                let mut prompt = Vec::new();
+                let result = confirm_close(
+                    "session-id",
+                    &args,
+                    true,
+                    &mut answer.as_bytes(),
+                    &mut prompt,
+                );
+                assert_eq!(result.is_ok(), confirmed, "{answer:?}");
+                if !confirmed {
+                    let failure = result.unwrap_err();
+                    assert_eq!(failure.output["error"]["code"], "confirmation_declined");
+                }
+                let prompt = String::from_utf8(prompt).unwrap();
+                assert!(prompt.contains("session-id") && prompt.contains("cannot be reopened"));
+            }
+            let mut prompt = Vec::new();
+            let yes = CloseArgs {
+                force: false,
+                yes: true,
+            };
+            assert!(
+                confirm_close("session-id", &yes, true, &mut "".as_bytes(), &mut prompt).is_ok()
+            );
+            assert!(prompt.is_empty(), "--yes must not prompt");
+        }
+
+        /// `--force` is sent to the service and only then.
+        #[tokio::test]
+        async fn close_sends_force_only_when_asked() {
+            let f = fixture();
+            f.close_with(true, true).await.unwrap();
+            f.close_with(false, true).await.unwrap();
+            let seen = f.seen();
+            assert_eq!(seen[0].body, json!({"force": true}));
+            assert_eq!(seen[1].body, json!({}));
+        }
+
+        /// A refusal for held work or a designated review closes nothing: the
+        /// saved session stays open, with no pending request to replay, and
+        /// the service's code and message reach the caller.
+        #[tokio::test]
+        async fn a_refused_close_names_what_blocks_it_and_keeps_the_session_open() {
+            let f = fixture();
+            f.fail_next.store(409, Ordering::SeqCst);
+            let failure = f.close().await.unwrap_err();
+            assert_eq!(failure.output["error"]["code"], "session_close_blocked");
+            assert!(
+                failure.output["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("active attempt a1")
+            );
+            let saved = f.load().unwrap();
+            assert!(!saved.closed);
+            assert!(saved.pending.is_none());
+            assert_eq!(f.seen().len(), 1);
+            // The refusal does not replace the session, so closing later still works.
+            assert_eq!(f.close().await.unwrap()["data"]["closed"], true);
+            assert!(f.load().unwrap().closed);
         }
 
         /// A closed session refuses a proof-presenting write without a

@@ -952,6 +952,12 @@ fn print_human(command: &Command, value: &Value) {
         Command::Tasks {
             command: TasksCommand::Show(_),
         } => print_task_detail(value),
+        Command::Session {
+            command: session_adoption::SessionCommand::Close(_),
+        } => match value.pointer("/data/id").and_then(Value::as_str) {
+            Some(id) => println!("Closed session {id}."),
+            None => print_json(value.get("data").unwrap_or(value), false),
+        },
         Command::Sessions { .. } => sessions::print_table(value),
         Command::IntegratorReports {
             command: integrator_reports::IntegratorReportsCommand::List(_),

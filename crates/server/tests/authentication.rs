@@ -809,6 +809,307 @@ async fn agent_session_proofs_isolate_harnesses_and_issuing_credentials() {
         .error(StatusCode::UNAUTHORIZED, "authentication_required");
 }
 
+/// Seeds project `p1` and, for the agent session `session` issued `credential`,
+/// returns a helper that adds work rows to it.
+struct Holdings<'a> {
+    fixture: &'a Fixture,
+    principal: String,
+    credential: String,
+}
+impl<'a> Holdings<'a> {
+    async fn new(fixture: &'a Fixture, credential: &str) -> Holdings<'a> {
+        sqlx::query("INSERT INTO projects(id,name,repository_url,target_branch,created_at) VALUES('p1','P','https://example.test/p.git','main',1)")
+            .execute(&fixture.state.pool).await.unwrap();
+        let principal = sqlx::query_scalar("SELECT principal_id FROM credentials WHERE id=?")
+            .bind(credential)
+            .fetch_one(&fixture.state.pool)
+            .await
+            .unwrap();
+        Holdings {
+            fixture,
+            principal,
+            credential: credential.into(),
+        }
+    }
+    async fn exec(
+        &self,
+        query: sqlx::query::Query<'_, sqlx::Sqlite, sqlx::sqlite::SqliteArguments>,
+    ) {
+        query.execute(&self.fixture.state.pool).await.unwrap();
+    }
+    /// A task `id` in project `p1`.
+    async fn task(&self, id: &str) {
+        self.exec(sqlx::query("INSERT INTO tasks(id,project_id,title,description,acceptance_json,kind,priority,lifecycle,created_at,ready_since) VALUES(?,'p1','Task','','[]','code',1,'open',1,1)").bind(id)).await;
+    }
+    /// An attempt `id` in `state` by `session` on a new task of the same id.
+    async fn attempt(&self, id: &str, session: &str, state: &str) {
+        self.task(&format!("task-{id}")).await;
+        self.exec(sqlx::query("INSERT INTO attempts(id,project_id,task_id,owner_id,session_id,credential_id,generation,state,mode,expires_at,last_heartbeat_at,last_progress_at,created_at) VALUES(?1,'p1','task-'||?1,?2,?3,?4,1,?5,'work',1,1,1,1)")
+            .bind(id).bind(&self.principal).bind(session).bind(&self.credential).bind(state)).await;
+    }
+    async fn set_attempt_state(&self, id: &str, state: &str) {
+        self.exec(
+            sqlx::query("UPDATE attempts SET state=? WHERE id=?")
+                .bind(state)
+                .bind(id),
+        )
+        .await;
+    }
+    /// A reservation `id` in `state` on `attempt`.
+    async fn reservation(&self, id: &str, attempt: &str, state: &str) {
+        self.exec(sqlx::query("INSERT INTO reservations(id,project_id,attempt_id,generation,state,created_by,created_at) VALUES(?,'p1',?,1,?,?,1)")
+            .bind(id).bind(attempt).bind(state).bind(&self.principal)).await;
+    }
+    /// A job `id` in `state` on `attempt`, which holds reservation `reservation`.
+    async fn job(&self, id: &str, attempt: &str, reservation: &str, state: &str) {
+        self.exec(sqlx::query("INSERT INTO jobs(id,producer_id,project_id,task_id,attempt_id,generation,runner_instance_id,workstation_id,label,source_revision,source_tree,reservation_id,state,created_at) SELECT ?1,?1,'p1',task_id,id,1,'runner','host','test','rev','tree',?2,?3,1 FROM attempts WHERE id=?4")
+            .bind(id).bind(reservation).bind(state).bind(attempt)).await;
+    }
+    /// A reporter of `job` for `session` that expires at `expires_at`.
+    async fn reporter(&self, job: &str, session: &str, expires_at: i64) {
+        self.exec(sqlx::query("INSERT INTO reporters(id,job_id,principal_id,credential_id,session_id,proof_hash,expires_at,renew_until,created_at) VALUES(?1,?2,?3,?4,?5,'proof',?6,?6,1)")
+            .bind(format!("reporter-{job}")).bind(job).bind(&self.principal).bind(&self.credential).bind(session).bind(expires_at)).await;
+    }
+    /// A review activity `id` in `state` of `kind` whose submission names
+    /// `session` as its designated reviewer. The submission rests on a
+    /// released attempt `attempt` of the same session.
+    async fn review(&self, id: &str, kind: &str, state: &str, session: &str) {
+        let attempt = format!("author-{id}");
+        self.attempt(&attempt, session, "released").await;
+        let activity_task = format!("review-task-{id}");
+        self.task(&activity_task).await;
+        self.exec(sqlx::query("INSERT INTO submissions(id,project_id,task_id,attempt_id,kind,task_revision,project_policy_revision,workflow_policy_revision,summary,acceptance_evidence_json,handoff,created_by,contributor_session_id,created_at,designated_reviewer_id,designated_reviewer_session_id) VALUES(?1,'p1','task-'||?2,?2,'general',1,1,0,'s','[]','h',?3,'author',1,?3,?4)")
+            .bind(format!("submission-{id}")).bind(&attempt).bind(&self.principal).bind(session)).await;
+        self.exec(sqlx::query("INSERT INTO workflow_activities(id,project_id,subject_task_id,submission_id,activity_task_id,kind,state,created_at) VALUES(?1,'p1','task-'||?2,?3,?4,?5,?6,1)")
+            .bind(id).bind(&attempt).bind(format!("submission-{id}")).bind(activity_task).bind(kind).bind(state)).await;
+    }
+}
+
+/// The headers of agent `token`'s session `session`, closing with `key`.
+fn closing<'a>(
+    token: &'a str,
+    session: &'a str,
+    proof: &'a str,
+    key: &'a str,
+) -> Vec<(&'a str, String)> {
+    vec![
+        ("authorization", format!("Bearer {token}")),
+        ("x-coordinator-session", session.into()),
+        ("x-coordinator-session-proof", proof.into()),
+        ("idempotency-key", key.into()),
+    ]
+}
+
+/// POSTs a close of `session` with `body` under `key`.
+async fn close(
+    fixture: &Fixture,
+    token: &str,
+    session: &str,
+    proof: &str,
+    key: &str,
+    body: Value,
+) -> Reply {
+    let headers = closing(token, session, proof, key);
+    let headers: Vec<(&str, &str)> = headers.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    fixture
+        .call(
+            "POST",
+            &format!("/api/v1/sessions/{session}/close"),
+            &headers,
+            Some(body),
+        )
+        .await
+}
+
+async fn is_closed(fixture: &Fixture, session: &str) -> bool {
+    sqlx::query_scalar::<_, bool>("SELECT closed_at IS NOT NULL FROM agent_sessions WHERE id=?")
+        .bind(session)
+        .fetch_one(&fixture.state.pool)
+        .await
+        .unwrap()
+}
+
+/// An explicit close refuses a session holding an active attempt, a held
+/// reservation, or a live or uncertain job with `session_close_blocked`,
+/// naming each, and `force` never overrides it; a refusal closes nothing and
+/// leaves no receipt; once the work is resolved the same session closes.
+#[tokio::test]
+async fn explicit_session_close_refuses_held_work_with_a_stable_code() {
+    let fixture = Fixture::new().await;
+    let browser = fixture.login().await;
+    let (token, credential) = fixture.issue(&browser, "workstation").await;
+    let work = Holdings::new(&fixture, &credential).await;
+    let proof = secret();
+    fixture
+        .register(&token, "busy", &proof, "register")
+        .await
+        .ok();
+
+    work.attempt("a1", "busy", "active").await;
+    for (n, body) in [json!({}), json!({"force": true})].into_iter().enumerate() {
+        let refused = close(&fixture, &token, "busy", &proof, &format!("k{n}"), body).await;
+        refused.error(StatusCode::CONFLICT, "session_close_blocked");
+        assert_eq!(
+            refused.body["error"]["details"]["blockers"]["active_attempts"]["ids"],
+            json!(["a1"])
+        );
+        assert!(
+            refused.body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("active attempt a1")
+        );
+    }
+    assert!(!is_closed(&fixture, "busy").await);
+    let receipts: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM mutation_receipts WHERE operation LIKE '%/close'")
+            .fetch_one(&fixture.state.pool)
+            .await
+            .unwrap();
+    assert_eq!(receipts, 0, "a refusal must not leave a close receipt");
+
+    // A lapsed lease does not matter: the attempt is still active.
+    fixture
+        .clock
+        .0
+        .fetch_add(10 * 24 * 3600 * 1000, Ordering::SeqCst);
+    let refused = close(&fixture, &token, "busy", &proof, "lapsed", json!({})).await;
+    refused.error(StatusCode::CONFLICT, "session_close_blocked");
+
+    work.set_attempt_state("a1", "released").await;
+    work.reservation("r1", "a1", "held").await;
+    let refused = close(&fixture, &token, "busy", &proof, "held", json!({})).await;
+    refused.error(StatusCode::CONFLICT, "session_close_blocked");
+    assert_eq!(
+        refused.body["error"]["details"]["blockers"]["held_reservations"]["ids"],
+        json!(["r1"])
+    );
+    sqlx::query("UPDATE reservations SET state='released' WHERE id='r1'")
+        .execute(&fixture.state.pool)
+        .await
+        .unwrap();
+
+    for state in ["registered", "running", "unknown"] {
+        work.job("j1", "a1", "r1", state).await;
+        let refused = close(&fixture, &token, "busy", &proof, state, json!({})).await;
+        refused.error(StatusCode::CONFLICT, "session_close_blocked");
+        assert_eq!(
+            refused.body["error"]["details"]["blockers"]["live_jobs"]["ids"],
+            json!(["j1"]),
+            "{state}"
+        );
+        sqlx::query("DELETE FROM jobs WHERE id='j1'")
+            .execute(&fixture.state.pool)
+            .await
+            .unwrap();
+    }
+    // A finished job whose reporter is still live counts; an expired reporter does not.
+    work.job("j1", "a1", "r1", "succeeded").await;
+    let now = fixture.clock.now_ms();
+    work.reporter("j1", "busy", now + 60_000).await;
+    close(&fixture, &token, "busy", &proof, "reporter", json!({}))
+        .await
+        .error(StatusCode::CONFLICT, "session_close_blocked");
+    sqlx::query("UPDATE reporters SET expires_at=? WHERE session_id='busy'")
+        .bind(now - 1)
+        .execute(&fixture.state.pool)
+        .await
+        .unwrap();
+    assert!(!is_closed(&fixture, "busy").await);
+    close(&fixture, &token, "busy", &proof, "done", json!({}))
+        .await
+        .ok();
+    assert!(is_closed(&fixture, "busy").await);
+}
+
+/// A session that is the designated reviewer of a queued or claimed review is
+/// refused with `session_designated_reviewer` unless `force` is sent; a
+/// finished review or a different kind of activity does not count.
+#[tokio::test]
+async fn explicit_session_close_refuses_a_designated_reviewer_unless_forced() {
+    let fixture = Fixture::new().await;
+    let browser = fixture.login().await;
+    let (token, credential) = fixture.issue(&browser, "workstation").await;
+    let work = Holdings::new(&fixture, &credential).await;
+    let proof = secret();
+    for session in ["reviewer", "finished"] {
+        fixture
+            .register(&token, session, &proof, session)
+            .await
+            .ok();
+    }
+
+    work.review("done", "agent_review", "completed", "finished")
+        .await;
+    work.review("other", "integration", "queued", "finished")
+        .await;
+    close(&fixture, &token, "finished", &proof, "finished", json!({}))
+        .await
+        .ok();
+    assert!(is_closed(&fixture, "finished").await);
+
+    work.review("queued", "agent_review", "queued", "reviewer")
+        .await;
+    work.review("claimed", "either_review", "active", "reviewer")
+        .await;
+    let refused = close(&fixture, &token, "reviewer", &proof, "plain", json!({})).await;
+    refused.error(StatusCode::CONFLICT, "session_designated_reviewer");
+    assert_eq!(
+        refused.body["error"]["details"]["designated_reviews"]["ids"],
+        json!(["claimed", "queued"])
+    );
+    assert!(
+        refused.body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("need a human")
+    );
+    assert!(!is_closed(&fixture, "reviewer").await);
+
+    close(
+        &fixture,
+        &token,
+        "reviewer",
+        &proof,
+        "forced",
+        json!({"force": true}),
+    )
+    .await
+    .ok();
+    assert!(is_closed(&fixture, "reviewer").await);
+    let event: String = sqlx::query_scalar(
+        "SELECT data_json FROM events WHERE kind='agent_session_closed' AND record_id='reviewer'",
+    )
+    .fetch_one(&fixture.state.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&event).unwrap(),
+        json!({"reason":"explicit","force":true})
+    );
+    // The receipt replays after closure, and other fields are rejected.
+    close(
+        &fixture,
+        &token,
+        "reviewer",
+        &proof,
+        "forced",
+        json!({"force": true}),
+    )
+    .await
+    .ok();
+    let unknown = close(
+        &fixture,
+        &token,
+        "reviewer",
+        &proof,
+        "unknown",
+        json!({"unknown": 1}),
+    )
+    .await;
+    assert!(unknown.status.is_client_error(), "{}", unknown.text);
+}
+
 #[tokio::test]
 async fn malformed_payloads_and_login_abuse_return_stable_errors() {
     let fixture = Fixture::new().await;

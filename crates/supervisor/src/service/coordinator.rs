@@ -372,7 +372,7 @@ impl<A: Api, C: Cli> CoordinatorWork<A, C> {
     /// when the first run's response is lost: the CLI sends a repeated
     /// close to the service as well.
     fn run_close(&self, launch: &Launch) -> Close {
-        let args = ["session".to_owned(), "close".to_owned()];
+        let args = ["session".to_owned(), "close".to_owned(), "--yes".to_owned()];
         let first = self.cli.run(&session(launch), &args, b"");
         if (first.as_ref()).is_ok_and(|output| output.code == Some(LOST_EXIT)) {
             return Close::of(self.cli.run(&session(launch), &args, b""));

@@ -1442,17 +1442,31 @@ launching. Other commands on a closed saved session fail with
 `authentication_required`; run `connect` again. A saved session with an
 unresolved mutation is never replaced; run `retry` first.
 
-`agent-coordinator --session LOCAL_NAME session close` closes this harness's own
-session at the service (`POST /api/v1/sessions/{id}/close` with the session
-proof), so the proof stops working, and marks the saved session closed. With
-`--json` it prints the service response. It goes through the mutation journal:
-complete a lost response with `retry` or by repeating the command. Closing again
-asks the service again and succeeds. It never registers a session; a name with
-no saved state fails with `local_session_missing` (exit `2`), and a name with an
-unresolved earlier mutation must run `retry` first. Afterwards, commands that
-present the proof fail locally with `session_closed` (exit `3`) until `connect`
-or the `mcp-client` launcher registers a fresh session. Release the session's
-work first: the service closes it regardless.
+`agent-coordinator --session LOCAL_NAME session close [--force] [--yes]` closes this
+harness's own session at the service (`POST /api/v1/sessions/{id}/close` with the
+session proof), so the proof stops working, and marks the saved session closed. It
+never closes another session. A closed session cannot be reopened, so on a terminal it
+asks `[y/N]` first; without a terminal it fails with `confirmation_required` (exit `2`)
+unless `--yes` is given, and answering anything but `y` or `yes` fails with
+`confirmation_declined` (exit `2`). With `--json` it prints the service response; otherwise
+it reports the closed session id.
+
+The service refuses, without closing anything, while the session still holds work: it
+fails with `session_close_blocked` (exit `5`, the service's `409`) naming the active
+attempts, held reservations and live or uncertain jobs. Release the attempt and resolve
+its reservations and jobs first; `--force` does not override this. A session that is
+the designated reviewer of a queued or claimed review is refused with
+`session_designated_reviewer` unless `--force` is given; closing it then leaves each such
+review needing a human. A raw `POST` is refused the same way, so the check cannot be
+bypassed. A refusal marks nothing closed and leaves no request to retry.
+
+The close goes through the mutation journal: complete a lost response with `retry` or
+by repeating the command. Closing again asks the service again and succeeds. It never
+registers a session; a name with no saved state fails with `local_session_missing` (exit
+`2`), and a name with an unresolved earlier mutation must run `retry` first. Afterwards,
+commands that present the proof fail locally with `session_closed` (exit `3`) until
+`connect` or the `mcp-client` launcher registers a fresh session under the same local
+name.
 
 `agent-coordinator sessions list` shows the open agent sessions bound to the
 bound project — every session that acknowledged its instructions or holds an

@@ -41,6 +41,7 @@ mod recovery_evidence;
 pub mod restore;
 mod revert_rules;
 pub mod reverts;
+pub mod session_close;
 pub mod session_idle;
 pub mod state;
 pub mod state_wait;
