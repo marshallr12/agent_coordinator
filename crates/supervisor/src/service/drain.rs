@@ -11,7 +11,14 @@
 //! [`Fleet::emptied`] says the operating system confirmed it (and the fleet
 //! journaled it), so the service reports itself stopped in quiescence only
 //! when every launch it was responsible for is confirmed.
-use super::lifecycle::{Clock, Lifecycle, Phase, Report, Signal};
+//!
+//! Windows sends preshutdown to every service at once. A client that is
+//! still connected then, the supervisor, is shutting down too and has yet to
+//! see its launch end and to release its attempt. So at preshutdown a drain
+//! whose launches have all ended goes on while a client is served
+//! ([`Drain::attend`]), at most to the drain's deadline: a client that hangs
+//! costs no more than a launch that does.
+use super::lifecycle::{Clock, Lifecycle, Phase, Report, Request, Signal};
 use anyhow::Result;
 use std::collections::BTreeSet;
 
@@ -50,12 +57,19 @@ pub struct Drain {
     killed: BTreeSet<String>,
     /// Launches a failure to look was already reported for.
     complained: BTreeSet<String>,
+    /// Whether a client is being served.
+    attended: bool,
 }
 
 impl Drain {
     /// A drain that has done nothing yet.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Says whether a client is being served from now on.
+    pub fn attend(&mut self, attended: bool) {
+        self.attended = attended;
     }
 
     /// Moves the service's ending one step on.
@@ -68,7 +82,7 @@ impl Drain {
         let mut problems = Vec::new();
         match life.poll(signal) {
             Phase::Running | Phase::Stopped { .. } => {}
-            Phase::Draining { .. } => {
+            Phase::Draining { reason, .. } => {
                 for launch in fleet.unconfirmed() {
                     if self.asked.insert(launch.clone()) {
                         if let Err(error) = fleet.ask_stop(&launch) {
@@ -78,7 +92,9 @@ impl Drain {
                         self.end(fleet, &launch, &mut problems);
                     }
                 }
-                life.confirm(fleet.unconfirmed().len());
+                if !(self.attended && reason == Request::Preshutdown) {
+                    life.confirm(fleet.unconfirmed().len());
+                }
             }
             Phase::Terminating { .. } => {
                 for launch in fleet.unconfirmed() {
@@ -251,6 +267,49 @@ mod tests {
         );
         assert!(!pool.0["b"].confirmed && pool.0["b"].terminations == 0);
         assert_eq!(pool.unconfirmed(), ["b"]);
+    }
+
+    /// A service asked for `request` while a client is served and its one
+    /// launch, which obeys, runs; three seconds later.
+    fn attended(request: Request) -> (Lifecycle<Fake>, Fake, Signal, Drain, Pool) {
+        let (mut life, clock, signal, mut drain) = service();
+        let mut pool = Pool::with(&[("a", OBEYS)]);
+        drain.attend(true);
+        signal.request(request);
+        for _ in 0..3 {
+            drain.step(&mut life, &signal, &mut pool);
+            clock.advance(S);
+        }
+        assert!(pool.unconfirmed().is_empty());
+        (life, clock, signal, drain, pool)
+    }
+
+    #[test]
+    fn at_preshutdown_a_served_client_is_waited_for_after_the_last_launch_ended() {
+        let (mut life, _clock, signal, mut drain, mut pool) = attended(Request::Preshutdown);
+        let step = drain.step(&mut life, &signal, &mut pool);
+        assert!(matches!(step.report, Report::Stopping { .. }), "{step:?}");
+        drain.attend(false);
+        let step = drain.step(&mut life, &signal, &mut pool);
+        assert_eq!(step.report, Report::Stopped { quiescent: true });
+    }
+
+    #[test]
+    fn a_client_that_never_leaves_holds_the_service_to_the_deadline_and_no_longer() {
+        let (mut life, clock, signal, mut drain, mut pool) = attended(Request::Preshutdown);
+        clock.advance(6 * S);
+        let step = drain.step(&mut life, &signal, &mut pool);
+        assert!(matches!(step.report, Report::Stopping { .. }), "{step:?}");
+        clock.advance(S);
+        let step = drain.step(&mut life, &signal, &mut pool);
+        assert_eq!(step.report, Report::Stopped { quiescent: true });
+        assert!(step.problems.is_empty(), "{step:?}");
+    }
+
+    #[test]
+    fn an_ordinary_stop_waits_for_no_client() {
+        let (life, ..) = attended(Request::Stop);
+        assert_eq!(life.phase(), Phase::Stopped { quiescent: true });
     }
 
     #[test]
