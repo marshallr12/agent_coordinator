@@ -11,6 +11,7 @@ use super::lease::Lease;
 use super::live_review::LiveReviewer;
 use super::renewal::{self, AttemptEnded, CliError, attempt_state};
 use super::review::ReviewDriver;
+use super::unanswered;
 use super::{Driver, Launch};
 use crate::clone;
 use crate::config::Config;
@@ -23,6 +24,7 @@ use coordinator_client::CoordinatorClient;
 use serde_json::Value;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::process::Output;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Set by SIGTERM or SIGINT: stop claiming, drain the launch and exit.
@@ -287,8 +289,10 @@ impl Driver for LiveDriver {
         renewal::retry_once(|| self.read_attempt_state(launch, lease))
     }
 
-    /// Releases through the CLI with the handoff on standard input; a 409
-    /// means the agent already submitted or released the attempt.
+    /// Releases through the CLI with the handoff on standard input, after a
+    /// renewal or release of the session that never got its answer
+    /// ([`unanswered::change`]). A 409 means that the attempt has ended: the
+    /// agent submitted or released it, or its lease ran out.
     fn release(&mut self, launch: &Launch, lease: &Lease, summary: &str) -> Result<()> {
         let cli = self.config.bin_dir.join("agent-coordinator");
         let args = [
@@ -299,17 +303,20 @@ impl Driver for LiveDriver {
             "--input=-".into(),
         ];
         let input = serde_json::to_vec(&serde_json::json!({"summary": summary}))?;
-        let output = self
-            .host
-            .run_role(&cli, &args, &launch.clone, launch, &input)?;
-        let code = output.status.code();
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        ensure!(
-            output.status.success() || code == Some(CONFLICT_EXIT),
-            "release failed: {}",
-            stderr.trim()
-        );
-        Ok(())
+        let retry = ["--json".to_owned(), "retry".to_owned()];
+        let run = |args: &[String], input: &[u8]| {
+            (self.host).run_role(&cli, args, &launch.clone, launch, input)
+        };
+        let output = unanswered::change(
+            |output: &Output| output.status.code(),
+            || run(&args, &input),
+            || run(&retry, b""),
+            |_, _| Ok(()),
+        )?;
+        if output.status.success() || output.status.code() == Some(CONFLICT_EXIT) {
+            return Ok(());
+        }
+        Err(unanswered::failed("release", &CliError::of(&output)))
     }
 
     fn has_marker(&self, launch: &Launch, name: &str) -> bool {
