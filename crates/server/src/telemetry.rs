@@ -879,7 +879,7 @@ async fn scheduled_openings(
     .fetch_one(&mut *c)
     .await?;
     let rows = sqlx::query(concat!(
-        "SELECT id,title,origin,not_before,not_before_by,budget_held_at IS NOT NULL AS held ",
+        "SELECT id,title,origin,not_before,not_before_by,budget_held_at IS NOT NULL AS held,budget_held_limit ",
         scheduled_from!(),
         " ORDER BY not_before,id LIMIT ?"
     ))
@@ -894,7 +894,8 @@ async fn scheduled_openings(
                    "origin": r.get::<String, _>("origin"),
                    "not_before": coordinator_core::timestamp(r.get("not_before")),
                    "not_before_by": r.get::<Option<String>, _>("not_before_by"),
-                   "held_by_budget": r.get::<i64, _>("held") != 0})
+                   "held_by_budget": r.get::<i64, _>("held") != 0,
+                   "held_by_limit": r.get::<Option<String>, _>("budget_held_limit").filter(|_| r.get::<i64, _>("held") != 0)})
         })
         .collect();
     Ok(json!({

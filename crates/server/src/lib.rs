@@ -77,6 +77,7 @@ pub(crate) fn rest_router(state: AppState) -> Router {
         .merge(workflow::routes())
         .merge(next::routes())
         .merge(attention::routes())
+        .merge(admission::routes())
         .merge(account_email::routes())
         .merge(password_reset::routes())
         .merge(passkey::routes())

@@ -35,9 +35,12 @@ pub struct Config {
     pub flaky_report_expiry_days: i64,
     /// UTC hours excluded from the stall clock; none by default.
     pub quiet_hours: Option<crate::attention::QuietHours>,
-    /// Agent-created tasks without an admission class admitted per ISO week in
-    /// each project; later ones are created planned.
-    pub agent_task_weekly_budget: i64,
+    /// Human-delivered agent-created tasks without an admission class admitted
+    /// per ISO week in each project; later ones are created planned. A project
+    /// may override it.
+    pub human_task_weekly_budget: i64,
+    /// The same for the agent-created tasks a supervisor can claim.
+    pub supervisor_task_weekly_budget: i64,
     /// Names of the agent principals that may create tasks in the `canary`
     /// admission class, which the weekly budget neither counts nor holds.
     pub canary_principals: Vec<String>,
@@ -64,7 +67,8 @@ impl Default for Config {
             stall_hours: crate::attention::DEFAULT_STALL_HOURS,
             flaky_report_expiry_days: crate::integrator_reports::DEFAULT_FLAKY_REPORT_EXPIRY_DAYS,
             quiet_hours: None,
-            agent_task_weekly_budget: crate::admission::DEFAULT_WEEKLY_BUDGET,
+            human_task_weekly_budget: crate::admission::DEFAULT_HUMAN_WEEKLY_BUDGET,
+            supervisor_task_weekly_budget: crate::admission::DEFAULT_SUPERVISOR_WEEKLY_BUDGET,
             canary_principals: Vec::new(),
             fix_class_principals: Vec::new(),
             mail: None,
@@ -95,8 +99,12 @@ impl Config {
             "flaky_report_expiry_days must be 0 through 365."
         );
         anyhow::ensure!(
-            (0..=crate::admission::MAX_WEEKLY_BUDGET).contains(&self.agent_task_weekly_budget),
-            "agent_task_weekly_budget must be 0 through 10000."
+            (0..=crate::admission::MAX_WEEKLY_BUDGET).contains(&self.human_task_weekly_budget),
+            "human_task_weekly_budget must be 0 through 10000."
+        );
+        anyhow::ensure!(
+            (0..=crate::admission::MAX_WEEKLY_BUDGET).contains(&self.supervisor_task_weekly_budget),
+            "supervisor_task_weekly_budget must be 0 through 10000."
         );
         anyhow::ensure!(
             self.canary_principals

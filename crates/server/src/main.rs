@@ -53,9 +53,15 @@ struct Options {
     /// UTC hours excluded from the stall clock, as START-END (for example 22-07).
     #[arg(long, env = "COORDINATOR_QUIET_HOURS", global = true)]
     quiet_hours: Option<coordinator_server::attention::QuietHours>,
-    /// Agent-created tasks without an admission class admitted per ISO week in each project.
-    #[arg(long, env = "COORDINATOR_AGENT_TASK_WEEKLY_BUDGET", default_value_t = coordinator_server::admission::DEFAULT_WEEKLY_BUDGET, global = true)]
-    agent_task_weekly_budget: i64,
+    /// Human-delivered agent-created tasks without an admission class admitted per ISO week in each project; 14 by default.
+    #[arg(long, env = "COORDINATOR_HUMAN_TASK_WEEKLY_BUDGET", global = true)]
+    human_task_weekly_budget: Option<i64>,
+    /// The same for agent-created tasks a supervisor can claim; 100 by default.
+    #[arg(long, env = "COORDINATOR_SUPERVISOR_TASK_WEEKLY_BUDGET", global = true)]
+    supervisor_task_weekly_budget: Option<i64>,
+    /// Stands in for each of the two weekly task budgets that is not set itself.
+    #[arg(long, env = "COORDINATOR_AGENT_TASK_WEEKLY_BUDGET", global = true)]
+    agent_task_weekly_budget: Option<i64>,
     /// Comma-separated names of the agent principals that may create tasks in the `canary` admission class.
     #[arg(
         long,
@@ -241,6 +247,12 @@ async fn main() -> anyhow::Result<()> {
         _ => {}
     }
     let mail = mail_config(&options)?;
+    let (human_task_weekly_budget, supervisor_task_weekly_budget) =
+        coordinator_server::admission::service_limits(
+            options.human_task_weekly_budget,
+            options.supervisor_task_weekly_budget,
+            options.agent_task_weekly_budget,
+        );
     let config = Config {
         database_path: options.database,
         listen: options.listen,
@@ -253,7 +265,8 @@ async fn main() -> anyhow::Result<()> {
         stall_hours: options.stall_hours,
         flaky_report_expiry_days: options.flaky_report_expiry_days,
         quiet_hours: options.quiet_hours,
-        agent_task_weekly_budget: options.agent_task_weekly_budget,
+        human_task_weekly_budget,
+        supervisor_task_weekly_budget,
         canary_principals: options.canary_principals,
         fix_class_principals: options.fix_class_principals,
         mail,
@@ -500,4 +513,37 @@ async fn read_password(password_stdin: bool) -> anyhow::Result<String> {
         }
     })
     .await?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn the_weekly_task_budgets_keep_their_environment_names() {
+        let command = Options::command();
+        for (id, env) in [
+            (
+                "human_task_weekly_budget",
+                "COORDINATOR_HUMAN_TASK_WEEKLY_BUDGET",
+            ),
+            (
+                "supervisor_task_weekly_budget",
+                "COORDINATOR_SUPERVISOR_TASK_WEEKLY_BUDGET",
+            ),
+            (
+                "agent_task_weekly_budget",
+                "COORDINATOR_AGENT_TASK_WEEKLY_BUDGET",
+            ),
+        ] {
+            let argument = command
+                .get_arguments()
+                .find(|argument| argument.get_id() == id)
+                .unwrap();
+            assert_eq!(argument.get_env().unwrap(), env);
+            // Unset is told apart from any number, so the older setting can stand in.
+            assert!(argument.get_default_values().is_empty());
+        }
+    }
 }

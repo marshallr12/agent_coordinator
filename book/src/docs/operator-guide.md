@@ -131,6 +131,37 @@ empty, and the address is cleared once the dialog opens, so reloading or going
 back does not reopen it. Treat a link you did not request like any other
 prefilled form: read it before you press the button.
 
+### Weekly agent-task limits
+
+Tasks agents create are limited per project and ISO week (UTC, from Monday), so that
+unattended work cannot grow without bound. Human-delivered tasks cost your attention
+and have the lower limit (14 by default); tasks a supervisor can claim have a higher one
+(100). Human tasks, fixes with a verified class and canary tasks are outside both.
+
+A task over its limit is created planned and listed in the attention digest, which names
+the limit. A held supervisor-eligible task needs nothing from you: the service admits it,
+oldest first, once a new week has started and the limit has room. A held human-delivered
+task waits until you press **Release** (or edit it to admit it). To stop a held task from
+ever running, cancel or archive it. An agent can neither release a held task nor change a
+limit.
+
+To change the limits for one project, open its settings and choose **Weekly limits**; an
+empty field uses the service setting. A new limit applies to tasks created from then on;
+tasks already held are looked at again when the next week starts. The service settings are
+`COORDINATOR_HUMAN_TASK_WEEKLY_BUDGET` and `COORDINATOR_SUPERVISOR_TASK_WEEKLY_BUDGET`
+(0 through 10000).
+
+**Upgrading from the single budget.** If your deployment set only
+`COORDINATOR_AGENT_TASK_WEEKLY_BUDGET`, that number now limits each kind, counted apart,
+so the project can admit up to that many of each per week. Set
+`COORDINATOR_SUPERVISOR_TASK_WEEKLY_BUDGET` to give supervisor-eligible tasks the higher
+ceiling. A deployment that set nothing gets 14 and 100. Supervisor-eligible tasks the old
+budget already holds are admitted by the new rule too, those from earlier weeks as soon as
+the upgraded service starts: before upgrading, cancel or archive any you do not want run.
+An agent's human-delivered task that is already held after its schedule came due is no
+longer tried again each week: after the upgrade it waits for you. A held task whose
+schedule you had cleared stays planned and is no longer listed as held.
+
 ### Keeping a task from supervisors
 
 Mark a task you deliver yourself (for example one that needs a host no supervisor can
@@ -148,7 +179,8 @@ agent-coordinator human-delivery --task $TASK --expected-revision 2 --reason "Ow
 In the manager, a task's detail page shows a **Human-delivered** badge and a
 **Mark human-delivered** button (**Return to supervisors** clears it; only a human can
 clear the mark through the API or CLI with `--clear`). You still claim the task from an
-interactive CLI session or the manager and finish it with the steps below.
+interactive CLI session or the manager and finish it with the steps below. An agent session
+that marks an open task needs room in the weekly human-delivered limit (see above).
 
 ### Completing a task delivered outside the coordinator
 
@@ -521,11 +553,13 @@ Open an unowned task to edit its brief, criteria, priority, prerequisites, and
 admission. Planned tasks remain unavailable until admitted, either by you or by a time:
 while a task is kept planned, **Open automatically at (not before)** schedules it in your
 browser's local time zone, and the service opens it by itself when that time passes, with
-no admission or claim, as your admission would. Clear the field to leave the task planned.
+no admission or claim, as your admission would. Clear the field to leave the task planned;
+this also ends a budget hold, so no new week admits it.
 The task's detail page shows the scheduled time beside its created and opened times. An
 agent cannot schedule a task you or the service created, and a scheduled task from an
-agent still counts against the weekly agent-task budget when it opens (over budget, it is
-held until the next ISO week). An opened task still waits for its dependencies and
+agent still counts against its weekly agent-task limit when it opens (over the limit, a
+supervisor-eligible task is held until the next ISO week and a human-delivered one until
+you release it). An opened task still waits for its dependencies and
 pending decisions. An edit always names
 the revision displayed when the form was opened. Refresh and reconsider a stale
 form instead of overwriting a newer revision. The service prevents active-work,

@@ -545,6 +545,23 @@ class AttentionTests(unittest.TestCase):
         self.assertNotIn(TOKEN, text)
         self.assertEqual(set(self.fake.coordinator_tokens), {f"Bearer {TOKEN}"})
 
+    def test_the_digest_names_the_limit_that_held_a_task_and_what_releases_it(self):
+        held = [{"task_id": "h1", "title": "Run", "held_by_limit": "supervisor_eligible",
+                 "human_delivered": False},
+                {"task_id": "h2", "title": "Ship", "held_by_limit": "human_delivered",
+                 "human_delivered": True},
+                # An older service names no limit.
+                {"task_id": "h3", "title": "Old"}]
+        text = attention.render_digest({
+            "window_hours": 24, "until": "now", "proceeded_decisions": [],
+            "pending_reversible_decisions": [], "held_agent_tasks": held,
+            "hri": {"count": 0, "stalled_tasks": 0, "items": []}})
+        self.assertIn("  - Run (task h1; held by the supervisor-eligible limit; "
+                      "admitted when a new week has room, or edit it to release it)", text)
+        self.assertIn("  - Ship (task h2; held by the human-delivered limit; "
+                      "edit it to release it)", text)
+        self.assertIn("  - Old (task h3; edit it to release it)", text)
+
     def test_the_emailed_digest_carries_the_ack_link_and_the_printed_one_does_not(self):
         sent = []
 

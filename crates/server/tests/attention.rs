@@ -61,6 +61,9 @@ impl Fixture {
             public_origin: "http://127.0.0.1:8080".into(),
             allow_insecure_loopback: true,
             canary_principals: vec!["attention-canary".into()],
+            // Both limits at the same size keeps the tests of one limit short; the tests of
+            // the two apart and of their defaults set their own.
+            supervisor_task_weekly_budget: BUDGET as i64,
             ..Config::default()
         })
         .await
@@ -1104,8 +1107,8 @@ async fn the_ack_link_expires_after_seven_days() {
 }
 
 const WEEK: i64 = 7 * DAY;
-/// The default weekly admission budget the fixture runs with.
-const BUDGET: usize = coordinator_server::admission::DEFAULT_WEEKLY_BUDGET as usize;
+/// The weekly admission limit the fixture runs both kinds with.
+const BUDGET: usize = coordinator_server::admission::DEFAULT_HUMAN_WEEKLY_BUDGET as usize;
 
 impl Fixture {
     async fn create_task(
@@ -1141,9 +1144,10 @@ impl Fixture {
 }
 
 #[test]
-fn the_default_weekly_budget_is_fourteen_agent_tasks() {
-    assert_eq!(coordinator_server::admission::DEFAULT_WEEKLY_BUDGET, 14);
-    assert_eq!(BUDGET, 14);
+fn the_default_weekly_limits_are_14_human_delivered_and_100_supervisor_eligible() {
+    let config = Config::default();
+    assert_eq!(config.human_task_weekly_budget, 14);
+    assert_eq!(config.supervisor_task_weekly_budget, 100);
 }
 
 #[tokio::test]
@@ -1169,12 +1173,16 @@ async fn the_fifteenth_agent_task_in_a_week_lands_planned_in_its_own_project_onl
     let reason = held["admission"]["reason"].as_str().unwrap();
     assert!(reason.contains("held as planned"), "{reason}");
     assert!(
-        reason.contains("not admitted when the week rolls over"),
+        reason.contains("by the supervisor-eligible limit"),
         "{reason}"
     );
-    assert!(reason.contains("a human must release it"), "{reason}");
-    assert!(reason.contains("not_before"), "{reason}");
+    assert!(reason.contains("oldest first"), "{reason}");
+    assert!(reason.contains("new ISO week"), "{reason}");
     assert!(reason.contains("in this project"), "{reason}");
+    assert_eq!(
+        held["admission"]["weekly_budget"]["kind"],
+        "supervisor_eligible"
+    );
     let also_held = f
         .create_task(&f.a, &q, "Over budget again", json!({}))
         .await;
@@ -1186,7 +1194,7 @@ async fn the_fifteenth_agent_task_in_a_week_lands_planned_in_its_own_project_onl
     assert_eq!(fresh["lifecycle"], "open", "{fresh}");
     assert_eq!(fresh["admission"]["weekly_budget"]["admitted_this_week"], 1);
     assert_eq!(
-        f.digest(&r).await["agent_task_weekly_budget"]["admitted_this_week"],
+        f.digest(&r).await["agent_task_weekly_budget"]["supervisor_eligible"]["admitted_this_week"],
         1
     );
 
@@ -1210,9 +1218,12 @@ async fn the_fifteenth_agent_task_in_a_week_lands_planned_in_its_own_project_onl
     assert_eq!(listed[0]["task_id"], held["id"]);
     assert_eq!(listed[0]["title"], "Over budget");
     assert_eq!(listed[0]["not_before"], Value::Null, "{digest}");
-    assert_eq!(digest["agent_task_weekly_budget"]["limit"], BUDGET);
     assert_eq!(
-        digest["agent_task_weekly_budget"]["admitted_this_week"],
+        digest["agent_task_weekly_budget"]["supervisor_eligible"]["limit"],
+        BUDGET
+    );
+    assert_eq!(
+        digest["agent_task_weekly_budget"]["supervisor_eligible"]["admitted_this_week"],
         BUDGET
     );
     assert_eq!(
@@ -1248,13 +1259,19 @@ async fn a_held_task_in_one_project_leaves_another_project_admitting() {
 
     // The other project still has its whole budget, and no held tasks.
     let digest = f.digest(&q).await;
-    assert_eq!(digest["agent_task_weekly_budget"]["limit"], BUDGET);
-    assert_eq!(digest["agent_task_weekly_budget"]["admitted_this_week"], 0);
+    assert_eq!(
+        digest["agent_task_weekly_budget"]["supervisor_eligible"]["limit"],
+        BUDGET
+    );
+    assert_eq!(
+        digest["agent_task_weekly_budget"]["supervisor_eligible"]["admitted_this_week"],
+        0
+    );
     assert!(digest["held_agent_tasks"].as_array().unwrap().is_empty());
     f.admitted(&q, BUDGET).await;
     let digest = f.digest(&q).await;
     assert_eq!(
-        digest["agent_task_weekly_budget"]["admitted_this_week"],
+        digest["agent_task_weekly_budget"]["supervisor_eligible"]["admitted_this_week"],
         BUDGET
     );
     let over = f.create_task(&f.a, &q, "Over budget", json!({})).await;
@@ -1656,10 +1673,11 @@ async fn the_budget_starts_over_with_the_next_iso_week() {
     assert_eq!(last_moment["lifecycle"], "planned", "{last_moment}");
 
     f.clock.0.store(next_week, Ordering::SeqCst);
+    // The two held tasks are admitted first and take places of the new week.
     let fresh = f.create_task(&f.a, &p, "New week", json!({})).await;
     assert_eq!(fresh["lifecycle"], "open", "{fresh}");
-    assert_eq!(fresh["admission"]["weekly_budget"]["admitted_this_week"], 1);
-    f.admitted(&p, BUDGET - 1).await;
+    assert_eq!(fresh["admission"]["weekly_budget"]["admitted_this_week"], 3);
+    f.admitted(&p, BUDGET - 3).await;
     let again = f
         .create_task(&f.a, &p, "New week, over budget", json!({}))
         .await;
@@ -2457,7 +2475,7 @@ async fn a_scheduled_agent_task_over_the_weekly_budget_is_held_until_the_week_ro
         "{digest}"
     );
     assert_eq!(
-        digest["agent_task_weekly_budget"]["admitted_this_week"],
+        digest["agent_task_weekly_budget"]["supervisor_eligible"]["admitted_this_week"],
         BUDGET
     );
 
@@ -2487,18 +2505,26 @@ async fn a_scheduled_agent_task_over_the_weekly_budget_is_held_until_the_week_ro
         1
     );
     assert_eq!(
-        f.digest(&p).await["agent_task_weekly_budget"]["admitted_this_week"],
+        f.digest(&p).await["agent_task_weekly_budget"]["supervisor_eligible"]["admitted_this_week"],
         1
     );
 }
 
 #[tokio::test]
-async fn a_creation_held_task_stays_held_after_rollover_while_a_scheduled_one_opens() {
+async fn a_held_human_delivered_task_stays_held_after_rollover_while_a_scheduled_one_opens() {
     let f = Fixture::new().await;
     let p = f.project("rollover-held").await;
     f.admitted(&p, BUDGET).await;
-    // Held at creation: it has no not_before, so nothing admits it at rollover.
-    let creation_held = f.create_task(&f.a, &p, "Held at creation", json!({})).await;
+    f.admitted_human_delivered(&p, BUDGET).await;
+    // A human-delivered task waits for a human, so nothing admits it at rollover.
+    let creation_held = f
+        .create_task(
+            &f.a,
+            &p,
+            "Held at creation",
+            json!({"human_delivered":true}),
+        )
+        .await;
     assert_eq!(creation_held["admission"]["held"], true, "{creation_held}");
     // A scheduled task the opener holds because the budget is spent.
     let planned = f
@@ -2555,7 +2581,10 @@ async fn a_creation_held_task_stays_held_after_rollover_while_a_scheduled_one_op
     let listed = digest["held_agent_tasks"].as_array().unwrap();
     assert_eq!(listed.len(), 1, "{digest}");
     assert_eq!(listed[0]["task_id"], creation_held["id"]);
-    assert_eq!(digest["agent_task_weekly_budget"]["admitted_this_week"], 1);
+    assert_eq!(
+        digest["agent_task_weekly_budget"]["supervisor_eligible"]["admitted_this_week"],
+        1
+    );
 }
 
 #[tokio::test]
@@ -2582,7 +2611,7 @@ async fn a_scheduled_agent_task_within_the_budget_opens_and_takes_a_place() {
     let opened = f.read_task(&f.admin, &p, &scheduled).await;
     assert_eq!(opened["lifecycle"], "open", "{opened}");
     assert_eq!(
-        f.digest(&p).await["agent_task_weekly_budget"]["admitted_this_week"],
+        f.digest(&p).await["agent_task_weekly_budget"]["supervisor_eligible"]["admitted_this_week"],
         BUDGET
     );
     // The place is used: the next agent task is held.
@@ -2688,4 +2717,482 @@ async fn the_sweep_waits_for_a_ready_service() {
             .len(),
         1
     );
+}
+
+impl Fixture {
+    /// Like `admitted`, for human-delivered tasks.
+    async fn admitted_human_delivered(&self, project: &str, count: usize) {
+        for n in 0..count {
+            let task = self.human_delivered(project, &format!("Hands {n}")).await;
+            assert_eq!(task["lifecycle"], "open", "{task}");
+        }
+    }
+
+    /// Agent `a` creates a human-delivered task.
+    async fn human_delivered(&self, project: &str, title: &str) -> Value {
+        self.create_task(&self.a, project, title, json!({"human_delivered":true}))
+            .await
+    }
+
+    /// The human sets the project's limits.
+    async fn limits(&self, project: &str, human: Value, supervisor: Value) -> Value {
+        self.ok(
+            &self.admin,
+            "PUT",
+            &format!("/api/v1/projects/{project}/admission-budget"),
+            json!({"human_delivered":human,"supervisor_eligible":supervisor}),
+        )
+        .await
+    }
+
+    async fn mark(
+        &self,
+        caller: &Caller,
+        project: &str,
+        task: &Value,
+        on: bool,
+    ) -> (StatusCode, Value) {
+        let current = self.read_task(&self.a, project, task).await;
+        self.call(
+            caller,
+            "POST",
+            &format!("{}/human-delivery", Self::task_path(project, task)),
+            json!({"expected_revision":current["revision"],"human_delivered":on,"reason":"test"}),
+        )
+        .await
+    }
+
+    /// Moves the clock to the start of the next ISO week, keeping the human signed in.
+    async fn next_week(&self) -> i64 {
+        let next = coordinator_server::admission::week_start(self.now()) + WEEK;
+        sqlx::query("UPDATE browser_sessions SET expires_at=?")
+            .bind(next + 30 * DAY)
+            .execute(&self.state.pool)
+            .await
+            .unwrap();
+        self.clock.0.store(next, Ordering::SeqCst);
+        next
+    }
+
+    async fn used(&self, project: &str) -> (i64, i64) {
+        let budget = &self.digest(project).await["agent_task_weekly_budget"];
+        (
+            budget["human_delivered"]["admitted_this_week"]
+                .as_i64()
+                .unwrap(),
+            budget["supervisor_eligible"]["admitted_this_week"]
+                .as_i64()
+                .unwrap(),
+        )
+    }
+}
+
+#[tokio::test]
+async fn each_limit_is_reached_while_the_other_has_room() {
+    let f = Fixture::new().await;
+    let (p, q) = (
+        f.project("limits-human-full").await,
+        f.project("limits-supervisor-full").await,
+    );
+    f.limits(&p, json!(2), json!(3)).await;
+    f.limits(&q, json!(2), json!(3)).await;
+
+    // The human-delivered limit is spent; supervisor-eligible tasks are still admitted.
+    f.admitted_human_delivered(&p, 2).await;
+    let held = f.human_delivered(&p, "Third by hand").await;
+    assert_eq!(held["lifecycle"], "planned", "{held}");
+    assert_eq!(
+        held["admission"]["weekly_budget"]["kind"],
+        "human_delivered"
+    );
+    assert_eq!(held["admission"]["weekly_budget"]["limit"], 2);
+    let reason = held["admission"]["reason"].as_str().unwrap();
+    assert!(reason.contains("by the human-delivered limit"), "{reason}");
+    assert!(reason.contains("a human must release it"), "{reason}");
+    f.admitted(&p, 3).await;
+    assert_eq!(f.used(&p).await, (2, 3));
+    assert_eq!(
+        f.read_task(&f.a, &p, &held).await["held_by_limit"],
+        "human_delivered"
+    );
+    let listed = f.digest(&p).await["held_agent_tasks"].clone();
+    assert_eq!(listed[0]["held_by_limit"], "human_delivered", "{listed}");
+    assert_eq!(listed[0]["human_delivered"], true, "{listed}");
+
+    // The supervisor-eligible limit is spent; human-delivered tasks are still admitted.
+    f.admitted(&q, 3).await;
+    let held = f.create_task(&f.a, &q, "Fourth", json!({})).await;
+    assert_eq!(held["lifecycle"], "planned", "{held}");
+    assert_eq!(
+        held["admission"]["weekly_budget"]["kind"],
+        "supervisor_eligible"
+    );
+    assert_eq!(held["admission"]["weekly_budget"]["limit"], 3);
+    f.admitted_human_delivered(&q, 2).await;
+    assert_eq!(f.used(&q).await, (2, 3));
+    assert_eq!(
+        f.digest(&q).await["held_agent_tasks"][0]["held_by_limit"],
+        "supervisor_eligible"
+    );
+}
+
+#[tokio::test]
+async fn only_a_human_overrides_a_projects_limits() {
+    let f = Fixture::new().await;
+    let (p, q) = (f.project("override-p").await, f.project("override-q").await);
+    let path = format!("/api/v1/projects/{p}/admission-budget");
+    let supervised = seed(&f.state, false, "attention-supervised").await;
+    sqlx::query("UPDATE credentials SET class='supervised' WHERE id=?")
+        .bind(&supervised._credential)
+        .execute(&f.state.pool)
+        .await
+        .unwrap();
+    for caller in [&f.a, &supervised, &f.integrator] {
+        let (status, refused) = f
+            .call(
+                caller,
+                "PUT",
+                &path,
+                json!({"human_delivered":1000,"supervisor_eligible":1000}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+    }
+    for bad in [
+        json!({"human_delivered":-1,"supervisor_eligible":null}),
+        json!({"human_delivered":null,"supervisor_eligible":10001}),
+        json!({"human_delivered":1}),
+    ] {
+        let (status, refused) = f.call(&f.admin, "PUT", &path, bad).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+    }
+    // Nothing was changed: the project reads the service settings.
+    let unchanged = f.ok(&f.a, "GET", &path, Value::Null).await;
+    assert_eq!(unchanged["human_delivered"]["override"], Value::Null);
+    assert_eq!(unchanged["human_delivered"]["limit"], BUDGET);
+    assert_eq!(unchanged["supervisor_eligible"]["limit"], BUDGET);
+
+    let set = f.limits(&p, json!(1), Value::Null).await;
+    assert_eq!(set["human_delivered"]["limit"], 1, "{set}");
+    assert_eq!(set["human_delivered"]["override"], 1);
+    assert_eq!(set["human_delivered"]["service_limit"], BUDGET);
+    assert_eq!(set["supervisor_eligible"]["limit"], BUDGET);
+    f.admitted_human_delivered(&p, 1).await;
+    assert_eq!(
+        f.human_delivered(&p, "Over the override").await["lifecycle"],
+        "planned"
+    );
+    // The other project keeps the service settings.
+    f.admitted_human_delivered(&q, 2).await;
+
+    // A limit of its own for supervisor-eligible tasks, and back to the service's.
+    f.limits(&p, Value::Null, json!(0)).await;
+    assert_eq!(
+        f.create_task(&f.a, &p, "None", json!({})).await["lifecycle"],
+        "planned"
+    );
+    f.admitted_human_delivered(&p, 1).await;
+    f.limits(&p, Value::Null, Value::Null).await;
+    f.admitted(&p, 1).await;
+}
+
+#[tokio::test]
+async fn held_supervisor_tasks_are_admitted_oldest_first_once_at_a_new_week() {
+    let f = Fixture::new().await;
+    let p = f.project("rollover-admission").await;
+    f.limits(&p, json!(1), json!(2)).await;
+    f.admitted(&p, 2).await;
+    f.admitted_human_delivered(&p, 1).await;
+    let by_hand = f.human_delivered(&p, "Waits for a human").await;
+    let mut held = Vec::new();
+    for title in ["Oldest", "Middle", "Newest"] {
+        f.clock.0.fetch_add(HOUR, Ordering::SeqCst);
+        held.push(f.create_task(&f.a, &p, title, json!({})).await);
+    }
+
+    let next = f.next_week().await;
+    let opened = coordinator_server::coordination::open_due_tasks(&f.state)
+        .await
+        .unwrap();
+    assert_eq!(opened, 2);
+
+    // A restarted service on the same database admits nothing more this week.
+    let mut restarted = AppState::open(f.state.config.clone()).await.unwrap();
+    restarted.clock = f.clock.clone();
+    let again = coordinator_server::coordination::open_due_tasks(&restarted)
+        .await
+        .unwrap();
+    assert_eq!(again, 0);
+
+    for task in &held[..2] {
+        let task = f.read_task(&f.a, &p, task).await;
+        assert_eq!(task["lifecycle"], "open", "{task}");
+        assert_eq!(task["held_by_budget"], false);
+        assert_eq!(task["held_by_limit"], Value::Null);
+        assert_eq!(task["opened_at"], coordinator_core::timestamp(next));
+    }
+    assert_eq!(f.used(&p).await, (0, 2));
+    for task in [&held[2], &by_hand] {
+        let task = f.read_task(&f.a, &p, task).await;
+        assert_eq!(task["lifecycle"], "planned", "{task}");
+        assert_eq!(task["held_by_budget"], true);
+    }
+    let events = f.events_of("task.admitted_by_budget", &held[0]).await;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].0, f.a.principal);
+    assert_eq!(events[0].1["opened_by"], "service");
+    assert_eq!(events[0].1["limit"], "supervisor_eligible");
+
+    // The third takes a place of the week after; the human-delivered one never does.
+    f.next_week().await;
+    assert_eq!(f.read_task(&f.a, &p, &held[2]).await["lifecycle"], "open");
+    assert_eq!(f.used(&p).await, (0, 1));
+    assert_eq!(
+        f.read_task(&f.a, &p, &by_hand).await["lifecycle"],
+        "planned"
+    );
+}
+
+#[tokio::test]
+async fn switching_human_delivered_gets_around_neither_limit() {
+    let f = Fixture::new().await;
+    let p = f.project("switching").await;
+    f.limits(&p, json!(1), json!(2)).await;
+
+    // Created for a supervisor and switched: the switch takes a human-delivered place,
+    // and is refused once there is none.
+    let first = f.create_task(&f.a, &p, "First", json!({})).await;
+    let second = f.create_task(&f.a, &p, "Second", json!({})).await;
+    let (status, marked) = f.mark(&f.a, &p, &first, true).await;
+    assert_eq!(status, StatusCode::OK, "{marked}");
+    assert_eq!(f.used(&p).await, (1, 2));
+    let (status, refused) = f.mark(&f.a, &p, &second, true).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+    assert_eq!(
+        refused["error"]["details"]["gate"], "admission_budget",
+        "{refused}"
+    );
+    assert_eq!(
+        f.read_task(&f.a, &p, &second).await["human_delivered"],
+        false
+    );
+    // The switched task's supervisor place is not given back.
+    let third = f.create_task(&f.a, &p, "Third", json!({})).await;
+    assert_eq!(third["lifecycle"], "planned", "{third}");
+
+    // A held task switched to human-delivered stays held, through the next week too, and
+    // an agent cannot switch it back.
+    let (status, marked) = f.mark(&f.a, &p, &third, true).await;
+    assert_eq!(status, StatusCode::OK, "{marked}");
+    let (status, refused) = f.mark(&f.a, &p, &third, false).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+    // A human-delivered task held at creation cannot be switched by an agent either.
+    let by_hand = f.human_delivered(&p, "Held by hand").await;
+    assert_eq!(by_hand["lifecycle"], "planned", "{by_hand}");
+    let (status, refused) = f.mark(&f.a, &p, &by_hand, false).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+    f.next_week().await;
+    for task in [&third, &by_hand] {
+        let task = f.read_task(&f.a, &p, task).await;
+        assert_eq!(task["lifecycle"], "planned", "{task}");
+    }
+    assert_eq!(f.used(&p).await, (0, 0));
+
+    // Marks moved in a later week count in that week.
+    let (status, marked) = f.mark(&f.a, &p, &second, true).await;
+    assert_eq!(status, StatusCode::OK, "{marked}");
+    assert_eq!(f.used(&p).await, (1, 0));
+}
+
+#[tokio::test]
+async fn a_granted_agent_cannot_open_or_schedule_past_a_limit() {
+    let f = Fixture::new().await;
+    let p = f.project("granted-edit").await;
+    f.limits(&p, json!(1), json!(1)).await;
+    f.grant(&p, &f.b).await;
+    f.admitted(&p, 1).await;
+    f.admitted_human_delivered(&p, 1).await;
+
+    // A task the agent parked itself takes its place when an agent opens it.
+    for human_delivered in [false, true] {
+        let parked = f
+            .create_task(
+                &f.a,
+                &p,
+                "Parked",
+                json!({"planned":true,"human_delivered":human_delivered}),
+            )
+            .await;
+        let open = Fixture::edit_body(&parked, json!({"planned":false}));
+        let (status, refused) = f
+            .call(&f.b, "PATCH", &Fixture::task_path(&p, &parked), open)
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+        assert_eq!(
+            refused["error"]["details"]["gate"], "admission_budget",
+            "{refused}"
+        );
+    }
+
+    // Nor may it put a schedule on a held task.
+    let held = f.human_delivered(&p, "Held").await;
+    let later = Fixture::edit_body(
+        &held,
+        json!({"not_before":coordinator_core::timestamp(f.now() + HOUR)}),
+    );
+    let (status, refused) = f
+        .call(&f.b, "PATCH", &Fixture::task_path(&p, &held), later.clone())
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+
+    // A human may: the schedule releases the task to the limit of its time.
+    let scheduled = f
+        .ok(&f.admin, "PATCH", &Fixture::task_path(&p, &held), later)
+        .await;
+    assert_eq!(scheduled["held_by_budget"], false, "{scheduled}");
+    f.next_week().await;
+    assert_eq!(f.read_task(&f.a, &p, &held).await["lifecycle"], "open");
+    assert_eq!(f.used(&p).await, (1, 0));
+}
+
+#[tokio::test]
+async fn clearing_a_schedule_leaves_the_task_planned() {
+    let f = Fixture::new().await;
+    let p = f.project("clear").await;
+    f.limits(&p, json!(1), json!(1)).await;
+    let parked = [false, true]
+        .map(|human_delivered| json!({"planned":true,"human_delivered":human_delivered}));
+    let mut cleared = Vec::new();
+    for extra in parked {
+        cleared.push(f.create_task(&f.a, &p, "Parked", extra).await);
+        assert_eq!(cleared.last().unwrap()["held_by_budget"], false);
+    }
+    f.admitted(&p, 1).await;
+    f.admitted_human_delivered(&p, 1).await;
+    // One held at creation, which a human then schedules later and clears.
+    cleared.push(f.create_task(&f.a, &p, "Held", json!({})).await);
+
+    let at = f.now() + HOUR;
+    for (task, not_before) in cleared.iter().zip([at, at, at + 30 * DAY]) {
+        let current = f.read_task(&f.admin, &p, task).await;
+        let schedule = json!({"not_before":coordinator_core::timestamp(not_before)});
+        f.ok(
+            &f.admin,
+            "PATCH",
+            &Fixture::task_path(&p, task),
+            Fixture::edit_body(&current, schedule),
+        )
+        .await;
+    }
+    f.clock.0.fetch_add(HOUR, Ordering::SeqCst);
+    for task in &cleared {
+        let held = f.read_task(&f.admin, &p, task).await;
+        assert_eq!(held["held_by_budget"], true, "{held}");
+        let after = f
+            .ok(
+                &f.admin,
+                "PATCH",
+                &Fixture::task_path(&p, task),
+                Fixture::edit_body(&held, json!({"not_before":null})),
+            )
+            .await;
+        assert_eq!(after["held_by_budget"], false, "{after}");
+    }
+
+    f.next_week().await;
+    for task in &cleared {
+        let task = f.read_task(&f.admin, &p, task).await;
+        assert_eq!(task["lifecycle"], "planned", "{task}");
+        assert_eq!(task["held_by_budget"], false, "{task}");
+    }
+    assert_eq!(f.used(&p).await, (0, 0));
+}
+
+#[tokio::test]
+async fn an_archived_project_keeps_its_limits() {
+    let f = Fixture::new().await;
+    let p = f.project("archived-limits").await;
+    sqlx::query("UPDATE projects SET archived_at=1 WHERE id=?")
+        .bind(&p)
+        .execute(&f.state.pool)
+        .await
+        .unwrap();
+    let path = format!("/api/v1/projects/{p}/admission-budget");
+    let (status, refused) = f
+        .call(
+            &f.admin,
+            "PUT",
+            &path,
+            json!({"human_delivered":1,"supervisor_eligible":1}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["error"]["code"], "project_archived", "{refused}");
+    let unchanged = f.ok(&f.admin, "GET", &path, Value::Null).await;
+    assert_eq!(unchanged["human_delivered"]["override"], Value::Null);
+    assert_eq!(unchanged["supervisor_eligible"]["override"], Value::Null);
+}
+
+#[tokio::test]
+async fn the_split_budget_migration_keeps_places_and_holds_by_their_mark() {
+    let f = Fixture::new().await;
+    let p = f.project("split-migration").await;
+    let plain = f.create_task(&f.a, &p, "Plain", json!({})).await;
+    let by_hand = f.human_delivered(&p, "By hand").await;
+    f.limits(&p, json!(0), json!(0)).await;
+    let held = f.create_task(&f.a, &p, "Held", json!({})).await;
+    let held_by_hand = f.human_delivered(&p, "Held by hand").await;
+    // A held task whose schedule a human cleared, and one whose schedule a human moved.
+    let parked = f.create_task(&f.a, &p, "Cleared", json!({})).await;
+    let moved = f.create_task(&f.a, &p, "Moved", json!({})).await;
+    for (task, then) in [(&parked, None), (&moved, Some(f.now() + 2 * HOUR))] {
+        for not_before in [Some(f.now() + HOUR), then] {
+            let current = f.read_task(&f.admin, &p, task).await;
+            let schedule = json!({"not_before":not_before.map(coordinator_core::timestamp)});
+            f.ok(
+                &f.admin,
+                "PATCH",
+                &Fixture::task_path(&p, task),
+                Fixture::edit_body(&current, schedule),
+            )
+            .await;
+        }
+    }
+    // The older service kept the hold when the schedule was cleared.
+    sqlx::query("UPDATE tasks SET budget_held_at=? WHERE id=?")
+        .bind(f.now())
+        .bind(parked["id"].as_str().unwrap())
+        .execute(&f.state.pool)
+        .await
+        .unwrap();
+
+    // Rows as the single budget left them: one place column, no limit names.
+    let mut c = f.state.pool.acquire().await.unwrap();
+    for statement in [
+        "UPDATE tasks SET budget_admitted_at=budget_human_admitted_at WHERE human_delivered=1",
+        "DROP INDEX tasks_budget_human_admitted",
+        "ALTER TABLE tasks DROP COLUMN budget_human_admitted_at",
+        "ALTER TABLE tasks DROP COLUMN budget_held_limit",
+        "ALTER TABLE projects DROP COLUMN human_task_weekly_limit",
+        "ALTER TABLE projects DROP COLUMN supervisor_task_weekly_limit",
+    ] {
+        sqlx::query(statement).execute(&mut *c).await.unwrap();
+    }
+    sqlx::raw_sql(include_str!("../migrations/0056_separate_task_budgets.sql"))
+        .execute(&mut *c)
+        .await
+        .unwrap();
+    drop(c);
+
+    assert_eq!(f.used(&p).await, (1, 1));
+    for (task, limit) in [
+        (&plain, Value::Null),
+        (&by_hand, Value::Null),
+        (&held, json!("supervisor_eligible")),
+        (&held_by_hand, json!("human_delivered")),
+        (&parked, Value::Null),
+        (&moved, json!("supervisor_eligible")),
+    ] {
+        assert_eq!(f.read_task(&f.a, &p, task).await["held_by_limit"], limit);
+    }
 }

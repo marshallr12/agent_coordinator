@@ -1027,9 +1027,9 @@ async fn named_tasks(
 /// holds as planned, oldest first.
 async fn held_agent_tasks(c: &mut SqliteConnection, project: &str) -> Result<Vec<Value>, AppError> {
     let rows = sqlx::query(
-        "SELECT id,title,priority,budget_held_at,not_before FROM tasks WHERE project_id=? \
-         AND budget_held_at IS NOT NULL AND lifecycle='planned' AND archived_at IS NULL \
-         AND deleted_at IS NULL ORDER BY budget_held_at,id LIMIT ?",
+        "SELECT id,title,priority,budget_held_at,budget_held_limit,human_delivered,not_before \
+         FROM tasks WHERE project_id=? AND budget_held_at IS NOT NULL AND lifecycle='planned' \
+         AND archived_at IS NULL AND deleted_at IS NULL ORDER BY budget_held_at,created_at,rowid LIMIT ?",
     )
     .bind(project)
     .bind(DIGEST_LIMIT)
@@ -1042,6 +1042,8 @@ async fn held_agent_tasks(c: &mut SqliteConnection, project: &str) -> Result<Vec
                    "title": row.get::<String, _>("title"),
                    "priority": row.get::<i64, _>("priority"),
                    "held_at": timestamp(row.get("budget_held_at")),
+                   "held_by_limit": row.get::<Option<String>, _>("budget_held_limit"),
+                   "human_delivered": row.get::<bool, _>("human_delivered"),
                    "not_before": row.get::<Option<i64>, _>("not_before").map(timestamp)})
         })
         .collect())
@@ -1169,12 +1171,7 @@ async fn digest(
         })).collect::<Vec<_>>(),
         "held_agent_tasks": held,
         "exempted_landings": crate::integrator_fix::exemptions_since(&mut c, &project, since, DIGEST_LIMIT).await?,
-        "agent_task_weekly_budget": {
-            "limit": state.config.agent_task_weekly_budget,
-            "admitted_this_week": crate::admission::admitted_in_week(
-                &mut c, &project, crate::admission::week_start(now)).await?,
-            "week_start": timestamp(crate::admission::week_start(now)),
-        },
+        "agent_task_weekly_budget": crate::admission::usage(&mut c, &state.config, &project, now).await?,
         "hri": {"count": items.len(), "stalled_tasks": stalled,
                 "lapsed_activities": lapsed_activities, "stalled_queue": stalled_queue, "parked_tasks": parked_tasks,
                 "items": items},
