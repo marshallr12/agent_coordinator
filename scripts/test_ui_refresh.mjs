@@ -361,7 +361,7 @@ async function main() {
     // ---- 4b. Autonomy -----------------------------------------------------------------------------
     await click('#digest-back'); await waitPage("!document.querySelector('#project-view').hidden", 'project view');
     await goTo('#autonomy-button', 'autonomy');
-    await waitPage("document.querySelectorAll('#autonomy-content .autonomy-card').length === 6", 'autonomy');
+    await waitPage("document.querySelectorAll('#autonomy-content .autonomy-card').length === 7", 'autonomy');
     await quiet('autonomy refresh button', 'autonomy', clickAndWait('#refresh-autonomy', 'telemetry/autonomy'));
     await onlyChanged('autonomy one section changed', '#autonomy-content .autonomy-card', () => { autonomy.reviews = { ...autonomy.reviews, disagreements: 1 }; }, clickAndWait('#refresh-autonomy', 'telemetry/autonomy'));
     await click('#autonomy-back'); await waitPage("!document.querySelector('#project-view').hidden", 'project view');

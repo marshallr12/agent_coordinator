@@ -134,6 +134,13 @@
               <div class="detail-back-row"><button id="autonomy-back" class="button text-button" type="button">← Project settings</button></div>
               <div class="page-heading"><div><p id="autonomy-project-label" class="eyebrow"></p><h1 id="autonomy-heading" tabindex="-1">Autonomy</h1><p class="muted">How much of this project's work runs without a person. Every figure links to the record it comes from: the attention digest, the service's task and review records, or what supervisor hosts report.</p></div></div>
               <div class="toolbar"><label class="select-label" for="autonomy-window">Show<select id="autonomy-window"><option value="7">Last 7 days</option><option value="14" selected>Last 14 days</option><option value="30">Last 30 days</option><option value="90">Last 90 days</option></select></label><button id="refresh-autonomy" class="button subtle" type="button">Refresh</button></div>
+              <form id="autonomy-exact-form" class="toolbar autonomy-exact-bar" aria-labelledby="autonomy-exact-heading">
+                <h2 id="autonomy-exact-heading" class="autonomy-exact-title">Exact window</h2>
+                <label class="select-label" for="autonomy-exact-start">Start (UTC, included)<input id="autonomy-exact-start" type="datetime-local" required></label>
+                <label class="select-label" for="autonomy-exact-end">End (UTC, excluded)<input id="autonomy-exact-end" type="datetime-local" required></label>
+                <button id="autonomy-exact-read" class="button subtle" type="submit">Read window</button>
+                <p class="muted autonomy-exact-note">Reads the figures for exactly this window; the end must already have passed. Refresh reads the same window again.</p>
+              </form>
               <div id="autonomy-state" class="state-panel" role="status"></div>
               <div id="autonomy-content" class="report-list"></div>
             </section>
