@@ -49,6 +49,7 @@ import platform
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -166,12 +167,16 @@ class Settings:
         return self.state_dir / "update.jsonl"
 
     @property
+    def lock_dir(self):
+        return self.state_dir / "locks"
+
+    @property
     def lock(self):
-        return self.state_dir / "update.lock"
+        return self.lock_dir / "update.lock"
 
     @property
     def canary_lock(self):
-        return self.state_dir / "e2e-canary.lock"
+        return self.lock_dir / "e2e-canary.lock"
 
     def supervisor_config(self):
         try:
@@ -935,9 +940,35 @@ def run_update(settings, retry=False, check_only=False):
     return {**result, "outcome": "ok", "detail": "; ".join(detail) or "nothing to change"}
 
 
-def run(settings, args):
+def open_lock(path):
+    """Open lock file `path` for appending, created 0600: only the owner may hold the lock."""
+    return os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600), "a")
+
+
+def secure_lock_dir(settings):
+    """Create the lock directory 0700 and refuse one another user owns or can reach.
+
+    flock(2) needs only an open descriptor, so a lock file an unprivileged user can open is a
+    lock it can hold, stalling updates and canaries. Raises Failed when it is not private."""
     settings.state_dir.mkdir(parents=True, exist_ok=True)
-    with open(settings.lock, "a") as lock:
+    path = settings.lock_dir
+    if path.is_symlink():
+        raise Failed(f"refusing symlink {path}")
+    path.mkdir(mode=0o700, exist_ok=True)
+    info = path.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid():
+        raise Failed(f"refusing lock directory {path}: not a directory owned by {os.geteuid()}; owner repair required")
+    if info.st_mode & 0o077:
+        path.chmod(0o700)
+
+
+def run(settings, args):
+    try:
+        secure_lock_dir(settings)
+    except (Failed, OSError) as error:
+        log(f"cannot use the lock directory: {error}")
+        return 2
+    with open_lock(settings.lock) as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
@@ -945,7 +976,7 @@ def run(settings, args):
             return 0
         # The canary timers share this lock: a scheduled canary must not run, nor be judged,
         # while the host is being switched.
-        with open(settings.canary_lock, "a") as canary_lock:
+        with open_lock(settings.canary_lock) as canary_lock:
             if not take_canary_lock(settings, canary_lock):
                 log(f"an end-to-end canary still runs after {settings.canary_wait_seconds / 60:g} minutes; "
                     "deferring to the next timer tick")

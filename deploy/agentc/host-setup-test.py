@@ -247,7 +247,7 @@ class E2EUnits(unittest.TestCase):
         service = parse_unit(self.units()["agentc-e2e-canary@.service"])["Service"]
         self.assertEqual(service["Type"], "oneshot")
         self.assertEqual(service["EnvironmentFile"], "/etc/agentc/e2e-canary.env")
-        self.assertEqual(service["ExecStart"], "/usr/bin/flock /var/lib/agentc/e2e-canary.lock "
+        self.assertEqual(service["ExecStart"], "/usr/bin/flock /var/lib/agentc/locks/e2e-canary.lock "
                          "/usr/bin/python3 -I /opt/agentc/bin/e2e-canary.py --harness %i")
         self.assertEqual(service["ProtectSystem"], "strict")
         self.assertEqual(service["NoNewPrivileges"], "yes")
@@ -318,10 +318,11 @@ class E2EUnits(unittest.TestCase):
             (root / name).mkdir()
         bash(f"""
           UNIT_DIR={root}/units E2E_ENV={root}/etc/e2e.env E2E_SCRIPT={root}/bin/e2e-canary.py
-          STATE={root}/state E2E_TOKEN={root}/etc/token
+          STATE={root}/state LOCKS={root}/state/locks E2E_TOKEN={root}/etc/token
+          mkdir "$LOCKS"
           has_systemd() {{ false; }}
           write_e2e_units "$UNIT_DIR"
-          e2e_env_file > "$E2E_ENV"; touch "$E2E_SCRIPT" "$E2E_TOKEN" "$STATE/e2e-canary.jsonl" "$STATE/e2e-canary.lock"
+          e2e_env_file > "$E2E_ENV"; touch "$E2E_SCRIPT" "$E2E_TOKEN" "$STATE/e2e-canary.jsonl" "$LOCKS/e2e-canary.lock"
           remove_e2e
         """)
         self.assertEqual(sorted(p.name for p in root.rglob("*") if p.is_file()), ["e2e-canary.jsonl", "token"])
@@ -387,8 +388,9 @@ class UpdaterUnits(unittest.TestCase):
 
     def test_the_updater_shares_the_canary_lock_and_paths_of_the_host(self):
         source = (HERE / "agentc-update.py").read_text()
-        self.assertIn('self.state_dir / "e2e-canary.lock"', source)
-        self.assertIn("/var/lib/agentc/e2e-canary.lock", bash("e2e_service"))
+        self.assertIn('self.lock_dir / "e2e-canary.lock"', source)
+        self.assertIn('self.state_dir / "locks"', source)
+        self.assertIn("/var/lib/agentc/locks/e2e-canary.lock", bash("e2e_service"))
         self.assertIn('DEFAULT_PREFIX = "/opt/agentc"', source)
         self.assertIn('DEFAULT_ETC = "/etc/agentc"', source)
 
@@ -396,7 +398,7 @@ class UpdaterUnits(unittest.TestCase):
         paths = bash("update_paths").splitlines()
         for path in ("/etc/systemd/system/agentc-update.service", "/etc/systemd/system/agentc-update.timer",
                      "/etc/agentc/update.env", "/opt/agentc/bin/agentc-update", "/var/lib/agentc/update-state.json",
-                     "/var/lib/agentc/update.lock"):
+                     "/var/lib/agentc/locks/update.lock"):
             self.assertIn(path, paths)
         self.assertNotIn("/var/lib/agentc/update.jsonl", paths)
         uninstall = bash("declare -f uninstall")
@@ -409,10 +411,11 @@ class UpdaterUnits(unittest.TestCase):
             (root / name).mkdir(parents=True)
         out = bash(f"""
           UNIT_DIR={root}/units UPDATE_ENV={root}/etc/update.env UPDATE_SCRIPT={root}/bin/agentc-update
-          STATE={root}/state PREFIX={root}/prefix
+          STATE={root}/state LOCKS={root}/state/locks PREFIX={root}/prefix
+          mkdir "$LOCKS"
           has_systemd() {{ false; }}
           write_update_units "$UNIT_DIR"
-          update_env_file > "$UPDATE_ENV"; touch "$UPDATE_SCRIPT" "$STATE/update-state.json" "$STATE/update.lock" "$STATE/update.jsonl"
+          update_env_file > "$UPDATE_ENV"; touch "$UPDATE_SCRIPT" "$STATE/update-state.json" "$LOCKS/update.lock" "$STATE/update.jsonl"
           touch "$PREFIX/releases/1.0.0/marker"
           remove_update
         """)
@@ -852,7 +855,7 @@ class CronJobs(unittest.TestCase):
     def test_ready_jobs_become_entries_run_by_agentc_cron(self):
         lines = bash(self.READY + "cron_entries").splitlines()
         runner = "root /opt/agentc/bin/agentc-cron --name"
-        e2e = "--env /etc/agentc/e2e-canary.env -- /usr/bin/flock /var/lib/agentc/e2e-canary.lock /usr/bin/python3 -I /opt/agentc/bin/e2e-canary.py --harness"
+        e2e = "--env /etc/agentc/e2e-canary.env -- /usr/bin/flock /var/lib/agentc/locks/e2e-canary.lock /usr/bin/python3 -I /opt/agentc/bin/e2e-canary.py --harness"
         self.assertEqual(lines, [
             f"*/10 * * * * {runner} canary --env /etc/agentc/attention.env -- /usr/bin/python3 -I /opt/agentc/bin/attention.py canary",
             f"0 0 * * * {runner} digest --env /etc/agentc/attention.env -- /usr/bin/python3 -I /opt/agentc/bin/attention.py digest",
@@ -1067,7 +1070,7 @@ class OptionalHarness(unittest.TestCase):
 
     def script(self, code):
         return f"""set -euo pipefail; source "$1"
-OWNER=owner; OWNER_HOME={self.home}; PREFIX={self.prefix}; STATE={self.state}; ETC={self.etc}
+OWNER=owner; OWNER_HOME={self.home}; PREFIX={self.prefix}; STATE={self.state}; LOCKS={self.state}/locks; ETC={self.etc}
 E2E_ENV={self.etc}/e2e-canary.env
 SUPERVISOR={self.dir}/agentc-supervisor; CLI={self.dir}/agent-coordinator; PUSH={self.dir}/agentc-push
 install() {{ local a=(); while [ $# -gt 0 ]; do case $1 in -o|-g) shift 2;; *) a+=("$1"); shift;; esac; done; command install "${{a[@]}}"; }}
@@ -1141,6 +1144,32 @@ detect_browser() {{ echo /usr/bin/chromium; }}
         self.setup_host()
         self.assertFalse((self.prefix / "bin/codex").exists())
         self.assertEqual([line for line in self.pins() if not line.startswith("#")], ['claude = "2.1.326"'])
+
+    def lock_modes(self):
+        locks = self.state / "locks"
+        return {p.name: p.stat().st_mode & 0o777 for p in [locks, *sorted(locks.iterdir())]}
+
+    def test_the_update_and_canary_locks_are_root_only_in_a_private_directory(self):
+        self.install_harness("claude")
+        self.setup_host()
+        # Neither the directory nor a lock file grants group or other any access, so an
+        # unprivileged user is refused on open(2) (search on the directory comes first).
+        self.assertEqual(self.lock_modes(), {"locks": 0o700, "e2e-canary.lock": 0o600, "update.lock": 0o600})
+
+    def test_an_upgrade_removes_the_old_world_readable_locks_and_repairs_the_modes(self):
+        self.install_harness("claude")
+        self.state.mkdir(parents=True, exist_ok=True)
+        for name in ("update.lock", "e2e-canary.lock"):
+            (self.state / name).write_text("")
+            (self.state / name).chmod(0o644)
+        (self.state / "locks").mkdir()
+        (self.state / "locks").chmod(0o755)
+        (self.state / "locks/update.lock").write_text("")
+        (self.state / "locks/update.lock").chmod(0o644)
+        self.setup_host()
+        self.assertFalse((self.state / "update.lock").exists())
+        self.assertFalse((self.state / "e2e-canary.lock").exists())
+        self.assertEqual(self.lock_modes(), {"locks": 0o700, "e2e-canary.lock": 0o600, "update.lock": 0o600})
 
     def test_with_both_installed_nothing_is_skipped_and_both_are_pinned(self):
         for name in ("claude", "codex"):

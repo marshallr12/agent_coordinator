@@ -1735,8 +1735,15 @@ instance runs per harness in `E2E_HARNESSES` (space separated, default
 `claude`, or the installed one on a host without Claude; known: `claude`,
 `codex`; each must be installed): `agentc-e2e-canary@claude.timer` starts
 `agentc-e2e-canary@claude.service` at `OnCalendar=daily` (`Persistent=true`).
-All instances take one lock, `/var/lib/agentc/e2e-canary.lock`, so harnesses
-run in turn. The service runs as root under `NoNewPrivileges`,
+All instances take one lock, `/var/lib/agentc/locks/e2e-canary.lock`, so harnesses
+run in turn. The lock files (this one and `update.lock`) live in
+`/var/lib/agentc/locks`, root-owned `0700`, and are root-owned `0600`: `flock(2)`
+needs only an open descriptor, so a lock file an agent account or other local
+user could open is a lock it could hold, silently stopping updates and canaries.
+host-setup creates the directory and files on every run, and on an upgrade
+deletes the old `/var/lib/agentc/update.lock` and `e2e-canary.lock` (root, `0644`,
+openable by every launch). `containment-suite.sh` checks that both role accounts
+are refused. The service runs as root under `NoNewPrivileges`,
 `ProtectSystem=strict` and `PrivateTmp`, writing only under `/var/lib/agentc`.
 Change the schedule by re-running host-setup with
 `E2E_CALENDAR='*-*-* 03:00:00'`.
@@ -1832,8 +1839,8 @@ asset the updater reports `no-release` and leaves the host unchanged.
 
 1. It refuses to start unless `agentc-run` is active, no kill switch is set by
    the owner, and the canary is configured (`E2E_PROJECT`); it takes
-   `/var/lib/agentc/update.lock` and the canary lock
-   `/var/lib/agentc/e2e-canary.lock`, so a scheduled canary never overlaps it.
+   `/var/lib/agentc/locks/update.lock` and the canary lock
+   `/var/lib/agentc/locks/e2e-canary.lock`, so a scheduled canary never overlaps it.
 2. A release is acted on only if it is newer than what the updater installed. The
    state file `/var/lib/agentc/update-state.json` records the supervisor's hash;
    binaries that host-setup re-pinned no longer match it and count as unknown, so
@@ -1909,7 +1916,7 @@ nothing; `--retry` clears the rejected releases. Each run appends a line to
 
 The updater and the canary timers both default to `daily`, so a canary may
 still be running when the updater starts. The updater takes the canary lock
-(`e2e-canary.lock`) and waits for it up to `UPDATE_CANARY_WAIT_MINUTES` (180:
+(`locks/e2e-canary.lock`) and waits for it up to `UPDATE_CANARY_WAIT_MINUTES` (180:
 two harnesses at the canary's 90-minute timeout); only a canary that outlasts
 that wait defers the run to the next tick. `0` never waits.
 

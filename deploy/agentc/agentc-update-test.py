@@ -295,7 +295,8 @@ class GoodAndBadReleases(Host):
 
     def hold_canary_lock(self, seconds):
         """A running canary: holds the shared lock for `seconds`, then lets go."""
-        holder = open(self.state / "e2e-canary.lock", "a")
+        (self.state / "locks").mkdir(exist_ok=True)
+        holder = open(self.state / "locks/e2e-canary.lock", "a")
         self.addCleanup(holder.close)
         fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
         timer = threading.Timer(seconds, holder.close)
@@ -322,6 +323,31 @@ class GoodAndBadReleases(Host):
         self.hold_canary_lock(30)
         self.assertEqual(self.run_update("--canary-wait-minutes", "0"), 0, self.stderr)
         self.assertIn("deferring to the next timer tick", self.stderr)
+
+    def test_the_locks_live_in_a_private_directory_as_owner_only_files(self):
+        self.assertEqual(self.run_update("--check"), 0, self.stderr)
+        mode = lambda path: (self.state / path).stat().st_mode & 0o777
+        self.assertEqual(mode("locks"), 0o700)
+        self.assertEqual(mode("locks/update.lock"), 0o600)
+        self.assertEqual(mode("locks/e2e-canary.lock"), 0o600)
+        # Nothing is left where an agent role account could open it.
+        self.assertFalse((self.state / "update.lock").exists())
+        self.assertFalse((self.state / "e2e-canary.lock").exists())
+
+    def test_a_lock_directory_that_others_can_reach_is_made_private(self):
+        (self.state / "locks").mkdir()
+        (self.state / "locks").chmod(0o755)
+        self.assertEqual(self.run_update("--check"), 0, self.stderr)
+        self.assertEqual((self.state / "locks").stat().st_mode & 0o777, 0o700)
+
+    def test_a_symlinked_lock_directory_is_refused_without_touching_the_host(self):
+        elsewhere = self.state.parent / "elsewhere"
+        elsewhere.mkdir()
+        (self.state / "locks").symlink_to(elsewhere)
+        self.assertEqual(self.run_update("--check"), 2)
+        self.assertIn("refusing symlink", self.stderr)
+        self.assertEqual(list(elsewhere.iterdir()), [])
+        self.assertEqual(self.events(), [])
 
     def test_the_canary_wait_defaults_to_two_harness_timeouts(self):
         self.assertEqual(update.Settings(update.parse([])).canary_wait_seconds, 180 * 60)
