@@ -29,12 +29,12 @@ use windows_sys::Win32::System::EventLog::{
     DeregisterEventSource, EVENTLOG_ERROR_TYPE, RegisterEventSourceW, ReportEventW,
 };
 use windows_sys::Win32::System::Services::{
-    CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceConfig2W,
+    CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceConfig2W, QueryServiceStatus,
     RegisterServiceCtrlHandlerExW, SC_HANDLE, SC_MANAGER_CONNECT, SERVICE_ACCEPT_PRESHUTDOWN,
     SERVICE_ACCEPT_STOP, SERVICE_CONFIG_PRESHUTDOWN_INFO, SERVICE_PRESHUTDOWN_INFO,
-    SERVICE_QUERY_CONFIG, SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STATUS,
-    SERVICE_STATUS_HANDLE, SERVICE_STOP_PENDING, SERVICE_STOPPED, SERVICE_TABLE_ENTRYW,
-    SERVICE_WIN32_OWN_PROCESS, SetServiceStatus, StartServiceCtrlDispatcherW,
+    SERVICE_QUERY_CONFIG, SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START_PENDING,
+    SERVICE_STATUS, SERVICE_STATUS_HANDLE, SERVICE_STOP_PENDING, SERVICE_STOPPED,
+    SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS, SetServiceStatus, StartServiceCtrlDispatcherW,
 };
 use windows_sys::Win32::System::Threading::{CreateEventW, ResetEvent, SetEvent};
 use windows_sys::core::PWSTR;
@@ -356,11 +356,8 @@ impl Drop for ScHandle {
     }
 }
 
-/// Reads the time the Service Control Manager gives the service `name` to
-/// stop at preshutdown. The installer sets it; a service's own account
-/// cannot (`OpenServiceW` with the right to change the configuration was
-/// refused with error 5 on every 4c run), but it can read it.
-pub fn preshutdown_timeout(name: &str) -> Result<Duration> {
+/// The service `name`, opened with the rights `access`.
+fn opened(name: &str, access: u32) -> Result<ScHandle> {
     let name = wide(name)?;
     // SAFETY: no machine name and no database name: the local active one.
     let manager = unsafe { OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT) };
@@ -369,11 +366,29 @@ pub fn preshutdown_timeout(name: &str) -> Result<Duration> {
     }
     let manager = ScHandle(manager);
     // SAFETY: the manager handle is live and the name is NUL-terminated.
-    let service = unsafe { OpenServiceW(manager.0, name.as_ptr(), SERVICE_QUERY_CONFIG) };
+    let service = unsafe { OpenServiceW(manager.0, name.as_ptr(), access) };
     if service.is_null() {
         return Err(last_error("OpenServiceW"));
     }
-    let service = ScHandle(service);
+    Ok(ScHandle(service))
+}
+
+/// Whether the service `name` is stopped now.
+pub fn is_stopped(name: &str) -> Result<bool> {
+    let service = opened(name, SERVICE_QUERY_STATUS)?;
+    let mut status = SERVICE_STATUS::default();
+    // SAFETY: the service handle is live and `status` is writable.
+    let read = unsafe { QueryServiceStatus(service.0, &mut status) };
+    check(read, "QueryServiceStatus")?;
+    Ok(status.dwCurrentState == SERVICE_STOPPED)
+}
+
+/// Reads the time the Service Control Manager gives the service `name` to
+/// stop at preshutdown. The installer sets it; a service's own account
+/// cannot (`OpenServiceW` with the right to change the configuration was
+/// refused with error 5 on every 4c run), but it can read it.
+pub fn preshutdown_timeout(name: &str) -> Result<Duration> {
+    let service = opened(name, SERVICE_QUERY_CONFIG)?;
     let mut info = SERVICE_PRESHUTDOWN_INFO {
         dwPreshutdownTimeout: 0,
     };
@@ -401,6 +416,13 @@ mod tests {
     use windows_sys::Win32::System::Services::{
         SERVICE_CONTROL_INTERROGATE, SERVICE_CONTROL_PRESHUTDOWN, SERVICE_CONTROL_STOP,
     };
+
+    #[test]
+    fn a_running_service_is_not_stopped_and_an_unknown_one_is_not_known() {
+        // The remote procedure call service runs on every Windows.
+        assert!(!is_stopped("RpcSs").unwrap());
+        assert!(is_stopped("agentc-no-such-service").is_err());
+    }
 
     #[test]
     fn the_neutral_control_codes_are_the_ones_windows_defines() {
