@@ -8,6 +8,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -153,15 +154,17 @@ class HostSetup(unittest.TestCase):
             self.skipTest('flock is not installed')
         with tempfile.TemporaryDirectory() as tmp:
             lock = str(Path(tmp) / 'daemon.lock')
-            daemon = subprocess.Popen([flock, '--close', '--nonblock', lock, 'sleep', '60'])
+            started = Path(tmp) / 'started'
+            # The "daemon" reports that it runs, which is after the wrapper took the lock. Probing
+            # the lock before that could take it at the wrapper's only attempt and end the wrapper.
+            script = f'touch {started}; exec sleep 60'
+            daemon = subprocess.Popen([flock, '--close', '--nonblock', lock, 'sh', '-c', script])
             try:
-                for _ in range(100):  # until the wrapper has taken the lock
-                    if subprocess.run([flock, '--nonblock', lock, 'true']).returncode != 0:
-                        break
-                    daemon.poll()
-                    subprocess.run(['sleep', '0.05'])
-                else:
-                    self.fail('the wrapper never held the lock')
+                deadline = time.monotonic() + 30
+                while not started.exists():
+                    self.assertIsNone(daemon.poll(), 'the wrapper ended before the daemon ran')
+                    self.assertLess(time.monotonic(), deadline, 'the daemon never ran')
+                    time.sleep(0.05)
                 self.assertEqual(subprocess.run([flock, '--close', '--nonblock', lock, 'true']).returncode, 1)
             finally:
                 daemon.kill()

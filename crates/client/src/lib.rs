@@ -1123,12 +1123,16 @@ mod tests {
         class
     }
 
+    /// The socket stays bound without listening, so its port refuses every
+    /// connection and the system cannot give it to anyone else. A freed port
+    /// could go to another test, or to the client itself as its own source
+    /// port, which then connects to itself.
     #[tokio::test]
     async fn refused_connections_are_classed_as_connect() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        drop(listener);
-        assert_eq!(class_of(address).await, "connect");
+        let held = tokio::net::TcpSocket::new_v4().unwrap();
+        held.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        assert_eq!(class_of(held.local_addr().unwrap()).await, "connect");
+        drop(held); // Held until here: the port must outlive the attempt.
     }
 
     /// A complete success envelope on a connection the server keeps open.
