@@ -168,7 +168,7 @@ The route accepts the call only when all of these hold; otherwise it changes not
 - `expected_generation` is the current generation (`generation_conflict`);
 - the cycle has not expired (`decision_expired`; reopen it instead);
 - the current generation has an answer (`decision_unanswered`; answer it instead);
-- a pin is out of date: an affected task's pinned revision differs from its current revision, or the cycle's policy revision differs from the project's. Otherwise the call is refused with `decision_scope_current`. The test is the pins, not the status. A priority-only task edit leaves the status `allowed` while the task is blocked with `scoped_decisions_pending`; a judged-field edit makes the status `stale`; a project policy revision moves only the policy pin. All three can be re-confirmed;
+- a pin is out of date: an affected task's pinned revision differs from its current revision, or the cycle's policy revision differs from the project's. Otherwise the call is refused with `decision_scope_current`. The test is the pins, not the status. A priority-only task edit, or a scheduled opening, leaves the status `allowed` and the task ready (`decisions_ready` follows the status, not the raw revision pins); a judged-field edit makes the status `stale`; a project policy revision that leaves the rules text alone moves only the policy pin. All three can be re-confirmed;
 - when the previous disposition is `allow`, `conditions_confirmed` is true (otherwise 400);
 - no affected subject or activity holds integration publication authority (`policy_hold_conflict`).
 

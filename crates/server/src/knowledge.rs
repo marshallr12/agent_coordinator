@@ -1470,8 +1470,9 @@ struct ReconfirmPlan {
 
 /// The decision's current generation, or why it cannot be re-confirmed. This
 /// gates on the pins (task revisions and project policy revision), not on the
-/// displayed status: a priority edit blocks the task while the decision still
-/// reads allowed. It does not look at the caller; the route adds the human gate.
+/// displayed status: after a priority edit the decision still reads allowed and the
+/// task stays ready, yet its pins are behind and can be refreshed. It does not look
+/// at the caller; the route adds the human gate.
 async fn reconfirm_plan(
     c: &mut SqliteConnection,
     project: &str,
