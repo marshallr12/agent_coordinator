@@ -399,6 +399,19 @@ defined by [PLAN.md](../PLAN.md); this document records current behavior.
   `window_not_closed` or `invalid_request` reply shows its message in that card.
   `scripts/test_autonomy_window.mjs` covers it.
 
+- The Autonomy view's canary card shows a host-by-day grid of the last 14 UTC days
+  above the latest-per-host table: one row per (host, harness) seen in the fetched
+  results or in `latest`, one column per day with the oldest on the left. A cell
+  reads OK, Failed (any failed or timed-out run that day, even beside an ok run),
+  Missing (no run that day), Not yet (today without a run) or Not loaded (days
+  older than the oldest loaded result when the fetch stopped with `next_before`
+  still set; never Missing), each with a symbol, text and an accessible name, and
+  each row counts its missing and failed days. The page reads
+  `telemetry/canaries?since_ms=<00:00Z thirteen days ago>&limit=1000` and follows
+  `next_before` with `before=` for at most five pages; the grid and the two tables
+  scroll inside the card at narrow widths. The history table still lists the
+  first 20 fetched results. `scripts/test_canary_grid.mjs` covers it.
+
 - Standalone `agent-coordinator-mcp` stdio adapter with protected, locked, atomic
   mutation journals and exact retry through the service. Native CLI installation
   is not required for coordination. Direct HTTP hosts still need their own

@@ -467,6 +467,20 @@ button.record-chip:focus-visible { outline: 3px solid var(--teal); outline-offse
 .data-table th, .data-table td { padding: 6px 10px 6px 0; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; overflow-wrap: anywhere; }
 .data-table th { color: var(--muted); font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: .03em; }
 .data-table .text-button { padding: 0; text-align: left; }
+.autonomy-card { min-width: 0; }
+.canary-grid-summary { margin: 0 0 6px; font-size: 12px; }
+.canary-grid-scroll { max-width: 100%; overflow-x: auto; }
+.canary-grid-scroll:focus-visible { outline: 2px solid var(--teal); outline-offset: 2px; }
+.canary-grid { width: auto; min-width: 100%; }
+.canary-grid th, .canary-grid td { padding: 4px 6px; border: 1px solid var(--line); white-space: nowrap; overflow-wrap: normal; }
+.canary-grid th.canary-pair { text-align: left; font-size: 13px; font-weight: 700; color: var(--ink); text-transform: none; letter-spacing: 0; white-space: normal; min-width: 140px; max-width: 260px; overflow-wrap: anywhere; }
+.canary-grid .canary-counts { font-size: 12px; color: var(--muted); }
+.canary-grid th.canary-today { color: var(--ink); }
+.canary-cell { text-align: center; font-size: 12px; font-weight: 700; }
+.canary-ok { color: var(--pill-ready-ink); background: var(--teal-soft); }
+.canary-failed { color: var(--pill-stop-ink); background: var(--red-soft); }
+.canary-missing { color: var(--pill-active-ink); background: var(--amber-soft); }
+.canary-not-yet, .canary-not-loaded { color: var(--muted); background: var(--pill-bg); font-weight: 600; }
 
 /* Processing indicators: an animated icon only where the service reports a live claim; queued, expired and
    recovery states keep a still icon, and the label text always names the stage. */
