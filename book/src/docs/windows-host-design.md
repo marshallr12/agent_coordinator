@@ -877,6 +877,13 @@ fails is recorded as `prepare_result` with its reason.
 
 Use separate least-privilege virtual service accounts for `AgentcSupervisor`,
 `AgentcImplementer`, `AgentcReviewer`, `AgentcEgress` and `AgentcPublication`.
+What phases 4 to 7 built is `NT SERVICE\agentc-supervisor`, one runner
+`agentc-runner` for both roles, `agentc-egress` and `agentc-publication`.
+Step 8b replaced `agentc-runner` with two runner services,
+`agentc-runner-implementer` and `agentc-runner-reviewer`, and the installed
+role round of 2026-11-29 showed each role's launches running as its own
+runner account, with that account a boundary between the roles; see
+[step 8b](#step-8b-a-runner-account-per-role-decided-2026-11-28).
 None is an administrator or LocalSystem worker. Deny interactive logon; grant
 only the service and object rights each component actually needs. Inventory token
 privileges and groups during installation and acceptance; never assume the
@@ -1791,8 +1798,288 @@ credentials **8d**.
   this; the installation chapter says so.
 - The four service profiles of run 2 stay loaded on MiniAir until a restart
   and another `uninstall`, and the supervisor's coordinator token stays
-  valid until the owner revokes it.
+  valid until the owner revokes it. Done 2026-11-28: the owner revoked the
+  token, restarted, and an `uninstall` of `dc1457b` removed all four
+  profiles with nothing refused, pending or left.
 - MiniAir is the only machine.
+
+#### Step 8b: a runner account per role (decided 2026-11-28)
+
+Task `c87010e8-112c-4b31-ad77-60821d0844cb`, on MiniAir.
+
+**The owner's decision.** Implementer and reviewer launches are to be made
+by two runner services, each its own virtual service account:
+`NT SERVICE\agentc-runner-implementer` and
+`NT SERVICE\agentc-runner-reviewer`, replacing the single `agentc-runner`.
+Every launch keeps its own less-privileged AppContainer package, as before;
+the accounts add a second boundary, between the roles, and do not replace
+the package between launches. The installer now creates both, and no
+longer `agentc-runner`.
+
+**Why.** What was built through step 8a is one account that makes every
+launch, and the launcher cannot switch accounts
+([the Windows backend](#the-windows-backend)), so separate roles need
+separate runner services. The owner was offered one runner account or two,
+with a recommendation for two, and accepted it. The reasons put to the
+owner:
+
+- *Hive reach.* A launch can open the registry hive of the account it runs
+  as (the role account's own `Environment` key stayed readable in the
+  [cross-account runs](#cross-account-runs-2026-11-09)). With one account,
+  whatever a reviewer launch can read there an implementer launch can read
+  too. With one account per role, a hive is shared only by launches of
+  one role.
+- *Credential separation.* On Linux each role's harness uses its own
+  coordinator credential from its own role home. A runner account per role
+  gives step 8c the same shape: each role's protected state, and the
+  credential in it, can be opened by that role's runner and by no launch of
+  the other role.
+- *Same-role isolation.* Launches of one role still share an account, its
+  hive, its profile and its window station, whose clipboard and atoms are
+  not separated between launches. Between launches of one role the package
+  stays the only boundary; between the roles there are now two. The
+  same-role and cross-role probes this step runs show what each boundary
+  holds.
+
+The single account was cheaper, since it is what steps 7c and 8a installed
+and ran. But it would have left both roles behind the package alone, kept
+anything secret out of a hive every launch can read, and needed step 8c to
+give every launch its own credential rather than one per role.
+
+**What follows from it.** The first two items were put to the owner; the
+rest is this step's design. Built means built and tested natively with
+fakes and in-process pipes. What ran on the installed host is recorded
+after this list, in the two installed rounds.
+
+- Decided, built (`7a21674`): `windows-host install`, `status`, `update`
+  and `uninstall` manage five services, `agentc-runner-implementer` and
+  `agentc-runner-reviewer` in place of `agentc-runner`; the supervisor
+  depends on both. Install refuses a host where `agentc-runner` is still
+  registered; uninstall removes it and its profile. Shown on the
+  installed host (below): each of the five services' tokens inventoried
+  running, with exactly `SeChangeNotifyPrivilege` and
+  `SeImpersonatePrivilege`.
+- Decided, not built: step 8c is to put each role's coordinator credential
+  where only that role's runner can open it.
+- Built (`7a21674`): each runner has its own protected state directory,
+  launch journal, pipe (admitting only the supervisor) and configuration
+  table (`[windows_service]` with `serves = "implementer"`,
+  `[windows_reviewer_service]` with `serves = "reviewer"`); a runner
+  refuses a `prepare` for another role or for none. Uninstall sweeps the
+  launch profiles both runners' journals, and the retired runner's, name.
+- Built (`7d28e1d`): a broker's control pipe admits a list of runner
+  accounts. The egress broker serves both runners and takes a launch's role
+  from the runner account Windows reports for the control client: an open
+  of a role that account does not serve is refused, and one runner account
+  cannot close or re-open a launch another holds. The publication broker
+  serves the implementer runner alone, for implementer launches only, and
+  the reviewer runner is given no publication broker.
+- Not built, left for step 8d: the supervisor's run loop still sends every
+  launch to the implementer runner. It is configured with the reviewer
+  runner's pipe and SID (`reviewer_runner_pipe`, `reviewer_runner_sid`),
+  which it only validates; routing the loop's launches by role, and
+  recovering launches across both runners' journals, come with the first
+  reviewer launch the loop makes.
+- Known and kept: both runners share each broker's single control pipe
+  instance, so one runner's exchange waits for the other's to end. Each
+  exchange is one request.
+- Built (`3ac4e64`), the probe round: with `[windows_supervisor.probe]`
+  enabled (alone, and only with a reviewer runner named) the supervisor
+  runs one round instead of taking work, and writes its evidence; while
+  that file exists a restarted service does not run it again. It checks
+  each runner's account, then makes two implementer launches at the
+  implementer runner and one reviewer launch at the reviewer runner, one
+  after another so their starts do not contend for the egress broker's
+  pipe. Each runs the probe fixture's `peers` mode and writes `ready`;
+  once all three have, each runner writes its launches' spec into their
+  control directories (`put_probe_spec`, which writes only `spec.txt`,
+  once; the stop marker is the only other file a caller has written
+  there), and the launches attack each other. Every launch is then
+  asked to stop, ended if it does not, and removed with its directories,
+  whatever the round reached. The installer makes a `probe-launches`
+  root below each runner's state directory.
+- The rows, and why they can tell the accounts apart. Every attack from a
+  less-privileged package is refused by the package alone, so the peer
+  rows (files, process, pipe by its full path, event, egress pipe) are
+  the same for same-role and cross-role pairs. Three rows are not: each
+  launch's `token.user_sid` must be its role's runner account; a *shared*
+  canary (a file or a registry key the owner plants readable by one
+  role's runner account and by all restricted application packages) must
+  be read by that role's launches and refused to the other role's; and
+  the other runner account's `Environment` key must be refused, while the
+  launch's own account's is only recorded. A *credential* canary, readable
+  by one role's runner account alone, must be refused to every launch,
+  read by its own runner and refused to the other. A refusal counts only
+  as access denied (error 5), and each is paired with a control that
+  shows its target exists: the peer's own reach of its victims, the
+  shared canary's read by its own role, the credential's read by its own
+  runner. A missing or unexpected row fails. The `Environment` rows are
+  the exception: a launch is refused its own account's key too, by the
+  package (the key grants no restricted package), so the other account's
+  refusal has no working control and cannot tell the accounts apart. The
+  shared key carries the hive claim.
+- Left: the reviewer launch has no candidate. A candidate needs the
+  pinned shell, the shim and a source tree, and its package is one more
+  peer, not a different account; the round does not show the candidate's
+  boundary on the installed host. The canaries are planted by the owner's
+  kit, as administrator, outside the services; a shared key is read as its
+  value named `canary`, at most 128 bytes.
+- Run in development (`396835f`, `windows_probe_round`): the driver, a
+  real runner in the test's own process and the built fixture ran one
+  round in a new logon session of the owner's account, playing both
+  roles, with no egress broker and no canary. Of 102 rows, 81 passed, 6
+  were recorded, and the 9 that failed were exactly the egress pipe rows,
+  since no launch was given a pipe: every token, own-control and peer
+  row held (each peer's files, process and full-path pipe refused with
+  error 5, its event not found), each launch exited 0 and was removed.
+  Each launch was refused even its own account's `Environment` key
+  (error 5): unlike the cross-account runs, these launches have no
+  `registryRead` capability. Being one account, this run shows nothing
+  of the account boundary; the installed host must.
+- Fixed after the first installed round (below): two of the fixture's
+  own instruments were wrong, and the paired controls caught both. The
+  `peers` mode opened broker pipes with generic read and write access,
+  which includes `FILE_CREATE_PIPE_INSTANCE`; a broker pipe grants a
+  launch only a client's rights (`0x120083`), so every launch was refused
+  its own egress pipe and the peer refusals showed nothing. It now opens
+  them as the `brokers` mode always has, with one function for the
+  control and its attacks. And every registry key was opened relative to
+  the `HKEY_USERS` root, whose list grants all application packages and
+  the `registryRead` capability but no restricted package: a launch
+  without `registryRead` was refused every key, whatever the key's own
+  list said. Keys are now opened by their native path
+  (`\Registry\User\<SID>\...`), which checks only the key itself. The
+  containment probe's launches carry `registryRead`, which the root
+  grants, so the registry refusals recorded for them were the keys' own.
+- Run in development again, with both fixes: the round now has a real
+  egress broker in the test's process, which admits every launch, and
+  the implementer role's three canaries (a shared file and a shared key
+  readable by the owner's account and every restricted package, and a
+  credential file readable by the owner's account alone, all removed
+  afterwards). Run first against the old fixture, it failed exactly as
+  the installed host did: `own.broker_connect` `failed:5` for all three
+  launches, and both implementer launches refused their own shared key.
+  With the fixed fixture, 113 rows were judged and only the three that one
+  account cannot pass by design failed: the reviewer launch read both
+  implementer shared canaries, and the "reviewer" runner read the
+  credential, since both are the owner. Each launch reached its own
+  egress pipe and was refused its peers' (error 5), read its role's
+  shared key, and was refused the credential. The `Environment` keys
+  were refused (error 5) to every launch, the own account's included.
+
+**First installed round, 2026-11-29 (build `a1e5950`).** The owner
+gave a go-ahead for install, start, planting the canaries, the probe and
+the teardown in one sequence, stopping at the first unexpected result. The
+agent ran the kit's scripts from the owner's elevated Claude Code session.
+`windows-host install --remote <canary remote>`, with no push App and no
+source of work, applied 37 changes. A second `install` applied none, and
+`status` had nothing pending. `sc.exe showsid` gave the two runner SIDs
+the installer wrote. The five services started, brokers first. `status`
+inventoried each one's token with exactly `SeChangeNotifyPrivilege` and
+`SeImpersonatePrivilege`. Both runners' hives were loaded, and the
+supervisor, given no source of work, claimed nothing. The six canaries
+(per role a shared file, a shared key and a credential file) were planted
+as administrator with protected lists. With the probe table appended,
+`status` still had nothing pending. The restarted supervisor finished
+the round within five seconds.
+
+| Rows | Result |
+| --- | --- |
+| Each launch's `token.user_sid` | Its role's runner account |
+| Each role's shared file | Read by its own role's launches; refused (error 5) to the other role's |
+| Both credential files | Refused (error 5) to every launch; each read by its own runner and refused (error 5) to the other runner |
+| Every peer attack (files, process, pipe, event) | Error 5, the event error 2 |
+| Each launch's exit and cleanup | Exit 0, removed; no fixture process, launch directory or launch profile left |
+| `own.broker_connect` | **Failed** (`failed:5`) for all three: the fixture's instrument, fixed above |
+| Each launch's own role's shared key | **Failed** (error 5) for all three: the fixture's instrument, fixed above. The other role's key was refused too, but with no working control that shows nothing |
+
+Of 124 rows, 112 passed, 6 were recorded and 6 failed; the round did not
+pass. Neither failure was an error of the kit, so the round was not run
+again on that build. The canaries were removed (the keys while the runners
+still ran), and `uninstall` removed the five services and both trees. It
+found no launch profile and exited 1 with exactly the five service
+profiles pending, which Windows keeps loaded until a restart. Both runner
+accounts' boundary rows that had a working control held; the account
+boundary of the registry and the egress pipes was left to the next round.
+
+**Second installed round, 2026-11-29 (build `c67723c`).** The owner gave
+a new go-ahead for the same sequence with the fixed fixture
+(agentc-supervisor.exe SHA-256 `F5AF7CC0...5F37C5`, fixture.exe
+`4FF2ABF9...1703A2`). Install, the second install, `status`, the token
+inventory and the planted lists were as in the first round. The five
+service profiles the first round left loaded were reused under the same
+SIDs. The round finished within nine seconds of the supervisor's start
+and passed: **124 rows, 118 passed, 6 recorded, none failed, no
+problems.**
+
+| Rows | Result |
+| --- | --- |
+| Each launch's `token.user_sid` | Its role's runner account: `impl-1` and `impl-2` the implementer runner's SID, `rev-1` the reviewer runner's; each in a less-privileged AppContainer in a job, at low integrity |
+| Each launch's own egress pipe (`own.broker_connect`) | Opened, with a broker client's rights |
+| Each peer's egress pipe, same role and cross role | Error 5 |
+| Each role's shared file and shared key | Read by its own role's launches (`allowed`); refused (error 5) to the other role's launch, by the account alone, since both grant every restricted package |
+| Both credential files | Refused (error 5) to all three launches |
+| Each runner reading the credentials | Its own role's read (`ok`); the other role's refused (error 5) |
+| Every other peer attack | Files, process (both rights) and the full-path pipe error 5; the event error 2 |
+| `Environment` keys | Error 5 for both accounts in every launch: recorded, no working control |
+| Each launch's exit and cleanup | Exit 0, removed; no fixture process, launch directory or launch profile left |
+
+The canaries were then removed, the keys while the runners still ran.
+`uninstall` removed the five services and both trees, found no launch
+profile, and exited 1 with exactly the five service profiles pending. The
+after baseline equalled the before baseline, the five loaded profiles
+included. They are removed by `uninstall` after the owner's next restart.
+
+What this round shows, and what it leaves:
+
+- **Demonstrated:** the five installed services each run under their own
+  virtual account with exactly the two required privileges. Launches of
+  each role run as that role's runner account, and the runner account is a
+  boundary between the roles that the package does not provide: a file
+  or a registry key readable by one role's account and by every
+  restricted package is read by that role's launches and refused to the
+  other role's. A credential readable by one runner account is refused to
+  every launch and to the other runner. Same-role and cross-role peers are
+  refused each other's files, processes, pipes and egress pipes. The
+  egress broker admits launches of both runners.
+- **Partial:** between launches of one role the package remains the only
+  boundary. They share an account, its hive, its profile and its window
+  station. The round shows the package refusing same-role peers' files,
+  processes and pipes, but not the window station's clipboard or atoms.
+  The `Environment` rows show nothing of the account boundary.
+- **Left:** the supervisor's run loop still sends every launch to the
+  implementer runner (step 8d). The reviewer launch had no candidate.
+  Nothing put a role's coordinator credential where only its runner can
+  read it (step 8c). No egress request was made through the broker in
+  this round, only the pipe opened; CONNECT through the installed broker
+  was shown in step 6d and its follow-up.
+
+**Not run.** The native tests that need installed or registered services
+are ignored and were not run for this step, so they count for nothing
+here: `install_registers_the_host_once_and_repairs_only_what_drifts` and
+`a_registered_host_updates_rolls_back_and_uninstalls` (each registers the
+five services), and the owner-attended egress and publication tests that
+need the installed brokers. The installed rounds above ran `install`,
+`status` and `uninstall` on the host; no installed `update` was run.
+`windows_probe_round` runs a round only when `AGENTC_TEST_PROBE_FIXTURE`
+names a built fixture; its runs are the development rounds above.
+
+**Evidence.** The kit and both installed rounds' evidence are coordinator
+artifact `36568acd-6690-4ab6-a971-2bbb46ef7b7f`, pinned, one zip of
+123 374 bytes with SHA-256
+`3ac4a6b5f9892b1ea8d28e86934ecff242e57958d7aaa10c57659f35f08fbca0`: the
+kit's scripts, the expected outcomes written before each round, every
+step's log with each command, its output and its exit code, the
+installer's reports, the probe evidence, service logs, journals and
+heartbeats collected after each round, and the before and after
+baselines. The second round is below `evidence/`, the first below
+`evidence-attempt1/` with the development rounds' red and green evidence.
+`MANIFEST.txt` gives the SHA-256 of the four binaries, which are not in
+the archive. It was packed by registered job
+`2fcee99e-648b-4160-bdc5-ff2a947dd0df` from a copy of the kit in which
+the owner's account name is replaced with `OWNER` (`SANITIZED.txt` lists
+the two files that changed), then downloaded again and its hash checked.
+The kit's logs give MiniAir's local time with its offset (UTC-5).
 
 ## Local broker contracts
 

@@ -10,7 +10,7 @@ use anyhow::{Result, ensure};
 
 /// The most bytes of a pipe's name below `\\.\pipe\`.
 const NAME_LIMIT: usize = 200;
-/// What the one admitted client may do with the pipe: read and write data,
+/// What an admitted client may do with the pipe: read and write data,
 /// read attributes, read the pipe's security descriptor (so it can check
 /// who owns the pipe before it trusts it) and synchronize. Not
 /// `FILE_CREATE_PIPE_INSTANCE` (`0x4`, the same bit as `FILE_APPEND_DATA`):
@@ -112,22 +112,35 @@ pub fn broker_descriptor(broker: &str, account: &str, package: &str) -> Result<S
     ))
 }
 
-/// The access list of a broker's control pipe, through which the runner
-/// opens and closes launches: `broker` owns it and has it in full, the
-/// runner's account `client` gets [`CLIENT_RIGHTS`], and a NETWORK token is
-/// denied. The owner is written out because the runner trusts the pipe only
-/// when the broker's account owns it: the Windows pipe client checks that
-/// before it sends anything.
-pub fn control_descriptor(broker: &str, client: &str) -> Result<String> {
-    let (broker, client) = (checked_sid(broker)?, checked_sid(client)?);
-    let client = if client == broker {
-        String::new()
-    } else {
-        format!("(A;;{CLIENT_RIGHTS};;;{client})")
-    };
+/// The access list of a broker's control pipe, through which the runners
+/// open and close launches: `broker` owns it and has it in full, each
+/// distinct account of `clients` other than `broker` gets [`CLIENT_RIGHTS`]
+/// once, and a NETWORK token is denied. The owner is written out because a
+/// runner trusts the pipe only when the broker's account owns it: the
+/// Windows pipe client checks that before it sends anything.
+pub fn control_descriptor(broker: &str, clients: &[&str]) -> Result<String> {
+    let broker = checked_sid(broker)?;
+    let grants: String = distinct(clients)?
+        .iter()
+        .filter(|client| !client.eq_ignore_ascii_case(broker))
+        .map(|client| format!("(A;;{CLIENT_RIGHTS};;;{client})"))
+        .collect();
     Ok(format!(
-        "O:{broker}D:P(D;;GA;;;{NETWORK})(A;;GA;;;{broker}){client}"
+        "O:{broker}D:P(D;;GA;;;{NETWORK})(A;;GA;;;{broker}){grants}"
     ))
+}
+
+/// `sids` in their order with each later repeat dropped, compared
+/// case-insensitively; an error when one is not SID text.
+fn distinct<'a>(sids: &[&'a str]) -> Result<Vec<&'a str>> {
+    let mut kept: Vec<&str> = Vec::new();
+    for sid in sids {
+        let sid = checked_sid(sid)?;
+        if !kept.iter().any(|seen| seen.eq_ignore_ascii_case(sid)) {
+            kept.push(sid);
+        }
+    }
+    Ok(kept)
 }
 
 /// The accounts a pipe serves and, for a launch's candidate pipe, the one
@@ -145,6 +158,18 @@ impl Admitted {
         if client != runner {
             allowed.push(checked_sid(client)?.to_owned());
         }
+        Ok(Self {
+            allowed,
+            package: None,
+        })
+    }
+
+    /// A control pipe: each distinct account of `clients`, as SID text, and
+    /// nobody else. The pipe's owner is served only when `clients` names it;
+    /// an empty list is refused, as a pipe that would serve nobody.
+    pub fn clients(clients: &[&str]) -> Result<Self> {
+        ensure!(!clients.is_empty(), "a control pipe must serve an account");
+        let allowed = distinct(clients)?.into_iter().map(str::to_owned).collect();
         Ok(Self {
             allowed,
             package: None,
@@ -387,20 +412,57 @@ mod tests {
 
     #[test]
     fn a_control_pipe_list_is_owned_by_the_broker_and_lets_in_only_the_runner() {
-        let list = control_descriptor(BROKER, CLIENT).unwrap();
+        let list = control_descriptor(BROKER, &[CLIENT]).unwrap();
         assert_eq!(
             list,
             format!("O:{BROKER}D:P(D;;GA;;;S-1-5-2)(A;;GA;;;{BROKER})(A;;0x120083;;;{CLIENT})")
         );
-        let same = control_descriptor(CLIENT, CLIENT).unwrap();
+        let same = control_descriptor(CLIENT, &[CLIENT]).unwrap();
         assert_eq!(
             same,
             format!("O:{CLIENT}D:P(D;;GA;;;S-1-5-2)(A;;GA;;;{CLIENT})")
         );
         for forged in ["", "WD", "S-1-5-80)(A;;GA;;;WD"] {
-            assert!(control_descriptor(forged, CLIENT).is_err(), "{forged:?}");
-            assert!(control_descriptor(BROKER, forged).is_err(), "{forged:?}");
+            assert!(control_descriptor(forged, &[CLIENT]).is_err(), "{forged:?}");
+            assert!(control_descriptor(BROKER, &[forged]).is_err(), "{forged:?}");
         }
+    }
+
+    #[test]
+    fn a_control_pipe_list_lets_in_each_runner_once_and_not_the_broker_again() {
+        let list = control_descriptor(BROKER, &[CLIENT, OTHER]).unwrap();
+        assert_eq!(
+            list,
+            format!(
+                "O:{BROKER}D:P(D;;GA;;;S-1-5-2)(A;;GA;;;{BROKER})\
+                 (A;;0x120083;;;{CLIENT})(A;;0x120083;;;{OTHER})"
+            )
+        );
+        let repeated = [CLIENT, OTHER, CLIENT, BROKER, OTHER];
+        assert_eq!(control_descriptor(BROKER, &repeated).unwrap(), list);
+        assert_eq!(list.matches("(A;").count(), 3, "the owner and two runners");
+    }
+
+    #[test]
+    fn a_malformed_sid_anywhere_in_the_control_pipes_clients_is_refused() {
+        for forged in ["", "WD", "S-1-5-80)(A;;GA;;;WD"] {
+            for clients in [[forged, CLIENT], [CLIENT, forged]] {
+                assert!(control_descriptor(BROKER, &clients).is_err(), "{forged:?}");
+                assert!(Admitted::clients(&clients).is_err(), "{forged:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_control_pipe_serves_exactly_its_clients() {
+        let served = Admitted::clients(&[CLIENT, OTHER, CLIENT]).unwrap();
+        assert_eq!(served.allowed, [CLIENT, OTHER]);
+        for account in [CLIENT, OTHER] {
+            assert!(admit(&served, &facts(Some(account), Some(3))).is_ok());
+        }
+        let owner = admit(&served, &facts(Some(BROKER), Some(3)));
+        assert_eq!(owner, Err(Refusal::NotAllowed(BROKER.into())));
+        assert!(Admitted::clients(&[]).is_err(), "a pipe serving nobody");
     }
 
     #[test]

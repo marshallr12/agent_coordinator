@@ -167,10 +167,17 @@ fn the_coordinator_directory_and_credential_grant_the_supervisor_and_nobody_else
     let launches = &desired
         .directory(&layout.coordinator_launch_root())
         .unwrap();
-    let stand_in = desired.directory(&layout.state(r"runner\stand-in-launches"));
+    let stand_in = desired.directory(&layout.stand_in_launches());
     assert_eq!(launches.access, stand_in.unwrap().access);
     assert_eq!(launches.owners, stand_in.unwrap().owners);
-    let others = [&*sids.runner, &*sids.egress, &*sids.publication, USERS];
+    let runners = [&*sids.runner, &*sids.reviewer_runner];
+    let others = [
+        runners[0],
+        runners[1],
+        &*sids.egress,
+        &*sids.publication,
+        USERS,
+    ];
     for list in [directory, credential] {
         assert!(
             list.entries.iter().all(|e| !others.contains(&&*e.sid)),
@@ -339,7 +346,17 @@ fn the_coordinator_is_written_only_while_enabled() {
         .as_table()
         .unwrap();
     let keys: Vec<&str> = table.keys().map(String::as_str).collect();
-    assert_eq!(keys, ["enabled", "fixture", "project_id", "service_url"]);
+    let written = [
+        "enabled",
+        "fixture",
+        "launch_root",
+        "project_id",
+        "service_url",
+    ];
+    assert_eq!(keys, written);
+    let launch_root = table["launch_root"].as_str();
+    let expected = r"C:\ProgramData\agentc\runner-implementer\fixture-launches";
+    assert_eq!(launch_root, Some(expected));
     let loaded = Settings::parse(&text).unwrap();
     loaded.validate().unwrap();
     assert!(loaded.supervisor.coordinator.enabled);
@@ -390,7 +407,7 @@ fn another_layout_writes_the_coordinators_paths_only_while_enabled() {
     );
     assert_eq!(
         settings.launch_root,
-        path(r"D:\test\state\runner\fixture-launches")
+        path(r"D:\test\state\runner-implementer\fixture-launches")
     );
     assert_eq!(
         settings.ledger,
@@ -434,7 +451,7 @@ fn uninstall_takes_back_the_cli_state_locked_to_the_supervisor_and_nothing_else(
     let mut host = installed();
     let layout = Layout::default();
     let proof = format!(r"{}\state\proof.json", layout.coordinator_dir());
-    let elsewhere = layout.state(r"runner\locked.json");
+    let elsewhere = layout.state(r"runner-implementer\locked.json");
     for locked in [&proof, &elsewhere] {
         host.texts.insert(locked.clone(), "{}".into());
         host.stuck.push(locked.clone());

@@ -2,13 +2,16 @@
 //! entries: the service names, their directories and pipes, each other's
 //! SIDs, the remote, the push App, the stand-in and the coordinator. It
 //! writes one only when its value is not the in-code default, so a default
-//! installation's file holds the SIDs and the remote and little else. Every
-//! other entry is the owner's: it is kept as found, though comments are not.
+//! installation's file holds the SIDs, the remote, the broker pipes and the
+//! implementer runner's name, pipe, directory and role, and little else.
+//! Every other entry is the owner's: it is kept as found, though comments
+//! are not.
 use super::model::{Inputs, Layout, Role, Sids};
 use crate::config::Config;
 use crate::service::broker_settings::{EgressSettings, PublicationSettings};
 use crate::service::coordinator::CoordinatorSettings;
-use crate::service::settings::ServiceSettings;
+use crate::service::settings::{Serves, ServiceSettings};
+use crate::service::stand_in::StandInSettings;
 use crate::service::supervisor::SupervisorSettings;
 use anyhow::{Context, Result};
 use std::collections::BTreeMap;
@@ -16,25 +19,27 @@ use std::path::PathBuf;
 use toml::{Table, Value};
 
 /// The first lines of a file the installer wrote.
-const HEADER: &str = "# Written by `agentc-supervisor windows-host install`. It sets what has no\n\
-     # in-code default; `windows-host status` reports a managed entry that was\n\
-     # changed and `install` puts it back. Other entries are kept.\n";
+const HEADER: &str = "# Written by `agentc-supervisor windows-host install`. It sets what differs\n\
+     # from the in-code default; `windows-host status` reports a managed entry\n\
+     # that was changed and `install` puts it back. Other entries are kept.\n";
+
+/// The entries the installer manages in each runner's table.
+const RUNNER_ENTRIES: &[&str] = &[
+    "name",
+    "state_dir",
+    "pipe_name",
+    "client_sid",
+    "egress_control_pipe",
+    "egress_broker_sid",
+    "publication_control_pipe",
+    "publication_broker_sid",
+    "serves",
+];
 
 /// The entries the installer manages, by table.
-const MANAGED: [(&str, &[&str]); 4] = [
-    (
-        "windows_service",
-        &[
-            "name",
-            "state_dir",
-            "pipe_name",
-            "client_sid",
-            "egress_control_pipe",
-            "egress_broker_sid",
-            "publication_control_pipe",
-            "publication_broker_sid",
-        ],
-    ),
+const MANAGED: [(&str, &[&str]); 5] = [
+    ("windows_service", RUNNER_ENTRIES),
+    ("windows_reviewer_service", RUNNER_ENTRIES),
     (
         "windows_supervisor",
         &[
@@ -42,6 +47,8 @@ const MANAGED: [(&str, &[&str]); 4] = [
             "state_dir",
             "runner_pipe",
             "runner_sid",
+            "reviewer_runner_pipe",
+            "reviewer_runner_sid",
             "authority_pipe",
             "publication_broker_sid",
             "stand_in",
@@ -55,6 +62,7 @@ const MANAGED: [(&str, &[&str]); 4] = [
             "state_dir",
             "control_pipe",
             "runner_sid",
+            "reviewer_runner_sid",
             "must_not_open",
         ],
     ),
@@ -75,11 +83,13 @@ const MANAGED: [(&str, &[&str]); 4] = [
     ),
 ];
 
-/// The four services' settings.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+/// Every service's settings.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
-    /// `[windows_service]`: the runner.
+    /// `[windows_service]`: the implementer runner.
     pub runner: ServiceSettings,
+    /// `[windows_reviewer_service]`: the reviewer runner.
+    pub reviewer_runner: ServiceSettings,
     /// `[windows_supervisor]`.
     pub supervisor: SupervisorSettings,
     /// `[windows_egress]`.
@@ -88,10 +98,24 @@ pub struct Settings {
     pub publication: PublicationSettings,
 }
 
+impl Default for Settings {
+    /// Each table's in-code defaults, the reviewer runner's its own.
+    fn default() -> Self {
+        Self {
+            runner: ServiceSettings::default(),
+            reviewer_runner: ServiceSettings::reviewer(),
+            supervisor: SupervisorSettings::default(),
+            egress: EgressSettings::default(),
+            publication: PublicationSettings::default(),
+        }
+    }
+}
+
 impl Settings {
     /// Refuses settings a service would refuse at start.
     pub fn validate(&self) -> Result<()> {
         self.runner.validate()?;
+        self.reviewer_runner.validate()?;
         self.supervisor.validate()?;
         self.egress.core().validate()?;
         self.publication.validate()
@@ -102,6 +126,7 @@ impl Settings {
         let config: Config = toml::from_str(text)?;
         Ok(Self {
             runner: config.windows_service,
+            reviewer_runner: config.windows_reviewer_service,
             supervisor: config.windows_supervisor,
             egress: config.windows_egress,
             publication: config.windows_publication,
@@ -112,6 +137,7 @@ impl Settings {
     fn managed(&self) -> Result<BTreeMap<String, Value>> {
         let tables = [
             Table::try_from(&self.runner)?,
+            Table::try_from(&self.reviewer_runner)?,
             Table::try_from(&self.supervisor)?,
             Table::try_from(&self.egress)?,
             Table::try_from(&self.publication)?,
@@ -144,7 +170,8 @@ fn leaves(name: &str, value: Option<&Value>, entries: &mut BTreeMap<String, Valu
 /// The settings of a host laid out as `layout` for the owner's `inputs`.
 pub fn settings(layout: &Layout, inputs: &Inputs, sids: &Sids) -> Settings {
     Settings {
-        runner: runner(layout, sids),
+        runner: runner(layout, sids, Role::Runner),
+        reviewer_runner: runner(layout, sids, Role::ReviewerRunner),
         supervisor: supervisor(layout, inputs, sids),
         egress: egress(layout, sids),
         publication: publication(layout, inputs, sids),
@@ -156,39 +183,69 @@ fn pipe(layout: &Layout, rest: &str) -> String {
     format!("{}-{rest}", layout.prefix)
 }
 
-/// The runner serves the supervisor and admits launches through both brokers.
-fn runner(layout: &Layout, sids: &Sids) -> ServiceSettings {
-    ServiceSettings {
-        name: layout.service(Role::Runner),
-        state_dir: PathBuf::from(layout.state("runner")),
-        pipe_name: pipe(layout, "runner"),
+/// The runner `role` serves the supervisor, prepares only its own role's
+/// launches and admits them through the egress broker. Only the
+/// implementer runner is given the publication broker: a reviewer launch
+/// never publishes, and that broker does not serve the reviewer runner.
+fn runner(layout: &Layout, sids: &Sids, role: Role) -> ServiceSettings {
+    let reviewer = role == Role::ReviewerRunner;
+    let mut settings = ServiceSettings {
+        name: layout.service(role),
+        state_dir: PathBuf::from(layout.role_state(role)),
+        pipe_name: pipe(layout, role.suffix()),
+        serves: if reviewer {
+            Serves::Reviewer
+        } else {
+            Serves::Implementer
+        },
         client_sid: sids.supervisor.clone(),
         egress_control_pipe: pipe(layout, "egress-control"),
         egress_broker_sid: sids.egress.clone(),
-        publication_control_pipe: pipe(layout, "publication-control"),
-        publication_broker_sid: sids.publication.clone(),
         ..ServiceSettings::default()
+    };
+    if !reviewer {
+        settings.publication_control_pipe = pipe(layout, "publication-control");
+        settings.publication_broker_sid = sids.publication.clone();
     }
+    settings
 }
 
-/// The supervisor trusts the runner's pipe and answers the publication broker.
+/// The supervisor trusts the implementer runner's pipe, names the reviewer
+/// runner's and answers the publication broker.
 fn supervisor(layout: &Layout, inputs: &Inputs, sids: &Sids) -> SupervisorSettings {
     let mut settings = SupervisorSettings {
         name: layout.service(Role::Supervisor),
         state_dir: PathBuf::from(layout.state("supervisor")),
-        runner_pipe: pipe(layout, "runner"),
+        runner_pipe: pipe(layout, Role::Runner.suffix()),
         runner_sid: sids.runner.clone(),
+        reviewer_runner_pipe: pipe(layout, Role::ReviewerRunner.suffix()),
+        reviewer_runner_sid: sids.reviewer_runner.clone(),
         authority_pipe: pipe(layout, "supervisor-authority"),
         publication_broker_sid: sids.publication.clone(),
         ..SupervisorSettings::default()
     };
-    settings.stand_in.enabled = !inputs.stand_in_fixture.is_empty();
-    settings.stand_in.fixture = inputs.stand_in_fixture.clone();
-    settings.stand_in.queue_dir = PathBuf::from(layout.state(r"stand-in\queue"));
-    settings.stand_in.ledger = PathBuf::from(layout.state(r"stand-in\ledger.jsonl"));
-    settings.stand_in.launch_root = PathBuf::from(layout.state(r"runner\stand-in-launches"));
+    settings.stand_in = stand_in(layout, inputs);
     settings.coordinator = coordinator(layout, inputs);
     settings
+}
+
+/// The stand-in the owner asked for, with its files where the layout puts
+/// them. Its launch root, below the implementer runner's directory, is not
+/// the in-code default, so it is set only while the stand-in is on: while
+/// it is off none of its entries is read, and a default layout writes none.
+fn stand_in(layout: &Layout, inputs: &Inputs) -> StandInSettings {
+    let enabled = !inputs.stand_in_fixture.is_empty();
+    let launch_root = match enabled {
+        true => PathBuf::from(layout.stand_in_launches()),
+        false => StandInSettings::default().launch_root,
+    };
+    StandInSettings {
+        enabled,
+        fixture: inputs.stand_in_fixture.clone(),
+        queue_dir: PathBuf::from(layout.state(r"stand-in\queue")),
+        ledger: PathBuf::from(layout.state(r"stand-in\ledger.jsonl")),
+        launch_root,
+    }
 }
 
 /// The coordinator the owner asked for, with its files where the layout
@@ -211,19 +268,20 @@ fn coordinator(layout: &Layout, inputs: &Inputs) -> CoordinatorSettings {
     }
 }
 
-/// The egress broker serves the runner and must not reach the push key.
+/// The egress broker serves both runners and must not reach the push key.
 fn egress(layout: &Layout, sids: &Sids) -> EgressSettings {
     EgressSettings {
         name: layout.service(Role::Egress),
         state_dir: PathBuf::from(layout.state("egress")),
         control_pipe: pipe(layout, "egress-control"),
         runner_sid: sids.runner.clone(),
+        reviewer_runner_sid: sids.reviewer_runner.clone(),
         must_not_open: vec![PathBuf::from(layout.key())],
     }
 }
 
-/// The publication broker serves the runner, asks the supervisor and
-/// publishes to the owner's remote.
+/// The publication broker serves the implementer runner, asks the
+/// supervisor and publishes to the owner's remote.
 fn publication(layout: &Layout, inputs: &Inputs, sids: &Sids) -> PublicationSettings {
     PublicationSettings {
         name: layout.service(Role::Publication),

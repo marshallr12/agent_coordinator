@@ -1,5 +1,6 @@
-# agentc-supervisor configuration for the Windows services: the role runner
-# (`agentc-supervisor --config <this file> windows-service`), the supervisor
+# agentc-supervisor configuration for the Windows services: the role runners
+# (`agentc-supervisor --config <this file> windows-service`, and
+# `... windows-service --role runner-reviewer`), the supervisor
 # (`... windows-service --role supervisor`) and the egress and publication
 # brokers (`--role egress`, `--role publication`). Every entry has
 # an in-code default; the commented lines show those defaults. A service is
@@ -53,6 +54,29 @@
 # The publication broker's account, as SID text. Required with
 # publication_control_pipe.
 # publication_broker_sid = ""
+# Which launches this runner prepares: "any", "implementer" or "reviewer".
+# An installed host runs this runner for implementers and the one below for
+# reviewers; "any" is a single runner for both, as in development.
+# serves = "any"
+
+[windows_reviewer_service]
+# The reviewer runner (`... windows-service --role runner-reviewer`). It has
+# every entry [windows_service] has, and an entry left out here takes the
+# default shown, not the one above.
+# name = "agentc-runner-reviewer"
+# state_dir = 'C:\ProgramData\agentc\runner-reviewer'
+# pipe_name = "agentc-runner-reviewer"
+# client_sid = ""
+# stop_grace_seconds = 30
+# preshutdown_grace_seconds = 60
+# preshutdown_timeout_seconds = 120
+# terminate_patience_seconds = 20
+# status_interval_seconds = 3
+# egress_control_pipe = ""
+# egress_broker_sid = ""
+# publication_control_pipe = ""
+# publication_broker_sid = ""
+# serves = "reviewer"
 
 [windows_supervisor]
 # The service's name in the Service Control Manager.
@@ -65,6 +89,12 @@
 # that account does not own is never used, and while this is empty the
 # service refuses to start.
 # runner_sid = ""
+# The reviewer runner service's pipe, below \\.\pipe\ (checked at start, not
+# used yet).
+# reviewer_runner_pipe = "agentc-runner-reviewer"
+# The reviewer runner service's account, as SID text; checked at start when
+# set and not used yet. Empty: there is no reviewer runner.
+# reviewer_runner_sid = ""
 # Seconds between status reports while the service is stopping.
 # status_interval_seconds = 3
 # The pipe the publication broker asks, before each push, whether a launch
@@ -114,6 +144,30 @@
 # Every claim, renewal, checkpoint, release and launch event.
 # ledger = 'C:\ProgramData\agentc\supervisor\ledger.jsonl'
 
+# The role probe of step 8b: run once, instead of taking work, through both
+# runners. Two implementer launches and one reviewer launch run the probe
+# fixture's `peers` mode at once and attack each other and the role
+# canaries; the judged rows are written to `evidence`. Never enabled
+# together with the stand-in or a coordinator; needs reviewer_runner_sid.
+[windows_supervisor.probe]
+# enabled = false
+# The fixture program, before the mode's own arguments. No default;
+# required when enabled.
+# fixture = []
+# Existing directories each runner's account can create launch directories in.
+# implementer_launch_root = 'C:\ProgramData\agentc\runner-implementer\probe-launches'
+# reviewer_launch_root = 'C:\ProgramData\agentc\runner-reviewer\probe-launches'
+# The round's evidence. While this file exists the round is not run again.
+# evidence = 'C:\ProgramData\agentc\supervisor\probe-evidence.json'
+# How long each launch has to be ready, and then to report its rows.
+# ready_seconds = 120
+# result_seconds = 240
+# The role canaries the owner planted, each as a table with label, role
+# ("implementer" or "reviewer"), kind ("shared_file", "shared_key" or
+# "credential") and path. A shared_key's path is below HKEY_USERS, and the
+# key's value named "canary" holds at most 128 bytes.
+# canaries = []
+
 # The egress broker (`... windows-service --role egress`). It forwards a
 # launch's CONNECT requests to the hosts the Linux proxy allows
 # (egress_allow and egress_allow_extra) on public addresses only. It refuses
@@ -127,9 +181,13 @@
 # The control pipe the runner admits launches through, below \\.\pipe\
 # (the runner's windows_service.egress_control_pipe).
 # control_pipe = "agentc-egress-control"
-# The runner service's account, as SID text: the only client the control
-# pipe serves. No usable default.
+# The runner service's account, as SID text. No usable default. It opens
+# launches of both roles unless reviewer_runner_sid is set, and then
+# implementer launches only.
 # runner_sid = ""
+# The reviewer runner service's account, as SID text, which then opens
+# reviewer launches only. Empty: there is no reviewer runner.
+# reviewer_runner_sid = ""
 # Files the egress account must not be able to open. The service tries each
 # at start and refuses to run if it can open one; one that is not there is
 # logged as not checked.
@@ -149,7 +207,9 @@
 # The control pipe the runner admits implementer launches through, below
 # \\.\pipe\ (the runner's windows_service.publication_control_pipe).
 # control_pipe = "agentc-publication-control"
-# The runner service's account, as SID text. No usable default.
+# The implementer runner service's account, as SID text: the only client the
+# control pipe serves, and only for implementer launches, since a reviewer
+# launch never publishes. No usable default.
 # runner_sid = ""
 # The one remote candidates are published to. No usable default.
 # remote = ""

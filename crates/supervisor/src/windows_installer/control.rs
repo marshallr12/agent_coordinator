@@ -1,4 +1,4 @@
-//! Starting and stopping the four services (phase 7, step 7b), and what
+//! Starting and stopping the services (phase 7, step 7b), and what
 //! counts as a service that started: Windows reports it running, its log
 //! gained its start line after the start was asked for, and it is still
 //! running a moment later.
@@ -49,11 +49,12 @@ pub const START_PATIENCE: Duration = Duration::from_secs(60);
 /// How long a started service must still be running afterwards.
 pub const SETTLE: Duration = Duration::from_secs(5);
 
-/// The order services stop in: the supervisor before the runner it depends
-/// on (Windows refuses to stop the runner under it), then the brokers.
-pub const STOP_ORDER: [Role; 4] = [
+/// The order services stop in: the supervisor before the runners it
+/// depends on (Windows refuses to stop a runner under it), then the brokers.
+pub const STOP_ORDER: [Role; 5] = [
     Role::Supervisor,
     Role::Runner,
+    Role::ReviewerRunner,
     Role::Egress,
     Role::Publication,
 ];
@@ -61,7 +62,7 @@ pub const STOP_ORDER: [Role; 4] = [
 /// The line `role`'s service writes to its log once it runs.
 pub fn start_line(role: Role) -> &'static str {
     match role {
-        Role::Runner => "running",
+        Role::Runner | Role::ReviewerRunner => "running",
         Role::Supervisor => "agentc-supervisor windows-service: supervisor running",
         Role::Egress => "agentc-supervisor windows-service: egress broker running",
         Role::Publication => "agentc-supervisor windows-service: publication broker running",
@@ -74,7 +75,7 @@ pub fn has_start_line(role: Role, text: &str) -> bool {
     let line = start_line(role);
     text.lines()
         .map(str::trim_end)
-        .any(|seen| seen == line || (role == Role::Runner && seen.ends_with(&format!(" {line}"))))
+        .any(|seen| seen == line || (role.is_runner() && seen.ends_with(&format!(" {line}"))))
 }
 
 impl Layout {
@@ -184,6 +185,7 @@ mod tests {
     fn each_start_line_is_recognized_and_nothing_else() {
         let runner = "2026-11-24T03:00:00Z start-up: 0 reclaimed\n2026-11-24T03:00:01Z running\n";
         assert!(has_start_line(Role::Runner, runner));
+        assert!(has_start_line(Role::ReviewerRunner, runner));
         assert!(!has_start_line(
             Role::Runner,
             "2026-11-24T03:00:00Z not running yet\n"
@@ -197,7 +199,7 @@ mod tests {
     #[test]
     fn services_stop_with_the_supervisor_first_and_the_brokers_last() {
         assert_eq!(STOP_ORDER[0], Role::Supervisor);
-        assert_eq!(STOP_ORDER[1], Role::Runner);
+        assert_eq!(STOP_ORDER[1..3], Role::RUNNERS);
         let mut sorted = STOP_ORDER;
         sorted.sort();
         assert_eq!(sorted, Role::ALL);

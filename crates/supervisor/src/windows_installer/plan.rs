@@ -116,6 +116,8 @@ pub enum Refusal {
     UpdateOpen(String),
     /// The release record is not one the installer wrote.
     ReleasesUnreadable(String),
+    /// The single runner of a host from before step 8b is registered.
+    RetiredRunner(String),
 }
 
 impl fmt::Display for Refusal {
@@ -176,6 +178,11 @@ impl fmt::Display for Refusal {
             Self::ReleasesUnreadable(reason) => {
                 write!(f, "the release record cannot be read: {reason}")
             }
+            Self::RetiredRunner(name) => write!(
+                f,
+                "the service {name} is registered: it is the single runner of a host from \
+                 before the runner was split by role; run `windows-host uninstall` first"
+            ),
         }
     }
 }
@@ -216,6 +223,10 @@ pub(super) fn refusals(desired: &Desired, observed: &Observed) -> Vec<Refusal> {
     found.extend(binary_refusal(desired, observed));
     found.extend(cli_refusal(desired, observed));
     found.extend(release_refusals(desired, observed));
+    let retired = desired.layout.retired_runner();
+    if observed.service(&retired).is_some() {
+        found.push(Refusal::RetiredRunner(retired));
+    }
     found
 }
 

@@ -22,6 +22,7 @@ use crate::candidate::capability::Runner as Readiness;
 use crate::host_runtime::Recovery;
 use crate::service::drain::Fleet;
 use crate::service::lifecycle::{Kind, Refused};
+use crate::service::settings::Serves;
 use crate::service::startup::{Judged, Ledger, Verdict};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
@@ -32,6 +33,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use windows_sys::Win32::Security::Isolation::DeleteAppContainerProfile;
+
+/// The name a launch role has in settings and messages.
+fn role_name(role: Role) -> &'static str {
+    match role {
+        Role::Implementer => "implementer",
+        Role::Reviewer => "reviewer",
+    }
+}
 
 /// One request to the runner.
 #[derive(Debug, Deserialize)]
@@ -79,6 +88,9 @@ pub enum Request {
     Observe { launch: String, wait_ms: u64 },
     /// Put the stop marker in the launch's control directory.
     RequestStop { launch: String },
+    /// Give a prepared probe launch the targets it attacks, once, as the
+    /// spec file in its control directory.
+    PutProbeSpec { launch: String, text: String },
     /// End every process of the launch.
     Terminate { launch: String },
     /// Watch a process the launch reported, if it is in the launch's job.
@@ -117,7 +129,10 @@ impl Request {
     /// named, so a new one cannot be added without deciding which it is.
     pub fn kind(&self) -> Kind {
         match self {
-            Self::Prepare { .. } | Self::HoldFile { .. } | Self::Start { .. } => Kind::Begins,
+            Self::Prepare { .. }
+            | Self::HoldFile { .. }
+            | Self::Start { .. }
+            | Self::PutProbeSpec { .. } => Kind::Begins,
             Self::Identity
             | Self::Observe { .. }
             | Self::RequestStop { .. }
@@ -196,6 +211,8 @@ pub struct Runner {
     /// The publication broker every implementer launch must be admitted
     /// by, if any, and the launches it admitted.
     publication: Admissions,
+    /// The launches this runner prepares, by role.
+    serves: Serves,
 }
 
 /// A reviewer launch's candidate and the threads that serve its pipe.
@@ -230,7 +247,15 @@ impl Runner {
             candidates: BTreeMap::new(),
             egress: Admissions::default(),
             publication: Admissions::default(),
+            serves: Serves::Any,
         })
+    }
+
+    /// This runner, preparing only the launches `serves` admits; a new
+    /// runner prepares every launch.
+    pub fn serving(mut self, serves: Serves) -> Self {
+        self.serves = serves;
+        self
     }
 
     /// This runner, having every launch admitted by the egress broker
@@ -318,6 +343,10 @@ impl Runner {
                 Ok(json!({}))
             }
             Request::Terminate { launch } => self.terminate(&launch),
+            Request::PutProbeSpec { launch, text } => {
+                self.launcher.put_probe_spec(&launch, &text)?;
+                Ok(json!({}))
+            }
             Request::Watch { launch, pid } => {
                 let member = self.launcher.watch(&launch, pid)?;
                 Ok(json!({ "alive_in_job": member }))
@@ -367,6 +396,13 @@ impl Runner {
         purpose: Purpose,
         candidate: Option<CandidateSpec>,
     ) -> Result<Value> {
+        let role = purpose.role.map(role_name);
+        ensure!(
+            self.serves.admits(role),
+            "this runner serves {:?} launches, and launch {launch} has {}",
+            self.serves,
+            role.map_or("no role".to_owned(), |r| format!("the role {r}")),
+        );
         ensure!(
             self.journal.load(launch).is_none(),
             "launch {launch} is already journaled; recover it instead of preparing it again"
@@ -914,6 +950,20 @@ mod tests {
     }
 
     #[test]
+    fn a_probe_spec_is_a_request_that_begins_work_and_names_its_launch_and_text() {
+        let request = json!({"op": "put_probe_spec", "launch": "l1", "text": "launch=a\n"});
+        let parsed: Request = serde_json::from_value(request).unwrap();
+        assert_eq!(parsed.kind(), Kind::Begins, "an ending runner refuses it");
+        let Request::PutProbeSpec { launch, text } = parsed else {
+            panic!("not a probe spec request");
+        };
+        assert_eq!((launch.as_str(), text.as_str()), ("l1", "launch=a\n"));
+        let named = json!({"op": "put_probe_spec", "launch": "l1", "text": "", "name": "go"});
+        let refused = serde_json::from_value::<Request>(named);
+        assert!(refused.is_err(), "the file's name is not the caller's");
+    }
+
+    #[test]
     fn a_prepare_request_may_name_a_role_and_older_ones_name_none() {
         assert_eq!(role_of(prepare(json!({}))), None);
         let named = prepare(json!({"role": "reviewer", "attempt": "a1", "generation": 2}));
@@ -949,6 +999,22 @@ mod tests {
         let too_many = vec!["ab".repeat(32); MAX_KNOWN_DIGESTS + 1];
         let refused = runner.handle(prepare(json!({ "known_digests": too_many })));
         assert!(refused.is_err(), "more digests than a grant may carry");
+        assert_eq!(runner.journal.load("l1"), None, "nothing was journaled");
+    }
+
+    #[test]
+    fn a_role_runner_refuses_the_other_role_before_anything_is_made() {
+        let state = tempfile::tempdir().unwrap();
+        let mut runner = Runner::new(state.path())
+            .unwrap()
+            .serving(Serves::Implementer);
+        for extra in [json!({"role": "reviewer"}), json!({})] {
+            let refused = format!("{:#}", runner.handle(prepare(extra)).unwrap_err());
+            assert!(
+                refused.contains("this runner serves Implementer"),
+                "{refused}"
+            );
+        }
         assert_eq!(runner.journal.load("l1"), None, "nothing was journaled");
     }
 

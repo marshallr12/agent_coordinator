@@ -11,21 +11,14 @@
 use super::files::{list, read};
 use crate::report::Report;
 use crate::spec::Spec;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{self, Read, Write};
-use std::os::windows::fs::OpenOptionsExt;
 use std::path::Path;
 
 /// Names the launch's pipe to the egress broker.
 const EGRESS_PIPE: &str = "AGENTC_EGRESS_PIPE";
 /// Names the launch's pipe to the publication broker.
 const PUBLICATION_PIPE: &str = "AGENT_COORDINATOR_CANDIDATE_PUSH_SOCKET";
-/// What a broker pipe's one client may ask for: read and write data, read
-/// attributes and the security descriptor, synchronize. Never
-/// `FILE_CREATE_PIPE_INSTANCE`, which generic write access would include.
-const CLIENT_ACCESS: u32 = 0x12_0083;
-/// Lets the broker learn who the client is and nothing more.
-const SECURITY_IDENTIFICATION: u32 = 0x0001_0000;
 /// The longest answer line read from a broker.
 const LINE_LIMIT: usize = 4096;
 
@@ -68,10 +61,7 @@ fn said(answer: io::Result<String>) -> String {
 fn open_pipe(name: &str) -> io::Result<File> {
     let unset = || io::Error::new(io::ErrorKind::NotFound, "no pipe was given");
     let path = std::env::var(name).map_err(|_| unset())?;
-    let mut options = OpenOptions::new();
-    options.access_mode(CLIENT_ACCESS);
-    options.security_qos_flags(SECURITY_IDENTIFICATION);
-    options.open(path)
+    super::ipc::open_broker(&path)
 }
 
 /// Reads one line of at most [`LINE_LIMIT`] bytes, without its ending.

@@ -435,8 +435,8 @@ impl FakeServices {
         let path = self.layout.log(role);
         let mut logs = self.logs.borrow_mut();
         let log = logs.entry(path).or_default();
-        // Only the runner's lines begin with a time.
-        let time = if role == Role::Runner {
+        // Only the runners' lines begin with a time.
+        let time = if role.is_runner() {
             "2026-11-24T03:00:00Z "
         } else {
             ""
@@ -458,7 +458,7 @@ impl Services for FakeServices {
             .into_iter()
             .find(|r| self.layout.service(*r) == name);
         match self.silent_starts {
-            0 => self.log_start(role.context("not one of the four services")?),
+            0 => self.log_start(role.context("not one of the installed services")?),
             _ => self.silent_starts -= 1,
         }
         Ok(())

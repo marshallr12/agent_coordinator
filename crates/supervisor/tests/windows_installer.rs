@@ -2,7 +2,7 @@
 //! (phase 7, step 7a), run as the built binary.
 //!
 //! The tests that only run `status` change nothing and run anywhere. The
-//! one that installs **registers four services** with the Service Control
+//! one that installs **registers five services** with the Service Control
 //! Manager, so it is ignored and also refuses to run unless
 //! `AGENTC_INSTALLER_REGISTERS_SERVICES=1` is set: a machine's owner must
 //! ask for it. It needs an elevated session. It installs beside any real
@@ -22,8 +22,16 @@ use std::time::Duration;
 const GATE: &str = "AGENTC_INSTALLER_REGISTERS_SERVICES";
 /// The body of the synthetic key: no output may ever contain it.
 const KEY_BODY: &str = "c3ludGhldGljLWtleS1mb3ItdGFzay03YS1uZXZlci1hLXJlYWwta2V5";
-/// The four roles, in start order.
-const ROLES: [&str; 4] = ["egress", "publication", "runner", "supervisor"];
+/// The five roles, in start order: the end of each service's name.
+const ROLES: [&str; 5] = [
+    "egress",
+    "publication",
+    "runner-implementer",
+    "runner-reviewer",
+    "supervisor",
+];
+/// The implementer runner: the one service started without `--role`.
+const RUNNER: &str = "runner-implementer";
 /// A remote for the configuration; nothing ever contacts it.
 const REMOTE: &str = "https://github.com/example/project.git";
 
@@ -96,7 +104,7 @@ impl Fixture {
         self.text("downloaded.pem")
     }
 
-    /// Whether any of the four services is registered.
+    /// Whether any of the five services is registered.
     fn any_registered(&self) -> bool {
         ROLES
             .iter()
@@ -203,7 +211,7 @@ fn status_refuses_a_state_directory_this_session_does_not_trust() {
 fn asked_for() -> bool {
     let asked = std::env::var(GATE).is_ok_and(|value| value == "1");
     if !asked {
-        eprintln!("skipped: set {GATE}=1 to let this test register four services");
+        eprintln!("skipped: set {GATE}=1 to let this test register five services");
     }
     asked
 }
@@ -285,7 +293,7 @@ fn junctions_are_refused() {
     }
 }
 
-/// Checks the four registrations against what `sc.exe` itself prints.
+/// Checks the five registrations against what `sc.exe` itself prints.
 fn registered_as_designed(fixture: &Fixture) {
     for role in ROLES {
         let name = fixture.service(role);
@@ -303,13 +311,13 @@ fn registered_as_designed(fixture: &Fixture) {
         assert!(config.contains(&binary), "{config}");
         assert_eq!(
             config.contains(&format!("--role {role}")),
-            role != "runner",
+            role != RUNNER,
             "{config}"
         );
-        let waits = |line: &&str| line.trim_start().starts_with("DEPENDENCIES");
-        let depends = config.lines().find(waits).unwrap_or_default();
-        let depends = depends.contains(&fixture.service("runner"));
-        assert_eq!(depends, role == "supervisor", "{config}");
+        assert_eq!(
+            depends_on_both_runners(fixture, &config),
+            role == "supervisor"
+        );
         assert!(
             sc(&["query", &name]).1.contains("STOPPED"),
             "{name} must be registered stopped"
@@ -339,12 +347,26 @@ fn registered_as_designed(fixture: &Fixture) {
     }
 }
 
+/// Whether the dependency lines `sc.exe qc` printed as `config` name both
+/// runners. `sc.exe` prints the first dependency on the `DEPENDENCIES`
+/// line and each further one alone on the next.
+fn depends_on_both_runners(fixture: &Fixture, config: &str) -> bool {
+    let start = config.find("DEPENDENCIES").map(|at| &config[at..]);
+    let block = start.and_then(|rest| rest.split("SERVICE_START_NAME").next());
+    let block = block.unwrap_or_default();
+    let runners = [RUNNER, "runner-reviewer"].map(|r| fixture.service(r));
+    runners.iter().all(|name| block.contains(name.as_str()))
+}
+
 /// Checks the tree and the key's access list against what `icacls` prints.
 fn tree_as_designed(fixture: &Fixture) {
     for rest in [
         "installer",
-        "runner",
-        r"runner\stand-in-launches",
+        "runner-implementer",
+        r"runner-implementer\stand-in-launches",
+        r"runner-implementer\probe-launches",
+        "runner-reviewer",
+        r"runner-reviewer\probe-launches",
         "supervisor",
         "stand-in",
         r"stand-in\queue",
@@ -372,14 +394,20 @@ fn tree_as_designed(fixture: &Fixture) {
         2,
         "the system and administrators only: {root}"
     );
-    let runner = icacls(&fixture.path(r"state\runner"));
-    assert!(
-        runner.contains(&format!(
-            r"NT SERVICE\{}:(OI)(CI)(M)",
-            fixture.service("runner")
-        )),
-        "{runner}"
-    );
+    for runner in [RUNNER, "runner-reviewer"] {
+        let granted = icacls(&fixture.path("state").join(runner));
+        let service = fixture.service(runner);
+        let grant = format!(r"NT SERVICE\{service}:(OI)(CI)(M)");
+        assert!(granted.contains(&grant), "{granted}");
+        let other = [RUNNER, "runner-reviewer"].map(|r| fixture.service(r));
+        let foreign = other.iter().filter(|name| **name != service);
+        for name in foreign {
+            assert!(
+                !granted.contains(name.as_str()),
+                "the other runner: {granted}"
+            );
+        }
+    }
     let egress = icacls(&fixture.path(r"state\egress"));
     assert!(
         egress.contains(&format!(
@@ -392,7 +420,7 @@ fn tree_as_designed(fixture: &Fixture) {
 
 /// Drifts a service setting, an access list and a configuration entry.
 fn drift(fixture: &Fixture) {
-    let (code, said) = sc(&["config", &fixture.service("runner"), "start=", "auto"]);
+    let (code, said) = sc(&["config", &fixture.service(RUNNER), "start=", "auto"]);
     assert_eq!(code, 0, "{said}");
     let mut grant = Command::new("icacls");
     grant
@@ -424,7 +452,7 @@ fn drift_is_reported_then_repaired(fixture: &mut Fixture) {
         status.report
     );
     assert!(
-        sc(&["qc", &fixture.service("runner")])
+        sc(&["qc", &fixture.service(RUNNER)])
             .1
             .contains("AUTO_START"),
         "status changed it"
@@ -442,7 +470,7 @@ fn drift_is_reported_then_repaired(fixture: &mut Fixture) {
         repair.report
     );
     assert!(
-        sc(&["qc", &fixture.service("runner")])
+        sc(&["qc", &fixture.service(RUNNER)])
             .1
             .contains("DEMAND_START")
     );
@@ -455,7 +483,7 @@ fn drift_is_reported_then_repaired(fixture: &mut Fixture) {
 /// so none of it ever takes effect.
 fn drift_services(fixture: &Fixture) {
     let (egress, publication) = (fixture.service("egress"), fixture.service("publication"));
-    let (runner, supervisor) = (fixture.service("runner"), fixture.service("supervisor"));
+    let (runner, supervisor) = (fixture.service(RUNNER), fixture.service("supervisor"));
     let program = r"C:\Windows\System32\cmd.exe /c exit";
     let failure = [
         "reset=",
@@ -523,11 +551,11 @@ fn nothing_holds_the_key(fixture: &Fixture) {
     );
 }
 
-/// Registers four throwaway services, so it runs only when the machine's
+/// Registers five throwaway services, so it runs only when the machine's
 /// owner asks: `AGENTC_INSTALLER_REGISTERS_SERVICES=1 cargo test -p
 /// agentc-supervisor --test windows_installer -- --ignored`.
 #[test]
-#[ignore = "registers four services; needs the owner's consent and an elevated session"]
+#[ignore = "registers five services; needs the owner's consent and an elevated session"]
 fn install_registers_the_host_once_and_repairs_only_what_drifts() {
     if !asked_for() {
         return;

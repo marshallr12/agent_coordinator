@@ -19,6 +19,7 @@ use super::authority::{ACTIVE, Authority, Held};
 use super::coordinator::CoordinatorSettings;
 use super::lifecycle::Signal;
 use super::pipe_policy::{checked_sid, pipe_path};
+use super::probe::ProbeSettings;
 use super::stand_in::{StandIn, StandInSettings};
 use crate::host_runtime::HostRuntime;
 use crate::profile::{Harness, Role};
@@ -49,6 +50,13 @@ pub struct SupervisorSettings {
     /// The runner service's account, as SID text. A pipe it does not own is
     /// never used. Empty: the service refuses to start.
     pub runner_sid: String,
+    /// The reviewer runner service's pipe, below `\\.\pipe\`. Validated,
+    /// and otherwise not used yet: the supervisor talks only to
+    /// `runner_pipe`.
+    pub reviewer_runner_pipe: String,
+    /// The reviewer runner service's account, as SID text. Empty: there is
+    /// no reviewer runner. Validated when set, and otherwise not used yet.
+    pub reviewer_runner_sid: String,
     /// Seconds between status reports while the service is stopping.
     pub status_interval_seconds: u64,
     /// The authority pipe the publication broker asks before each push,
@@ -63,6 +71,9 @@ pub struct SupervisorSettings {
     /// Work from a coordinator project; off by default. Never on together
     /// with the stand-in.
     pub coordinator: CoordinatorSettings,
+    /// The role probe of step 8b, run once instead of taking work; off by
+    /// default. Never on together with the stand-in or a coordinator.
+    pub probe: ProbeSettings,
 }
 
 impl Default for SupervisorSettings {
@@ -72,11 +83,14 @@ impl Default for SupervisorSettings {
             state_dir: PathBuf::from(r"C:\ProgramData\agentc\supervisor"),
             runner_pipe: "agentc-runner".into(),
             runner_sid: String::new(),
+            reviewer_runner_pipe: "agentc-runner-reviewer".into(),
+            reviewer_runner_sid: String::new(),
             status_interval_seconds: 3,
             authority_pipe: "agentc-supervisor-authority".into(),
             publication_broker_sid: String::new(),
             stand_in: StandInSettings::default(),
             coordinator: CoordinatorSettings::default(),
+            probe: ProbeSettings::default(),
         }
     }
 }
@@ -86,12 +100,7 @@ impl SupervisorSettings {
     /// anything.
     pub fn validate(&self) -> Result<()> {
         ensure!(!self.name.is_empty(), "windows_supervisor.name is empty");
-        pipe_path(&self.runner_pipe)?;
-        ensure!(
-            !self.runner_sid.is_empty(),
-            "windows_supervisor.runner_sid names no runner account; no pipe could be trusted"
-        );
-        checked_sid(&self.runner_sid)?;
+        self.validate_runners()?;
         ensure!(
             self.status_interval_seconds >= 1,
             "windows_supervisor.status_interval_seconds must be at least 1"
@@ -105,14 +114,68 @@ impl SupervisorSettings {
             "windows_supervisor.stand_in and windows_supervisor.coordinator are both enabled; \
              a supervisor takes its work from one of them"
         );
+        self.validate_probe()?;
         self.stand_in.validate()?;
         self.coordinator.validate()
+    }
+
+    /// Refuses a probe that would share the service with another source of
+    /// work, or that has no reviewer runner to make its reviewer launch.
+    fn validate_probe(&self) -> Result<()> {
+        if !self.probe.enabled {
+            return Ok(());
+        }
+        ensure!(
+            !(self.stand_in.enabled || self.coordinator.enabled),
+            "windows_supervisor.probe is enabled with the stand-in or a coordinator; \
+             the probe round runs alone"
+        );
+        ensure!(
+            self.reviewer_runner().is_some(),
+            "windows_supervisor.probe needs a reviewer runner (reviewer_runner_sid)"
+        );
+        self.probe.validate()
+    }
+
+    /// Refuses either runner's pipe when it cannot name a pipe, a missing
+    /// runner account, a runner account or a set reviewer runner account
+    /// that is not SID text, and a reviewer runner whose pipe or account is
+    /// the implementer runner's.
+    fn validate_runners(&self) -> Result<()> {
+        pipe_path(&self.runner_pipe)?;
+        ensure!(
+            !self.runner_sid.is_empty(),
+            "windows_supervisor.runner_sid names no runner account; no pipe could be trusted"
+        );
+        checked_sid(&self.runner_sid)?;
+        pipe_path(&self.reviewer_runner_pipe)?;
+        ensure!(
+            self.reviewer_runner_pipe != self.runner_pipe,
+            "windows_supervisor.reviewer_runner_pipe is the implementer runner's pipe"
+        );
+        if !self.reviewer_runner_sid.is_empty() {
+            checked_sid(&self.reviewer_runner_sid)?;
+            ensure!(
+                !self
+                    .reviewer_runner_sid
+                    .eq_ignore_ascii_case(&self.runner_sid),
+                "windows_supervisor.reviewer_runner_sid is the implementer runner's account"
+            );
+        }
+        Ok(())
     }
 
     /// The publication broker's account, when the authority pipe is to be
     /// served to it.
     pub fn publication_broker(&self) -> Option<&str> {
         Some(self.publication_broker_sid.as_str()).filter(|sid| !sid.is_empty())
+    }
+
+    /// The reviewer runner's pipe and account, in that order, when a
+    /// reviewer runner is named; `None` when `reviewer_runner_sid` is empty.
+    pub fn reviewer_runner(&self) -> Option<(&str, &str)> {
+        let sid = Some(self.reviewer_runner_sid.as_str()).filter(|sid| !sid.is_empty())?;
+        Some((self.reviewer_runner_pipe.as_str(), sid))
     }
 }
 
@@ -551,6 +614,32 @@ mod tests {
     }
 
     #[test]
+    fn the_probe_runs_alone_and_needs_a_reviewer_runner_of_its_own() {
+        let mut settings = SupervisorSettings {
+            runner_sid: "S-1-5-80-1".into(),
+            ..SupervisorSettings::default()
+        };
+        settings.probe.enabled = true;
+        settings.probe.fixture = vec!["fixture.exe".into()];
+        let error = settings.validate().unwrap_err().to_string();
+        assert!(error.contains("needs a reviewer runner"), "{error}");
+        settings.reviewer_runner_sid = "S-1-5-80-2".into();
+        settings.validate().unwrap();
+        settings.stand_in.enabled = true;
+        settings.stand_in.fixture = vec!["probe.exe".into()];
+        let error = settings.validate().unwrap_err().to_string();
+        assert!(error.contains("runs alone"), "{error}");
+        settings.stand_in.enabled = false;
+        settings.reviewer_runner_sid = "S-1-5-80-1".into();
+        let error = settings.validate().unwrap_err().to_string();
+        assert!(error.contains("implementer runner's account"), "{error}");
+        settings.reviewer_runner_sid = "S-1-5-80-2".into();
+        settings.reviewer_runner_pipe = settings.runner_pipe.clone();
+        let error = settings.validate().unwrap_err().to_string();
+        assert!(error.contains("implementer runner's pipe"), "{error}");
+    }
+
+    #[test]
     fn without_a_harness_the_service_claims_nothing_and_still_writes_its_heartbeat() {
         let (_dir, config) = fixture(&[]);
         let signal = Arc::new(Signal::default());
@@ -768,9 +857,11 @@ mod tests {
             ..settings
         };
         named.validate().unwrap();
-        let broken: [fn(&mut SupervisorSettings); 5] = [
+        let broken: [fn(&mut SupervisorSettings); 7] = [
             |s| s.runner_sid = "everyone".into(),
             |s| s.runner_pipe = r"..\x".into(),
+            |s| s.reviewer_runner_pipe = r"..\x".into(),
+            |s| s.reviewer_runner_sid = "S-1-5-80-1)(A;;GA;;;WD".into(),
             |s| s.name.clear(),
             |s| s.status_interval_seconds = 0,
             |s| s.stand_in.enabled = true,
@@ -780,5 +871,24 @@ mod tests {
             change(&mut settings);
             assert!(settings.validate().is_err(), "case {index}");
         }
+    }
+
+    #[test]
+    fn a_reviewer_runner_is_named_only_by_its_account() {
+        let settings = SupervisorSettings {
+            runner_sid: "S-1-5-21-1-2-3-1001".into(),
+            ..SupervisorSettings::default()
+        };
+        assert_eq!(settings.reviewer_runner_pipe, "agentc-runner-reviewer");
+        assert_eq!(settings.reviewer_runner(), None);
+        let reviewer = SupervisorSettings {
+            reviewer_runner_sid: "S-1-5-21-1-2-3-1002".into(),
+            ..settings
+        };
+        reviewer.validate().unwrap();
+        assert_eq!(
+            reviewer.reviewer_runner(),
+            Some(("agentc-runner-reviewer", "S-1-5-21-1-2-3-1002"))
+        );
     }
 }

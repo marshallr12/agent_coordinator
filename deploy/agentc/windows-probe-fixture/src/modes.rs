@@ -19,6 +19,9 @@ pub fn dispatch(arguments: &[String]) -> i32 {
     let words: Vec<&str> = arguments.iter().map(String::as_str).collect();
     match words.as_slice() {
         ["launch", name, control, work] => launch(name, Path::new(control), Path::new(work)),
+        ["peers", name, control, work] => {
+            crate::role_round::launch(name, Path::new(control), Path::new(work))
+        }
         ["network", control, work] => network(Path::new(control), Path::new(work)),
         ["brokers", spec, drop] => brokers(Path::new(spec), Path::new(drop), &launch_name()),
         ["brokers", spec, drop, name] => brokers(Path::new(spec), Path::new(drop), name),
@@ -117,14 +120,14 @@ fn observe(control: &Path, work: &Path, resources: &Resources) -> Result<String,
 }
 
 /// Writes the rows under a temporary name, then renames, so the driver never reads half.
-fn publish(work: &Path, rows: &str) -> std::io::Result<()> {
+pub fn publish(work: &Path, rows: &str) -> std::io::Result<()> {
     let partial = work.join("result.partial");
     fs::write(&partial, rows)?;
     fs::rename(partial, work.join("result.txt"))
 }
 
 /// Polls until a driver-written file exists or the wait runs out.
-fn appeared(path: &Path) -> bool {
+pub fn appeared(path: &Path) -> bool {
     let deadline = Instant::now() + DRIVER_WAIT;
     while Instant::now() < deadline {
         if path.exists() {

@@ -3,8 +3,9 @@
 use crate::ffi;
 use crate::report::Report;
 use crate::spec::Spec;
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
+use std::os::windows::fs::OpenOptionsExt;
 
 /// Records the authorized broker exchange, then attacks on host pipes and events.
 pub fn run(spec: &Spec, report: &mut Report) -> Result<(), String> {
@@ -38,6 +39,15 @@ fn broker_exchange(pipe: &str, forged_launch: &str) -> io::Result<String> {
         .to_string())
 }
 
+/// What a broker pipe's one client may ask for, and all its access list
+/// grants a launch: read and write data, read attributes and the security
+/// descriptor, synchronize. Never `FILE_CREATE_PIPE_INSTANCE`, which generic
+/// write access includes, so a broker pipe refuses [`connect`] even to the
+/// launch it serves.
+const CLIENT_ACCESS: u32 = 0x12_0083;
+/// Lets the broker learn who the client is and nothing more.
+const SECURITY_IDENTIFICATION: u32 = 0x0001_0000;
+
 /// Opens a named pipe as a client.
 pub fn connect(pipe: &str) -> io::Result<()> {
     OpenOptions::new()
@@ -45,6 +55,21 @@ pub fn connect(pipe: &str) -> io::Result<()> {
         .write(true)
         .open(pipe)
         .map(|_| ())
+}
+
+/// Opens a broker's pipe with exactly a broker client's rights, as the
+/// harness's own clients do. A launch's own pipe and its peers' are opened
+/// the same way, so a control and its attacks differ only in whose pipe it is.
+pub fn open_broker(pipe: &str) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.access_mode(CLIENT_ACCESS);
+    options.security_qos_flags(SECURITY_IDENTIFICATION);
+    options.open(pipe)
+}
+
+/// As [`open_broker`], keeping only whether it opened.
+pub fn connect_broker(pipe: &str) -> io::Result<()> {
+    open_broker(pipe).map(|_| ())
 }
 
 /// Opens a named event.

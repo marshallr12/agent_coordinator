@@ -25,6 +25,7 @@ use agentc_supervisor::host_runtime::windows::publication_broker::{Publication, 
 use agentc_supervisor::host_runtime::windows::token;
 use agentc_supervisor::service::authority::{ACTIVE, AttemptReader, AttemptView, Authority, Held};
 use agentc_supervisor::service::pipe_policy::{CLIENT_ACCESS, pipe_path};
+use agentc_supervisor::service::settings::Serves;
 use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::{Read, Write};
@@ -364,7 +365,7 @@ impl Services {
         let route = Arc::new(AuthorityRoute::new(&asked, &me()).unwrap());
         let publication = Publication::new(remote.to_str().unwrap(), trees.at("broker"), route);
         let broker = Broker::new(SERVICE, &me(), Arc::new(publication)).unwrap();
-        let mut served = Control::new(&control, broker, &me(), None).unwrap();
+        let mut served = Control::new(&control, broker, &[(&me(), Serves::Any)], None).unwrap();
         let broker =
             Serving::start(move |stop| served.serve_one(Duration::from_millis(100), stop).unwrap());
         Self {
@@ -775,7 +776,7 @@ mod runner {
     /// `name` until dropped.
     fn broker(service: &str, name: &str) -> Serving {
         let broker = Broker::new(service, &me(), Arc::new(Unused)).unwrap();
-        let mut control = Control::new(name, broker, &me(), None).unwrap();
+        let mut control = Control::new(name, broker, &[(&me(), Serves::Any)], None).unwrap();
         Serving::start(move |stop| control.serve_one(Duration::from_millis(100), stop).unwrap())
     }
 

@@ -613,7 +613,7 @@ fn restore(run: &mut Run, record: &Record) -> Result<()> {
 }
 
 /// The services this record starts and checks, with their roles, in start
-/// order: all four going forward, so the new release is seen to run; only
+/// order: every one going forward, so the new release is seen to run; only
 /// those that ran before when undoing.
 fn started(run: &Run, record: &Record) -> Vec<(Role, String)> {
     let all = run.layout().named(&Role::ALL);

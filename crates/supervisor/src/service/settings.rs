@@ -54,14 +54,51 @@ pub struct ServiceSettings {
     /// The publication broker's account, as SID text. Required with
     /// `publication_control_pipe`.
     pub publication_broker_sid: String,
+    /// Which launches the runner prepares: `any`, `implementer` or
+    /// `reviewer`. An installed host runs one runner per role, each
+    /// serving only its own (step 8b).
+    pub serves: Serves,
+}
+
+/// The launches a runner prepares, by role.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Serves {
+    /// Every launch, with a role or without one: a single runner, as in
+    /// development and in tests.
+    #[default]
+    Any,
+    /// Implementer launches only.
+    Implementer,
+    /// Reviewer launches only.
+    Reviewer,
 }
 
 impl Default for ServiceSettings {
     fn default() -> Self {
+        Self::runner("agentc-runner", "runner", Serves::Any)
+    }
+}
+
+impl ServiceSettings {
+    /// The defaults of the reviewer runner, `[windows_reviewer_service]`:
+    /// the runner's, under its own name, pipe and state directory.
+    pub fn reviewer() -> Self {
+        Self::runner(
+            "agentc-runner-reviewer",
+            "runner-reviewer",
+            Serves::Reviewer,
+        )
+    }
+
+    /// The defaults of a runner called `name`, keeping its state in `dir`
+    /// below the default state root and serving `serves`.
+    fn runner(name: &str, dir: &str, serves: Serves) -> Self {
         Self {
-            name: "agentc-runner".into(),
-            state_dir: PathBuf::from(r"C:\ProgramData\agentc\runner"),
-            pipe_name: "agentc-runner".into(),
+            name: name.into(),
+            state_dir: PathBuf::from(format!(r"C:\ProgramData\agentc\{dir}")),
+            pipe_name: name.into(),
+            serves,
             client_sid: String::new(),
             stop_grace_seconds: 30,
             preshutdown_grace_seconds: 60,
@@ -149,6 +186,35 @@ impl ServiceSettings {
     }
 }
 
+/// Reads a `[windows_reviewer_service]` table, taking each entry it leaves
+/// out from [`ServiceSettings::reviewer`] rather than from the runner's
+/// defaults, so a partial table still names the reviewer runner.
+pub fn reviewer_table<'de, D>(deserializer: D) -> Result<ServiceSettings, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error;
+    let given = toml::Table::deserialize(deserializer)?;
+    let mut table = toml::Table::try_from(ServiceSettings::reviewer()).map_err(D::Error::custom)?;
+    table.extend(given);
+    toml::Value::Table(table)
+        .try_into()
+        .map_err(D::Error::custom)
+}
+
+impl Serves {
+    /// Whether a runner serving this prepares a launch whose role is
+    /// `role`, by its name (`"implementer"`, `"reviewer"`), or a launch
+    /// without one (`None`).
+    pub fn admits(self, role: Option<&str>) -> bool {
+        match self {
+            Serves::Any => true,
+            Serves::Implementer => role == Some("implementer"),
+            Serves::Reviewer => role == Some("reviewer"),
+        }
+    }
+}
+
 /// A broker's control pipe and account from the settings named after
 /// `broker`: both empty is none, and one without the other or either
 /// malformed is an error.
@@ -231,6 +297,39 @@ mod tests {
             let refused = half.validate().unwrap_err().to_string();
             assert!(refused.contains("publication_control_pipe"), "{refused}");
         }
+    }
+
+    #[test]
+    fn a_runner_serves_its_own_role_and_the_default_runner_every_role() {
+        assert!(Serves::Any.admits(None) && Serves::Any.admits(Some("reviewer")));
+        assert!(Serves::Implementer.admits(Some("implementer")));
+        assert!(!Serves::Implementer.admits(Some("reviewer")));
+        assert!(!Serves::Implementer.admits(None), "a launch without a role");
+        assert!(Serves::Reviewer.admits(Some("reviewer")));
+        assert!(!Serves::Reviewer.admits(Some("implementer")));
+        assert_eq!(ServiceSettings::default().serves, Serves::Any);
+    }
+
+    #[test]
+    fn a_partial_reviewer_table_keeps_the_reviewer_defaults() {
+        #[derive(Deserialize)]
+        struct Holder {
+            #[serde(deserialize_with = "reviewer_table")]
+            table: ServiceSettings,
+        }
+        let read: Holder = toml::from_str("[table]\nclient_sid = 'S-1-5-80-1-2'").unwrap();
+        let expected = ServiceSettings {
+            client_sid: "S-1-5-80-1-2".into(),
+            ..ServiceSettings::reviewer()
+        };
+        assert_eq!(read.table, expected);
+        assert_eq!(
+            read.table.pipe().unwrap(),
+            r"\\.\pipe\agentc-runner-reviewer"
+        );
+        assert_eq!(read.table.serves, Serves::Reviewer);
+        let unknown = toml::from_str::<Holder>("[table]\nnmae = 'x'");
+        assert!(unknown.is_err(), "unknown entries are still refused");
     }
 
     #[test]

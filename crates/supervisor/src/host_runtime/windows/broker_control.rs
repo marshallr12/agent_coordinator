@@ -2,20 +2,22 @@
 //! broker service which launches to serve.
 //!
 //! The broker's account owns the pipe ([`Pipe::control`]) and only the
-//! runner's account is served. The runner opens the pipe through
-//! [`pipe_client::Client`], which refuses a pipe any other account owns, so
-//! a pipe somebody else made first under the broker's name is never told
-//! about a launch. One request line gets one answer line, as on the
-//! runner's own pipe.
+//! runners' accounts are served, each with the roles it may open
+//! ([`Serves`]). A runner opens the pipe through [`pipe_client::Client`],
+//! which refuses a pipe any other account owns, so a pipe somebody else
+//! made first under the broker's name is never told about a launch. One
+//! request line gets one answer line, as on the runner's own pipe.
 //!
 //! An `open` names the launch, its role, its package and the generation it
 //! asks for; the launch's account is the account Windows says the control
 //! client runs as, never a field of the request. So a runner can only have
-//! launches of its own account served. A `close` ends the launch's grant,
-//! its sessions and its pipe ([`Broker::close`]).
+//! launches of its own account served, and only of a role that account
+//! serves (`role_allowed`). A `close` ends the launch's grant, its
+//! sessions and its pipe ([`Broker::close`]).
 use super::broker::{Broker, Grant, Role, pipe_name};
 use super::pipe::{Accepted, Line, Pipe, Session};
 use super::pipe_client;
+use crate::service::settings::Serves;
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -56,15 +58,38 @@ enum Request {
 pub struct Control {
     pipe: Pipe,
     broker: Broker,
+    /// Each runner account the pipe serves, as SID text, with the launches
+    /// it may open.
+    served: Vec<(String, Serves)>,
+}
+
+/// The runner a control session serves: the account Windows reported for
+/// it and the roles that account may open, `None` when it serves none.
+struct Caller<'a> {
+    account: &'a str,
+    serves: Option<Serves>,
 }
 
 impl Control {
-    /// Serves `broker`'s control pipe `name` to the runner's account
-    /// `runner` (SID text); `wake` interrupts waits.
-    pub fn new(name: &str, broker: Broker, runner: &str, wake: Option<HANDLE>) -> Result<Self> {
-        let pipe = Pipe::control(name, broker.owner(), runner, wake)
+    /// Serves `broker`'s control pipe `name` to the runners' accounts of
+    /// `served` (SID text), each allowed to open launches of the roles its
+    /// [`Serves`] admits; `wake` interrupts waits.
+    pub fn new(
+        name: &str,
+        broker: Broker,
+        served: &[(&str, Serves)],
+        wake: Option<HANDLE>,
+    ) -> Result<Self> {
+        let accounts: Vec<&str> = served.iter().map(|(sid, _)| *sid).collect();
+        let pipe = Pipe::control(name, broker.owner(), &accounts, wake)
             .with_context(|| format!("create the control pipe {name}"))?;
-        Ok(Self { pipe, broker })
+        let served = served.iter().map(|(sid, s)| (sid.to_string(), *s));
+        let served = served.collect();
+        Ok(Self {
+            pipe,
+            broker,
+            served,
+        })
     }
 
     /// The broker this pipe controls.
@@ -77,7 +102,9 @@ impl Control {
     /// is written to it.
     pub fn serve_one(&mut self, patience: Duration, stop: &dyn Fn() -> bool) -> Result<()> {
         match self.pipe.accept(patience)? {
-            Accepted::Client(mut session) => answer_all(&mut self.broker, &mut session, stop),
+            Accepted::Client(mut session) => {
+                answer_all(&mut self.broker, &self.served, &mut session, stop)
+            }
             Accepted::Refused(refusal) => {
                 eprintln!("agentc-supervisor: broker control pipe: {refusal}");
                 Ok(())
@@ -87,32 +114,60 @@ impl Control {
     }
 }
 
+/// The roles `account` may open, by the entry of `served` that names it
+/// (SID text compared case-insensitively); `None` when none does.
+fn serves_of(served: &[(String, Serves)], account: &str) -> Option<Serves> {
+    let entry = served
+        .iter()
+        .find(|(sid, _)| sid.eq_ignore_ascii_case(account));
+    entry.map(|(_, serves)| *serves)
+}
+
+/// Refuses an `open` of a `role` launch by the runner account `account`
+/// unless `serves`, the roles that account may open, admits it. An account
+/// that serves no role is refused every launch.
+fn role_allowed(account: &str, serves: Option<Serves>, role: Role) -> Result<()> {
+    let name = match role {
+        Role::Implementer => "implementer",
+        Role::Reviewer => "reviewer",
+    };
+    if !serves.is_some_and(|serves| serves.admits(Some(name))) {
+        bail!("the runner account {account} may not open a {name} launch");
+    }
+    Ok(())
+}
+
 /// Answers one runner's request lines until it leaves or `stop` says to.
 fn answer_all(
     broker: &mut Broker,
+    served: &[(String, Serves)],
     session: &mut Session<'_>,
     stop: &dyn Fn() -> bool,
 ) -> Result<()> {
     let account = session.client().account.clone();
+    let caller = Caller {
+        account: &account,
+        serves: serves_of(served, &account),
+    };
     while !stop() {
         let line = match session.read_line(LINE_PATIENCE)? {
             Line::Request(line) => line,
             Line::Idle => continue,
             Line::Closed => break,
         };
-        let mut answer = respond(broker, &account, &line).to_string();
+        let mut answer = respond(broker, &caller, &line).to_string();
         answer.push('\n');
         session.write_all(answer.as_bytes())?;
     }
     Ok(())
 }
 
-/// The answer to one request line of the runner running as `account`:
-/// `ok` true with the outcome, or `ok` false with the error.
-fn respond(broker: &mut Broker, account: &str, line: &[u8]) -> Value {
+/// The answer to one request line of the runner `caller`: `ok` true with
+/// the outcome, or `ok` false with the error.
+fn respond(broker: &mut Broker, caller: &Caller<'_>, line: &[u8]) -> Value {
     let outcome = serde_json::from_slice(line)
         .context("the request is not one a control pipe takes")
-        .and_then(|request| carry_out(broker, account, request));
+        .and_then(|request| carry_out(broker, caller, request));
     match outcome {
         Ok(mut answer) => {
             answer["ok"] = json!(true);
@@ -122,8 +177,11 @@ fn respond(broker: &mut Broker, account: &str, line: &[u8]) -> Value {
     }
 }
 
-/// Carries out one parsed request for the runner's `account`.
-fn carry_out(broker: &mut Broker, account: &str, request: Request) -> Result<Value> {
+/// Carries out one parsed request for the runner `caller`. An `open` of a
+/// role the caller's account does not serve, and an `open` or `close` of a
+/// launch another runner's account holds, are refused before the broker
+/// sees them.
+fn carry_out(broker: &mut Broker, caller: &Caller<'_>, request: Request) -> Result<Value> {
     match request {
         Request::Open {
             launch,
@@ -133,17 +191,46 @@ fn carry_out(broker: &mut Broker, account: &str, request: Request) -> Result<Val
             task,
             known_digests,
         } => {
-            let mut grant = Grant::new(&launch, role, account, &package, generation)?;
-            if let Some(task) = &task {
-                grant = grant.with_task(task)?;
-            }
-            let grant = grant.with_known_digests(known_digests)?;
-            let granted = broker.open(grant)?;
-            let pipe = pipe_name(broker.service(), &launch);
-            Ok(json!({"pipe": pipe, "generation": granted.generation()}))
+            role_allowed(caller.account, caller.serves, role)?;
+            held_by_caller(broker.account_of(&launch), caller.account, &launch)?;
+            let grant = Grant::new(&launch, role, caller.account, &package, generation)?;
+            open(broker, grant, task.as_deref(), known_digests)
         }
-        Request::Close { launch } => Ok(json!({"closed": broker.close(&launch)?})),
+        Request::Close { launch } => {
+            held_by_caller(broker.account_of(&launch), caller.account, &launch)?;
+            Ok(json!({"closed": broker.close(&launch)?}))
+        }
     }
+}
+
+/// Refuses a request about `launch` from the runner account `caller` when
+/// the launch is open for another account, `holder`: one runner may not
+/// end or replace the grant of another's launch. A launch that is not open
+/// (`None`) is anyone's to open.
+fn held_by_caller(holder: Option<String>, caller: &str, launch: &str) -> Result<()> {
+    match holder {
+        Some(holder) if !holder.eq_ignore_ascii_case(caller) => {
+            bail!("launch {launch} is open for the runner account {holder}, not {caller}")
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Opens `grant` with its `task` and `known_digests` and answers with the
+/// launch's pipe and generation.
+fn open(
+    broker: &mut Broker,
+    mut grant: Grant,
+    task: Option<&str>,
+    known_digests: Vec<String>,
+) -> Result<Value> {
+    if let Some(task) = task {
+        grant = grant.with_task(task)?;
+    }
+    let grant = grant.with_known_digests(known_digests)?;
+    let pipe = pipe_name(broker.service(), grant.launch());
+    let granted = broker.open(grant)?;
+    Ok(json!({"pipe": pipe, "generation": granted.generation()}))
 }
 
 /// What a broker answered to an `open`.
@@ -309,16 +396,8 @@ mod tests {
     /// `done` is set; the thread hands back the broker's launches.
     fn serving(name: &str, done: Arc<AtomicBool>) -> std::thread::JoinHandle<Vec<String>> {
         let broker = Broker::new("ctltest", &me(), Arc::new(Unused)).unwrap();
-        let mut control = Control::new(name, broker, &me(), None).unwrap();
-        std::thread::spawn(move || {
-            let stop = || done.load(Ordering::SeqCst);
-            while !stop() {
-                control
-                    .serve_one(Duration::from_millis(100), &stop)
-                    .unwrap();
-            }
-            control.broker().launches()
-        })
+        let control = Control::new(name, broker, &[(&me(), Serves::Any)], None).unwrap();
+        serve_until(control, done)
     }
 
     #[test]
@@ -384,6 +463,124 @@ mod tests {
         assert!(ControlClient::connect(&unique(), &me()).is_err(), "no pipe");
         done.store(true, Ordering::SeqCst);
         assert!(server.join().unwrap().is_empty());
+    }
+
+    const IMPLEMENTER: &str = "S-1-5-80-1-1-1-1-1";
+    const REVIEWER: &str = "S-1-5-80-2-2-2-2-2";
+
+    #[test]
+    fn a_runner_account_opens_only_launches_of_the_roles_it_serves() {
+        let roles = [Role::Implementer, Role::Reviewer];
+        for role in roles {
+            role_allowed(IMPLEMENTER, Some(Serves::Any), role).unwrap();
+        }
+        role_allowed(IMPLEMENTER, Some(Serves::Implementer), Role::Implementer).unwrap();
+        role_allowed(REVIEWER, Some(Serves::Reviewer), Role::Reviewer).unwrap();
+        let refusals = [
+            (
+                IMPLEMENTER,
+                Some(Serves::Implementer),
+                Role::Reviewer,
+                "reviewer",
+            ),
+            (
+                REVIEWER,
+                Some(Serves::Reviewer),
+                Role::Implementer,
+                "implementer",
+            ),
+            (REVIEWER, None, Role::Reviewer, "reviewer"),
+        ];
+        for (account, serves, role, name) in refusals {
+            let refused = role_allowed(account, serves, role).unwrap_err().to_string();
+            assert!(refused.contains(account), "{refused}");
+            assert!(refused.contains(name), "{refused}");
+        }
+    }
+
+    #[test]
+    fn a_runner_may_not_end_or_replace_another_runners_launch() {
+        held_by_caller(None, REVIEWER, "l1").unwrap();
+        held_by_caller(Some(REVIEWER.into()), REVIEWER, "l1").unwrap();
+        let lower = REVIEWER.to_ascii_lowercase();
+        held_by_caller(Some(lower), REVIEWER, "l1").unwrap();
+        let refused = held_by_caller(Some(IMPLEMENTER.into()), REVIEWER, "l1").unwrap_err();
+        let refused = refused.to_string();
+        assert!(
+            refused.contains(IMPLEMENTER) && refused.contains("l1"),
+            "{refused}"
+        );
+    }
+
+    #[test]
+    fn a_runner_account_is_found_by_its_sid_and_an_unlisted_one_serves_nothing() {
+        let served = [
+            (IMPLEMENTER.to_owned(), Serves::Implementer),
+            (REVIEWER.to_owned(), Serves::Reviewer),
+        ];
+        assert_eq!(serves_of(&served, IMPLEMENTER), Some(Serves::Implementer));
+        assert_eq!(serves_of(&served, REVIEWER), Some(Serves::Reviewer));
+        let lower = REVIEWER.to_ascii_lowercase();
+        assert_eq!(serves_of(&served, &lower), Some(Serves::Reviewer));
+        assert_eq!(serves_of(&served, "S-1-5-80-3-3-3-3-3"), None);
+        assert_eq!(serves_of(&[], IMPLEMENTER), None);
+    }
+
+    #[test]
+    fn a_runner_of_one_role_is_refused_the_other_through_the_pipe() {
+        let (name, done) = (unique(), Arc::new(AtomicBool::new(false)));
+        let broker = Broker::new("ctltest", &me(), Arc::new(Unused)).unwrap();
+        let account = me();
+        let served = [(account.as_str(), Serves::Reviewer)];
+        let control = Control::new(&name, broker, &served, None).unwrap();
+        let server = serve_until(control, done.clone());
+        let mut client = ControlClient::connect(&name, &me()).unwrap();
+        let refused = client.open("i", Role::Implementer, PACKAGE, 1).unwrap_err();
+        assert!(
+            refused.to_string().contains("implementer launch"),
+            "{refused:#}"
+        );
+        client.open("r", Role::Reviewer, PACKAGE, 1).unwrap();
+        drop(client);
+        done.store(true, Ordering::SeqCst);
+        assert_eq!(server.join().unwrap(), ["r"]);
+    }
+
+    /// Serves `control` on a thread until `done` is set; the thread hands
+    /// back the broker's launches.
+    fn serve_until(
+        mut control: Control,
+        done: Arc<AtomicBool>,
+    ) -> std::thread::JoinHandle<Vec<String>> {
+        std::thread::spawn(move || {
+            let stop = || done.load(Ordering::SeqCst);
+            while !stop() {
+                control
+                    .serve_one(Duration::from_millis(100), &stop)
+                    .unwrap();
+            }
+            control.broker().launches()
+        })
+    }
+
+    #[test]
+    fn a_launch_another_runner_account_holds_is_neither_closed_nor_replaced_through_the_pipe() {
+        let (name, done) = (unique(), Arc::new(AtomicBool::new(false)));
+        let broker = Broker::new("ctltest", &me(), Arc::new(Unused)).unwrap();
+        let mut control = Control::new(&name, broker, &[(&me(), Serves::Any)], None).unwrap();
+        // The test runs as one account, so the other runner's launch is
+        // opened on the broker directly, as its control session would.
+        let held = Grant::new("held", Role::Implementer, IMPLEMENTER, PACKAGE, 1).unwrap();
+        control.broker().open(held).unwrap();
+        let server = serve_until(control, done.clone());
+        let mut client = ControlClient::connect(&name, &me()).unwrap();
+        let closed = client.close("held").unwrap_err().to_string();
+        assert!(closed.contains(IMPLEMENTER), "{closed}");
+        let replaced = client.open("held", Role::Implementer, FREE_PACKAGE, 2);
+        assert!(replaced.unwrap_err().to_string().contains(IMPLEMENTER));
+        drop(client);
+        done.store(true, Ordering::SeqCst);
+        assert_eq!(server.join().unwrap(), ["held"]);
     }
 
     #[test]

@@ -10,7 +10,9 @@
 //! It holds no launch. With the acceptance stand-in or a coordinator
 //! project enabled (never both), launches are requests to the role runner
 //! service over its pipe ([`super::remote::RemoteHost`]) and run the
-//! configured fixture command. The stand-in's work comes from a local
+//! configured fixture command. With the role probe enabled (alone), the
+//! service runs one probe round through both runners
+//! ([`super::probe_round`]) and then takes no work. The stand-in's work comes from a local
 //! queue; a coordinator's from its project, claimed with the supervisor's
 //! own credential ([`crate::service::coordinator`]). With neither the
 //! service claims nothing, because no provider harness is supported on
@@ -72,7 +74,10 @@ fn serve(config: &Config, host: &Host) -> Result<bool> {
     host.report(&Report::Running)?;
     eprintln!("agentc-supervisor windows-service: supervisor running");
     let pace = ServicePace::new(host, &settings);
-    if settings.stand_in.enabled {
+    if settings.probe.enabled {
+        super::probe_round::serve(&settings, environment())?;
+        without_harness(&config, host, pace)?;
+    } else if settings.stand_in.enabled {
         with_stand_in(&config, &settings, host, pace)?;
     } else if settings.coordinator.enabled {
         with_coordinator(&config, &settings, host, pace)?;
@@ -285,7 +290,7 @@ impl super::Planner for Fixture {
 /// environment lacks that name (error 203) and points it at the launch's
 /// own package folder, so the value given here is a path the launch never
 /// sees used, not a grant.
-fn environment() -> BTreeMap<String, String> {
+pub(super) fn environment() -> BTreeMap<String, String> {
     let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned());
     let local = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| format!(r"{root}\Temp"));
     BTreeMap::from([

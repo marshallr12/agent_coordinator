@@ -53,6 +53,7 @@ pub mod journal;
 pub mod launcher;
 pub mod pipe;
 pub mod pipe_client;
+pub mod probe_round;
 pub mod process;
 pub mod profile;
 pub mod publication_broker;

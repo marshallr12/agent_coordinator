@@ -423,12 +423,18 @@ impl Pipe {
     }
 
     /// The first and only instance of a broker's control pipe `name`. The
-    /// broker's account `broker` owns it ([`control_descriptor`]), so the
-    /// runner can tell it from a pipe somebody else made under the name,
-    /// and only the runner's account `client` is served.
-    pub fn control(name: &str, broker: &str, client: &str, wake: Option<HANDLE>) -> Result<Self> {
-        let served = Admitted::new(client, client)?;
-        let list = control_descriptor(broker, client)?;
+    /// broker's account `broker` owns it ([`control_descriptor`]), so a
+    /// client can tell it from a pipe somebody else made under the name,
+    /// and only the accounts `clients` lists are served
+    /// ([`Admitted::clients`]).
+    pub fn control(
+        name: &str,
+        broker: &str,
+        clients: &[&str],
+        wake: Option<HANDLE>,
+    ) -> Result<Self> {
+        let served = Admitted::clients(clients)?;
+        let list = control_descriptor(broker, clients)?;
         Self::with_policy(name, &list, served, wake)
     }
 

@@ -326,6 +326,7 @@ mod tests {
     use super::super::pipe::{Accepted, Pipe, Session};
     use super::super::token;
     use super::*;
+    use crate::service::settings::Serves;
     use std::collections::BTreeMap;
     use std::path::PathBuf;
     use std::sync::Arc;
@@ -395,7 +396,8 @@ mod tests {
             &me(),
             Arc::new(Unused),
         );
-        let mut control = Control::new(name, broker.unwrap(), &me(), None).unwrap();
+        let mut control =
+            Control::new(name, broker.unwrap(), &[(&me(), Serves::Any)], None).unwrap();
         std::thread::spawn(move || {
             let stop = || done.load(Ordering::SeqCst);
             while !stop() {
@@ -480,7 +482,7 @@ mod tests {
     /// Serves the control pipe `name` with a broker that reads one request
     /// and never answers, until the test ends.
     fn silent_broker(name: &str) {
-        let mut pipe = Pipe::control(name, &me(), &me(), None).unwrap();
+        let mut pipe = Pipe::control(name, &me(), &[&me()], None).unwrap();
         std::thread::spawn(move || {
             let Ok(Accepted::Client(mut session)) = pipe.accept(Duration::from_secs(10)) else {
                 return;
@@ -596,7 +598,7 @@ mod tests {
     /// Serves a control pipe for a test publication broker until `done`.
     fn publication_serving(name: &str, done: Arc<AtomicBool>) -> std::thread::JoinHandle<()> {
         let broker = Broker::new("publication", &me(), Arc::new(Unused)).unwrap();
-        let mut control = Control::new(name, broker, &me(), None).unwrap();
+        let mut control = Control::new(name, broker, &[(&me(), Serves::Any)], None).unwrap();
         std::thread::spawn(move || {
             let stop = || done.load(Ordering::SeqCst);
             while !stop() {
@@ -609,7 +611,7 @@ mod tests {
     fn a_publication_admission_carries_the_launch_s_credential_digests() {
         let (name, done) = (unique(), Arc::new(AtomicBool::new(false)));
         let broker = Broker::new("publication", &me(), Arc::new(Unused)).unwrap();
-        let mut control = Control::new(&name, broker, &me(), None).unwrap();
+        let mut control = Control::new(&name, broker, &[(&me(), Serves::Any)], None).unwrap();
         let stop = done.clone();
         let server = std::thread::spawn(move || {
             let stopping = || stop.load(Ordering::SeqCst);

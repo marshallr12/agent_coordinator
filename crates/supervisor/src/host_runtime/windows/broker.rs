@@ -320,6 +320,16 @@ impl Broker {
         shut
     }
 
+    /// The account of the runner whose grant `launch` has while it is open;
+    /// `None` when it is not open.
+    pub fn account_of(&self, launch: &str) -> Option<String> {
+        let server = self.open.get(launch)?;
+        let grants = self.lock();
+        grants
+            .get(&server.package)
+            .map(|grant| grant.account.clone())
+    }
+
     /// Ends `launch`'s sessions and removes its grant and pipe without
     /// telling the handler: what [`Broker::open`] does to a launch it is
     /// about to serve again. Its threads have ended once this returns,

@@ -1,7 +1,7 @@
 # Windows host installation
 
 `agentc-supervisor windows-host install` makes a Windows machine a supervised
-host: it registers the four services, makes their state tree, writes their
+host: it registers its services, makes their state tree, writes their
 configuration and, when there is a push App, installs its key and, when
 there is a coordinator, the supervisor's credential and the coordinator CLI.
 `windows-host status` reports how a machine differs from an installed host
@@ -124,7 +124,8 @@ first:
 ```text
 sc.exe start agentc-egress
 sc.exe start agentc-publication
-sc.exe start agentc-runner
+sc.exe start agentc-runner-implementer
+sc.exe start agentc-runner-reviewer
 sc.exe start agentc-supervisor
 ```
 
@@ -146,6 +147,7 @@ A refusal changes nothing. Fix what it names and run `install` again.
 | The installed binary is another release | Replacing an installed release is [`update`](#update), which keeps the one it replaces; `install` never does it, whether or not the services run |
 | An update or rollback has not finished | Run `update` or `rollback` again: it finishes or undoes the open one first |
 | The release record cannot be read | `installer\releases.json` is not one the installer wrote |
+| The service `agentc-runner` is registered | It is the single runner a host installed before step 8b had for both roles. Run [`uninstall`](#uninstall), which removes it, and install again |
 
 If a change fails part-way, `install` stops with an error. The changes it
 made are in `installer\journal.jsonl`; run `install` again and it makes the
@@ -160,8 +162,9 @@ service. None is an administrator and none is LocalSystem.
 | --- | --- | --- | --- |
 | `agentc-egress` | `NT SERVICE\agentc-egress` | Forwards a launch's HTTPS requests to the allowed hosts | |
 | `agentc-publication` | `NT SERVICE\agentc-publication` | Publishes an implementer launch's candidate to its own ref | |
-| `agentc-runner` | `NT SERVICE\agentc-runner` | Makes and contains each launch | |
-| `agentc-supervisor` | `NT SERVICE\agentc-supervisor` | Runs the loop and answers the publication broker | `agentc-runner` |
+| `agentc-runner-implementer` | `NT SERVICE\agentc-runner-implementer` | Makes and contains each implementer launch | |
+| `agentc-runner-reviewer` | `NT SERVICE\agentc-runner-reviewer` | Makes and contains each reviewer launch | |
+| `agentc-supervisor` | `NT SERVICE\agentc-supervisor` | Runs the loop and answers the publication broker | `agentc-runner-implementer`, `agentc-runner-reviewer` |
 
 Every service has the same registration besides its name and role:
 
@@ -173,12 +176,24 @@ Every service has the same registration besides its name and role:
 | Preshutdown time limit | 120 s |
 | Required privileges | `SeChangeNotifyPrivilege`, `SeImpersonatePrivilege`. Windows documents that it removes every other privilege from the service's token when it starts it; in the [step 7c run](windows-host-design.md#step-7c-owner-attended-installer-acceptance-on-miniair-2026-11-24) each running service's token held exactly these two |
 
-A service's SID is derived from its name (`sc.exe showsid agentc-runner`
-prints it) and is the same on every machine. Each service is configured with
-the others' SIDs and with nobody else's: the brokers serve only the runner,
-the runner serves only the supervisor and uses a broker's pipe only when that
-broker's SID owns it, and the supervisor's authority pipe serves only the
-publication broker.
+The reviewer runner is started with `windows-service --role runner-reviewer`
+and reads `[windows_reviewer_service]`; the implementer runner is the
+subcommand's default role and reads `[windows_service]`. Each prepares only
+launches of its own role and refuses any other.
+
+A service's SID is derived from its name (`sc.exe showsid
+agentc-runner-implementer` prints it) and is the same on every machine. Each
+service is configured with the others' SIDs and with nobody else's: the
+egress broker serves both runners and opens a launch only for a role its
+runner serves, by the account Windows reports for the runner; the
+publication broker serves only the implementer runner, and only for
+implementer launches, since a reviewer launch never publishes; each runner
+serves only the supervisor and uses a broker's pipe only when that broker's
+SID owns it; and the supervisor's authority pipe serves only the publication
+broker.
+The supervisor's runner pipe is the implementer runner's. The supervisor is
+configured with the reviewer runner's pipe and SID too, which it checks at
+start and does not use yet.
 
 Every directory has a complete, protected access list: nothing is inherited
 from `C:\ProgramData` or `C:\Program Files`. The system and administrators
@@ -189,10 +204,11 @@ have full control of all of them.
 | `C:\Program Files\agentc` | `BUILTIN\Users`: read and execute | `agentc-supervisor.exe`, `supervisor.toml`, `agent-coordinator.exe` (only with a coordinator), and `releases\<sha256>\` with each kept release's binary and configuration |
 | `C:\ProgramData\agentc` | Nobody | The state tree |
 | `...\installer` | Nobody | `manifest.json`, `journal.jsonl`, `releases.json`, and `update.json` while an update is open |
-| `...\runner`, `...\runner\stand-in-launches` | The runner: modify | The launch journal, `service.log`, stand-in launch directories |
+| `...\runner-implementer`, `...\runner-implementer\stand-in-launches`, `...\runner-implementer\probe-launches` | The implementer runner: modify | Its launch journal, `service.log`, stand-in and probe launch directories |
+| `...\runner-reviewer`, `...\runner-reviewer\probe-launches` | The reviewer runner: modify | Its launch journal, `service.log`, probe launch directories |
 | `...\supervisor` | The supervisor: modify | Launch records, `heartbeat.json`, `service.log`, `unsubmitted.json`, and the coordinator loop's `ledger.jsonl` |
 | `...\supervisor\coordinator` | The supervisor: modify | `credentials.toml` (the supervisor: read only), the `binding.toml` the supervisor writes for the CLI, and `state\`, the CLI's session state and mutation journals, which the CLI restricts to the supervisor's account. Only with a coordinator |
-| `...\runner\fixture-launches` | The runner: modify | Coordinator launch directories |
+| `...\runner-implementer\fixture-launches` | The implementer runner: modify | Coordinator launch directories |
 | `...\stand-in`, `...\stand-in\queue` | The supervisor: modify | The stand-in's ledger and queue |
 | `...\egress` | The egress broker: full control | `service.log` |
 | `...\publication` | The publication broker: full control | `service.log`, and each launch's repository below `work\` |
@@ -233,35 +249,59 @@ records how each was
 ## The generated configuration and its defaults
 
 `install` writes `C:\Program Files\agentc\supervisor.toml`. Every setting has
-an in-code default, and the installer writes only what has none. On a
+an in-code default, and the installer writes only what differs from it. On a
 default installation with a push App the file is, after three comment lines
 that say who wrote it:
 
 ```toml
 [windows_egress]
-runner_sid = "S-1-5-80-2505214551-3868131734-2396360996-2952680925-136825992"
+reviewer_runner_sid = "S-1-5-80-98028746-2285156463-597573916-1049293888-2622348257"
+runner_sid = "S-1-5-80-3121910587-1885421601-361127671-679912157-2738331146"
 
 [windows_publication]
 app_id = 123456
 installation_id = 7654321
 remote = "https://github.com/OWNER/REPO.git"
-runner_sid = "S-1-5-80-2505214551-3868131734-2396360996-2952680925-136825992"
+runner_sid = "S-1-5-80-3121910587-1885421601-361127671-679912157-2738331146"
 supervisor_sid = "S-1-5-80-3306791472-2437056731-757402864-3670258214-3591831055"
+
+[windows_reviewer_service]
+client_sid = "S-1-5-80-3306791472-2437056731-757402864-3670258214-3591831055"
+egress_broker_sid = "S-1-5-80-1897209490-1139552037-2514284598-2277624500-1663993593"
+egress_control_pipe = "agentc-egress-control"
 
 [windows_service]
 client_sid = "S-1-5-80-3306791472-2437056731-757402864-3670258214-3591831055"
 egress_broker_sid = "S-1-5-80-1897209490-1139552037-2514284598-2277624500-1663993593"
 egress_control_pipe = "agentc-egress-control"
+name = "agentc-runner-implementer"
+pipe_name = "agentc-runner-implementer"
 publication_broker_sid = "S-1-5-80-2610527295-3093505124-3895824955-3994243965-1923114604"
 publication_control_pipe = "agentc-publication-control"
+serves = "implementer"
+state_dir = 'C:\ProgramData\agentc\runner-implementer'
 
 [windows_supervisor]
 publication_broker_sid = "S-1-5-80-2610527295-3093505124-3895824955-3994243965-1923114604"
-runner_sid = "S-1-5-80-2505214551-3868131734-2396360996-2952680925-136825992"
+reviewer_runner_sid = "S-1-5-80-98028746-2285156463-597573916-1049293888-2622348257"
+runner_pipe = "agentc-runner-implementer"
+runner_sid = "S-1-5-80-3121910587-1885421601-361127671-679912157-2738331146"
 ```
 
-`[windows_service]` is the runner. The two control pipes are written because
-their default is empty, which offers a launch no broker at all.
+`[windows_service]` is the implementer runner and `[windows_reviewer_service]`
+the reviewer runner. The in-code defaults of `[windows_service]` are those of
+a single runner for both roles, `agentc-runner` with `serves = "any"`, so the
+implementer runner's name, pipe, state directory and `serves` are written, as
+is the supervisor's `runner_pipe`. The reviewer runner's in-code defaults are
+its own, so only its SIDs and the egress control pipe are written, and the
+supervisor's `reviewer_runner_pipe` is its default. The reviewer runner is
+given no publication broker: a reviewer launch never publishes. The control
+pipes are written because their default is empty, which offers a launch no
+broker at all. The reviewer runner's SID, `reviewer_runner_sid`, is written
+in `[windows_egress]` and `[windows_supervisor]` because its default is
+empty: no reviewer runner, and an egress broker that lets `runner_sid` open
+launches of both roles. `[windows_publication]` has no such entry: its
+`runner_sid` opens implementer launches only, in every configuration.
 
 With a coordinator, the file also has a `[windows_supervisor.coordinator]`
 table: `enabled = true`, `service_url`, `project_id` and `fixture` as
@@ -283,7 +323,7 @@ its default. `install` keeps them when it rewrites the file. It does not keep
 comments.
 
 The preshutdown time limit Windows enforces is the installer's 120 s. If you
-raise `preshutdown_timeout_seconds` above it, the runner says so in its log
+raise `preshutdown_timeout_seconds` above it, a runner says so in its log
 at start and Windows still ends it at 120 s.
 
 ## Status and repair
@@ -338,15 +378,15 @@ to disk, before the next begins:
 1. **Stage and keep.** It copies itself to `releases\<sha256>\` below the
    program directory and checks the copy's digest. It copies the installed
    binary and `supervisor.toml` to `releases\<old sha256>\`.
-2. **Stop.** It stops the supervisor, then the runner, then the two brokers,
-   and waits for each (up to 150 s each). The runner stops admitting launches
-   at once, asks each launch to stop, ends what is left at its
-   `stop_grace_seconds` deadline and journals each end. A service that stops
-   with an error, such as a runner whose launches Windows has not confirmed
-   ended, stops the update before anything is switched.
+2. **Stop.** It stops the supervisor, then the implementer and the reviewer
+   runner, then the brokers, and waits for each (up to 150 s each). A runner
+   stops admitting launches at once, asks each launch to stop, ends what is
+   left at its `stop_grace_seconds` deadline and journals each end. A service
+   that stops with an error, such as a runner whose launches Windows has not
+   confirmed ended, stops the update before anything is switched.
 3. **Switch.** It puts the new binary in place and writes the configuration:
    your entries kept, the managed entries as the new release has them.
-4. **Start and check.** It starts all four services, the brokers first. Each
+4. **Start and check.** It starts every service, the brokers first. Each
    must report running within 60 s, write its start line to its
    `service.log` after the update asked it to start, and still run 5 s
    later.
@@ -398,9 +438,12 @@ binary in the program directory would replace itself.
 C:\some\copy\agentc-supervisor.exe windows-host uninstall
 ```
 
-`uninstall` stops each registered service, the supervisor first, deletes all
-four, removes `C:\Program Files\agentc` and `C:\ProgramData\agentc`, and
+`uninstall` stops each registered service, the supervisor first, deletes
+each, removes `C:\Program Files\agentc` and `C:\ProgramData\agentc`, and
 deletes each service account's profile under `C:\Windows\ServiceProfiles\`.
+On a host installed before step 8b it also stops and deletes that host's
+single runner, `agentc-runner`, right after the supervisor, and deletes its
+account's profile.
 
 - It refuses, with nothing changed, a root that is a link, one someone
   else owns, or one that holds anything the installer did not make there,
@@ -411,9 +454,10 @@ deletes each service account's profile under `C:\Windows\ServiceProfiles\`.
   coordinator CLI's `supervisor\coordinator\state`, which the CLI restricts
   to the supervisor's account, is given to the administrators first (with
   the take-ownership privilege, never through a link), then removed.
-- The AppContainer profiles the launches made belong to the runner's
-  account, which made them, and live in its service profile; they are
-  listed under `launch_profiles` and go with that profile.
+- The AppContainer profiles the launches made belong to the account of the
+  runner that made them, and live in its service profile; they are listed
+  under `launch_profiles`, from the launch journals in `runner-implementer`,
+  `runner-reviewer` and an earlier host's `runner`, and go with that profile.
 - Windows keeps a service account's profile loaded after the service has
   stopped, often until a restart. Such a profile is listed under `pending`:
   restart Windows and run `uninstall` again.
@@ -468,7 +512,7 @@ These are not supported, and the installer does not make them so:
 | `C:\ProgramData\agentc\installer\manifest.json` | What `install` was told |
 | `C:\ProgramData\agentc\installer\releases.json` | The current release, the kept previous one and every release that was rolled back |
 | `C:\ProgramData\agentc\installer\update.json` | Only while an update or rollback is open: its stage and what it needs to finish or undo it |
-| `C:\ProgramData\agentc\<service>\service.log` | Each service's own log. A broker logs its token's user, groups and privileges at start; the runner logs its preshutdown limit; with a coordinator, the supervisor logs each claim, renewal, checkpoint and release as `agentc-supervisor coordinator: <event> task=... session=... attempt=... generation=...` |
+| `C:\ProgramData\agentc\<service>\service.log` | Each service's own log. A broker logs its token's user, groups and privileges at start; each runner logs its preshutdown limit; with a coordinator, the supervisor logs each claim, renewal, checkpoint and release as `agentc-supervisor coordinator: <event> task=... session=... attempt=... generation=...` |
 | `C:\ProgramData\agentc\supervisor\heartbeat.json` | The supervisor loop's state and, when it claims nothing, why |
 | `C:\ProgramData\agentc\supervisor\ledger.jsonl` | With a coordinator: every claim, launch, renewal, checkpoint, release and recovery verdict of the coordinator loop, which `agentc-supervisor.exe stand-in-judge --coordinator --ledger <file>` checks |
 | `C:\ProgramData\agentc\supervisor\unsubmitted.json` | The tasks the supervisor holds and why; remove it to claim a held task again |
@@ -478,10 +522,10 @@ These are not supported, and the installer does not make them so:
 Windows' own tools read the installer's work back independently:
 
 ```text
-sc.exe qc agentc-runner
-sc.exe qfailure agentc-runner
-sc.exe qprivs agentc-runner
-sc.exe showsid agentc-runner
+sc.exe qc agentc-runner-implementer
+sc.exe qfailure agentc-runner-implementer
+sc.exe qprivs agentc-runner-implementer
+sc.exe showsid agentc-runner-implementer
 icacls C:\ProgramData\agentc\publication-key\push-app.pem
 ```
 
