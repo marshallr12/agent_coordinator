@@ -675,7 +675,9 @@ mod tests {
             config.bin_dir = dir.path().into();
             config.state_dir = dir.path().into();
             assert!(!pinned(harness, &config).is_empty());
-            let problems = check(&spec, &config).join("\n");
+            // The fixture's own path may name a harness, as a launch's does.
+            let fixture = dir.path().display().to_string();
+            let problems = check(&spec, &config).join("\n").replace(&fixture, "DIR");
             assert!(problems.contains("not installed"), "{role:?}: {problems}");
             assert!(
                 !problems.to_lowercase().contains(absent),

@@ -82,6 +82,18 @@ fn note(line: &str) {
     let _ = writeln!(std::io::stderr(), "{line}");
 }
 
+/// Binds a Unix socket at `path`, however long it is: the kernel is given the
+/// parent directory by descriptor, so a deep `$TMPDIR` (a launch's) does not
+/// push the address past its 108 bytes.
+#[cfg(all(test, unix))]
+pub(crate) fn bind_deep(path: &std::path::Path) -> std::os::unix::net::UnixListener {
+    use std::os::fd::AsRawFd;
+    let parent = std::fs::File::open(path.parent().unwrap()).unwrap();
+    let name = path.file_name().unwrap().to_str().unwrap();
+    let short = format!("/proc/self/fd/{}/{name}", parent.as_raw_fd());
+    std::os::unix::net::UnixListener::bind(short).unwrap()
+}
+
 /// The value of environment variable `key` when it is set and non-empty.
 fn non_empty(key: &str) -> Option<OsString> {
     std::env::var_os(key).filter(|value| !value.is_empty())

@@ -5,6 +5,7 @@
 //! criterion, and posts the verdict with its `review_independence`. Any
 //! failure after the claim releases the review, which queues it again.
 use super::RunConfig;
+use super::review_lease::ClaimedLease;
 use super::select::Choice;
 use crate::profile::Harness;
 use anyhow::{Context, Result, bail, ensure};
@@ -54,6 +55,8 @@ pub struct ReviewClaim {
     /// The vendor the launch runs with and why: its harness decides how the
     /// verdict is read, and the review's identity and cost name it.
     pub choice: Choice,
+    /// The claim's lease, for a driver that keeps it while the launch runs.
+    pub lease: Option<ClaimedLease>,
 }
 
 /// The structured verdict a reviewer returns (`profile::review_schema`).

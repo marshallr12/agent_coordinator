@@ -10,6 +10,7 @@ use super::live;
 use super::live_evidence::{self, Caps, Target};
 use super::review::{self, Review, ReviewClaim, ReviewDriver, Strikes};
 use super::review_cost::{self, ReviewLaunch};
+use super::review_lease::{ClaimedLease, MAX_REVIEW, Renewal, ReviewLease};
 use super::rooted;
 use super::select::{self, Choice, Mode};
 use crate::clone;
@@ -22,13 +23,10 @@ use coordinator_core::workflow::ReviewInput;
 use serde_json::{Value, json};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
-/// How long a reviewer launch may run before it is killed and its review
-/// released (well inside the one-hour activity lease, which is not renewed).
-const MAX_REVIEW: Duration = Duration::from_secs(45 * 60);
 /// The most artifact bytes staged into one reviewer's `$RUN/evidence`.
 const MAX_EVIDENCE_BYTES: u64 = 64 * 1024 * 1024;
 /// How [`wait_beating`] paces itself.
@@ -48,20 +46,23 @@ impl Waits {
 }
 
 /// Waits for `child` to exit, calling `beat` first and then every
-/// `waits.beat`; kills its process group after `limit` or on a stop request.
+/// `waits.beat`; kills its process group after `limit`, on a stop request, or
+/// when `keep`, told every tick how long the launch has run, says it may not
+/// go on.
 fn wait_beating(
-    child: &mut std::process::Child,
+    child: &mut Child,
     limit: Duration,
     waits: Waits,
     beat: &mut impl FnMut(),
+    keep: &mut impl FnMut(Duration) -> Result<(), String>,
 ) -> Result<()> {
     let started = Instant::now();
     let mut last: Option<Instant> = None;
     while child.try_wait()?.is_none() {
-        if started.elapsed() > limit || live::stop_requested() {
+        if let Some(why) = stop_reason(started.elapsed(), limit, keep) {
             kill_group(child.id());
             child.wait()?;
-            anyhow::bail!("the reviewer launch was stopped before it finished");
+            anyhow::bail!("the reviewer launch was stopped before it finished: {why}");
         }
         if last.is_none_or(|at| at.elapsed() >= waits.beat) {
             beat();
@@ -70,6 +71,51 @@ fn wait_beating(
         std::thread::sleep(waits.tick);
     }
     Ok(())
+}
+
+/// Why a launch that has run for `elapsed` must stop now, if it must.
+fn stop_reason(
+    elapsed: Duration,
+    limit: Duration,
+    keep: &mut impl FnMut(Duration) -> Result<(), String>,
+) -> Option<String> {
+    if live::stop_requested() {
+        return Some("the supervisor is stopping".into());
+    }
+    if elapsed > limit {
+        return Some(format!("it ran past {} minutes", limit.as_secs() / 60));
+    }
+    keep(elapsed).err()
+}
+
+/// The CLI's exit code when it refuses a command by itself.
+const LOCAL_EXIT: i32 = 2;
+
+/// Runs `change`, the verdict or a release. The CLI refuses either while it
+/// holds a renewal the service never answered ([`LOCAL_EXIT`]); `retry` then
+/// sends that renewal again, and the change is run once more.
+fn after_pending(
+    mut change: impl FnMut() -> Result<Output>,
+    retry: impl FnOnce() -> Result<Output>,
+) -> Result<Output> {
+    let first = change()?;
+    if first.status.code() != Some(LOCAL_EXIT) {
+        return Ok(first);
+    }
+    retry()?;
+    change()
+}
+
+/// The JSON a finished CLI printed for `args`; an error if it failed.
+fn reply(args: &[String], output: &Output) -> Result<Value> {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    ensure!(
+        output.status.success(),
+        "{} failed: {}",
+        args.join(" "),
+        stderr.trim()
+    );
+    serde_json::from_slice(&output.stdout).context("the CLI printed no JSON")
 }
 
 /// The largest final output read back from a launch.
@@ -137,6 +183,22 @@ impl LiveReviewer {
     /// Runs the coordinator CLI as root in the review's own session with the
     /// reviewer principal's home, `input` on standard input; its JSON output.
     fn cli(&self, session: Uuid, args: &[String], input: &[u8]) -> Result<Value> {
+        reply(args, &self.cli_output(session, args, input)?)
+    }
+
+    /// [`Self::cli`] for the verdict or a release, past a renewal the CLI
+    /// still holds ([`after_pending`]).
+    fn cli_after_renewals(&self, session: Uuid, args: &[String], input: &[u8]) -> Result<Value> {
+        let retry = ["--json".into(), "retry".into()];
+        let output = after_pending(
+            || self.cli_output(session, args, input),
+            || self.cli_output(session, &retry, b""),
+        )?;
+        reply(args, &output)
+    }
+
+    /// As [`Self::cli`], but the finished CLI's status and whatever it printed.
+    fn cli_output(&self, session: Uuid, args: &[String], input: &[u8]) -> Result<Output> {
         let mut command = Command::new(self.config.bin_dir.join("agent-coordinator"));
         command
             .args(args)
@@ -154,15 +216,21 @@ impl LiveReviewer {
             .stderr(Stdio::piped());
         let mut child = command.spawn().context("run agent-coordinator")?;
         child.stdin.take().context("stdin")?.write_all(input)?;
-        let output = child.wait_with_output()?;
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        ensure!(
-            output.status.success(),
-            "{} failed: {}",
-            args.join(" "),
-            stderr.trim()
-        );
-        serde_json::from_slice(&output.stdout).context("the CLI printed no JSON")
+        Ok(child.wait_with_output()?)
+    }
+
+    /// Renews the review's lease once.
+    fn renew(&self, claim: &ReviewClaim) -> Renewal {
+        let args = [
+            "--json".into(),
+            "renew".into(),
+            format!("--attempt={}", claim.attempt),
+            format!("--generation={}", claim.generation),
+        ];
+        match self.cli_output(claim.session, &args, b"") {
+            Ok(output) => Renewal::of(&output),
+            Err(error) => Renewal::Failed(format!("{error:#}")),
+        }
     }
 
     /// Clones the mirror into a root-owned checkout the CLI fetches the
@@ -302,26 +370,37 @@ impl LiveReviewer {
     }
 
     /// Runs `launch-root` for the review until it exits, killing its process
-    /// group after [`MAX_REVIEW`] or on a stop request, and refreshing the
-    /// heartbeat meanwhile.
+    /// group after [`MAX_REVIEW`], on a stop request or when the review's
+    /// lease cannot be kept.
     fn run_launch(&self, paths: &Paths, review: &Review, claim: &ReviewClaim) -> Result<()> {
-        let choice = claim.choice.recorded();
+        let claimed = claim.lease.context("the claim kept no lease")?;
+        let mut child = self.spawn_launch(paths, claim)?;
+        let mut lease = ReviewLease::claimed(claimed.left, claimed.asked.elapsed());
+        let mut beat = || self.beat(review, claim);
+        let mut keep = |ran| lease.keep(ran, &mut || self.renew(claim));
+        wait_beating(&mut child, MAX_REVIEW, Waits::LIVE, &mut beat, &mut keep)
+    }
+
+    /// Starts `launch-root` for the review in a process group of its own.
+    fn spawn_launch(&self, paths: &Paths, claim: &ReviewClaim) -> Result<Child> {
         use std::os::unix::process::CommandExt;
         let mut args = self.config_arg.clone();
         args.push("launch-root".into());
         args.extend(self.spec_flags(paths, claim));
         let mut command = Command::new(crate::relay::program(&self.config));
         command.args(&args).stdin(Stdio::null()).process_group(0);
-        let mut child = command.spawn().context("spawn launch-root")?;
+        command.spawn().context("spawn launch-root")
+    }
+
+    /// Refreshes the heartbeat while the review's launch runs.
+    fn beat(&self, review: &Review, claim: &ReviewClaim) {
         let path = super::heartbeat_path(&self.config);
-        let mut beat = || {
-            let role = Role::Reviewer.slug();
-            let beat = super::beat_busy_with(&path, role, &review.subject, choice.as_ref());
-            if let Err(error) = beat {
-                eprintln!("agentc-supervisor run: heartbeat: {error:#}");
-            }
-        };
-        wait_beating(&mut child, MAX_REVIEW, Waits::LIVE, &mut beat)
+        let choice = claim.choice.recorded();
+        let role = Role::Reviewer.slug();
+        let beat = super::beat_busy_with(&path, role, &review.subject, choice.as_ref());
+        if let Err(error) = beat {
+            eprintln!("agentc-supervisor run: heartbeat: {error:#}");
+        }
     }
 
     /// The record of the launch `claim` is about to start.
@@ -418,7 +497,7 @@ impl LiveReviewer {
         let mut args = Self::activity_args("release", activity, attempt.0, attempt.1);
         args.push("--input=-".into());
         let body = serde_json::to_vec(&json!({"summary": summary}))?;
-        self.cli(session, &args, &body).map(drop)
+        self.cli_after_renewals(session, &args, &body).map(drop)
     }
 }
 
@@ -484,6 +563,7 @@ impl ReviewDriver for LiveReviewer {
         let checkout = verdict_home(&self.config)
             .join("checkouts")
             .join(session.to_string());
+        let asked = Instant::now();
         let claimed = self
             .checkout(&checkout)
             .and_then(|()| self.claim_in(review, session, &checkout, choice));
@@ -493,7 +573,8 @@ impl ReviewDriver for LiveReviewer {
         let release = |attempt: &str, generation| {
             self.release_attempt(session, &review.activity, (attempt, generation), summary)
         };
-        let (attempt, generation) = held_attempt(&claimed?, lookup, release)?;
+        let claimed = claimed?;
+        let (attempt, generation) = held_attempt(&claimed, lookup, release)?;
         Ok(ReviewClaim {
             attempt,
             generation,
@@ -501,6 +582,7 @@ impl ReviewDriver for LiveReviewer {
             criteria: review::strings(task["acceptance_criteria"].as_array().map_or(&[], |v| v)),
             submission,
             choice: choice.clone(),
+            lease: Some(ClaimedLease::of(&claimed, asked)),
         })
     }
 
@@ -541,7 +623,7 @@ impl ReviewDriver for LiveReviewer {
             format!("--submission={}", review.submission),
             "--input=-".into(),
         ]);
-        self.cli(claim.session, &args, &serde_json::to_vec(&body)?)
+        self.cli_after_renewals(claim.session, &args, &serde_json::to_vec(&body)?)
             .map(drop)
     }
 
@@ -843,7 +925,14 @@ mod tests {
         };
         let mut beats = 0;
         let limit = Duration::from_secs(30);
-        wait_beating(&mut child, limit, waits, &mut || beats += 1).unwrap();
+        wait_beating(
+            &mut child,
+            limit,
+            waits,
+            &mut || beats += 1,
+            &mut |_| Ok(()),
+        )
+        .unwrap();
         assert!((3..=11).contains(&beats), "{beats} beats in about a second");
     }
 
@@ -860,8 +949,61 @@ mod tests {
             beat: Duration::from_millis(100),
         };
         let limit = Duration::from_millis(300);
-        let result = wait_beating(&mut child, limit, waits, &mut || {});
+        let result = wait_beating(&mut child, limit, waits, &mut || {}, &mut |_| Ok(()));
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn a_reviewer_launch_whose_lease_is_lost_is_stopped() {
+        use std::os::unix::process::CommandExt;
+        let mut sleep = Command::new("sleep");
+        let mut child = sleep.arg("30").process_group(0).spawn().unwrap();
+        let waits = Waits {
+            tick: Duration::from_millis(10),
+            beat: Duration::from_millis(100),
+        };
+        let mut keep = |_| Err("its review was lost".to_owned());
+        let started = Instant::now();
+        let result = wait_beating(&mut child, MAX_REVIEW, waits, &mut || {}, &mut keep);
+        assert!(format!("{:#}", result.unwrap_err()).ends_with("its review was lost"));
+        assert!(started.elapsed() < Duration::from_secs(20));
+    }
+
+    /// [`after_pending`] over a change that exits with each of `codes` in
+    /// turn: the last exit code, and the calls made in order.
+    fn settled(codes: &[i32]) -> (Option<i32>, Vec<&'static str>) {
+        use std::os::unix::process::ExitStatusExt;
+        let exited = |code: i32| Output {
+            status: std::process::ExitStatus::from_raw(code << 8),
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        };
+        let calls = std::cell::RefCell::new(Vec::new());
+        let mut codes = codes.iter();
+        let change = || {
+            calls.borrow_mut().push("change");
+            Ok(exited(*codes.next().unwrap()))
+        };
+        let retry = || {
+            calls.borrow_mut().push("retry");
+            Ok(exited(0))
+        };
+        let code = after_pending(change, retry).unwrap().status.code();
+        (code, calls.into_inner())
+    }
+
+    #[test]
+    fn an_unanswered_renewal_is_sent_again_before_the_verdict_or_release() {
+        let resent = vec!["change", "retry", "change"];
+        assert_eq!(settled(&[LOCAL_EXIT, 0]), (Some(0), resent.clone()));
+        assert_eq!(
+            settled(&[LOCAL_EXIT, LOCAL_EXIT]),
+            (Some(LOCAL_EXIT), resent)
+        );
+        // Done, or refused by the service: nothing is held.
+        for code in [0, 5, 7] {
+            assert_eq!(settled(&[code]), (Some(code), vec!["change"]));
+        }
     }
 
     #[test]

@@ -32,6 +32,7 @@ pub mod renewal;
 pub mod report;
 pub mod review;
 pub mod review_cost;
+pub mod review_lease;
 pub mod select;
 pub mod unsubmitted;
 pub mod usage;

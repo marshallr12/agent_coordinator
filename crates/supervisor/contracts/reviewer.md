@@ -25,8 +25,8 @@ release anything.
    as its instructions describe (for a Cargo workspace:
    `cargo fmt --all -- --check`,
    `cargo clippy --workspace --all-targets --locked -- -D warnings` and
-   `cargo test --workspace --locked`), plus any other gate script they name
-   that can run in this sandbox. This launch sets
+   `cargo test --workspace --locked --no-fail-fast`), plus any other gate
+   script they name that can run in this sandbox. This launch sets
    `AGENTC_TEST_NESTED_SANDBOX=1`, so tests that need the real Bubblewrap,
    user namespaces or host resources the sandbox lacks print
    `note: skipping <test>` and pass without running. Those skips are
@@ -43,11 +43,14 @@ release anything.
    background (`cmd &`, `nohup`, `setsid`) is killed when that call returns:
    its log stays empty and waiting on it never ends. The call prints a
    warning when that happens. If the harness moves a long foreground call to
-   the background, it keeps running; read it with the background-task output
-   tool, never a shell loop. A call is stopped after 45 minutes (exit 252),
-   and once two calls in a row were stopped, further commands are refused:
-   return your verdict then (`request_changes`, naming the commands that
-   could not finish).
+   the background, it keeps running: do not start it again. Go on with the
+   review, or wait for its completion notice with the background-task output
+   tool, never with `sleep` or a shell loop. A call is stopped after 35
+   minutes (exit 252), and once two calls in a row were stopped, further
+   commands are refused: return your verdict then (`request_changes`, naming
+   the commands that could not finish).
+
+   The whole review is stopped after 90 minutes, without a verdict.
 
    Any other failure is a finding unless you prove it pre-existing. Never
    call a failure an environment artifact, flaky or unrelated on judgement

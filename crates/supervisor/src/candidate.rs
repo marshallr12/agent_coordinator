@@ -52,8 +52,9 @@ pub const UNSET: &[&str] = &[
     "TYPESAFE_API_KEY",
 ];
 
-/// The longest one candidate command may run before it is stopped.
-pub const CALL_SECONDS: u64 = 45 * 60;
+/// The longest one candidate command may run before it is stopped. As many
+/// as [`STUCK_CALLS`] of them leave a review time for its verdict.
+pub const CALL_SECONDS: u64 = 35 * 60;
 /// Consecutive commands stopped at [`CALL_SECONDS`] after which the shell
 /// refuses every further command.
 pub const STUCK_CALLS: u32 = 2;
@@ -755,7 +756,7 @@ exec "$@"
 
     #[test]
     fn host_cwd_symlinks_and_nonregular_targets_are_refused() {
-        use std::os::unix::{fs::symlink, net::UnixListener};
+        use std::os::unix::fs::symlink;
         let shell = Shell::new();
         let parent = shell.spec.run.join("tmp/claude-997");
         let outside = shell.root.path().join("outside");
@@ -777,7 +778,7 @@ exec "$@"
         fs::create_dir(&file).unwrap();
         assert_eq!(shell.run(&command), 126);
         fs::remove_dir(&file).unwrap();
-        let socket = UnixListener::bind(&file).unwrap();
+        let socket = crate::test_support::bind_deep(&file);
         assert_eq!(shell.run(&command), 126);
         drop(socket);
         fs::remove_file(&file).unwrap();
