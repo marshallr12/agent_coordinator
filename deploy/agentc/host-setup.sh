@@ -1446,6 +1446,7 @@ update_env_file() {
 # UPDATE_API_URL=https://api.github.com
 # UPDATE_ATTEST_COMMAND=gh attestation verify {file} --repo {repo}   # root needs a gh login
 # UPDATE_DRAIN_TIMEOUT_MINUTES=240  # wait this long for a running launch, then try again next tick
+# UPDATE_CANARY_WAIT_MINUTES=180    # wait this long for a running end-to-end canary to finish, then try again next tick
 # UPDATE_SETTLE_SECONDS=10          # how long the loop must look idle before it is stopped
 # UPDATE_POLL_SECONDS=15
 # UPDATE_KEEP=3                     # release directories kept besides those a rollback needs
@@ -1455,6 +1456,8 @@ update_env_file() {
 # UPDATE_MIRROR_BRANCH=main         # mirror branch the preflight clone starts from
 # UPDATE_AS_IMPL=setpriv --reuid=agentc-impl --regid=agentc-impl --init-groups env -i PATH=/usr/bin:/bin HOME=$STATE/impl/home
 # UPDATE_CANARY_COMMAND=python3 -I $PREFIX/bin/e2e-canary.py --harness {harness} --timeout-minutes {timeout}
+#   Never wrap this command in flock on e2e-canary.lock: the updater already holds that
+#   lock while it runs the command, so a wrapped command would wait on it forever.
 # UPDATE_SUITE_COMMAND=             # default: scripts/containment-suite.sh from the release
 EOF
 }

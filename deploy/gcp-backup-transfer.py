@@ -93,7 +93,10 @@ def main():
     os.umask(0o077)
     state.mkdir(mode=0o700, exist_ok=True)
     with (state / '.lock').open('a') as transfer_lock:
-        fcntl.flock(transfer_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            fcntl.flock(transfer_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise SystemExit('another transfer is running') from None
         with open_repository_lock(repository) as source_lock:
             fcntl.flock(source_lock, fcntl.LOCK_SH)
             snapshots = sorted(p for p in (repository / 'snapshots').iterdir()

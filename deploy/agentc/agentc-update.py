@@ -74,6 +74,8 @@ DEFAULT_PREFIX = "/opt/agentc"
 DEFAULT_STATE = "/var/lib/agentc"
 DEFAULT_ETC = "/etc/agentc"
 DEFAULT_DRAIN_MINUTES = 240.0
+# Two canary harnesses run in turn, each up to its 90-minute timeout.
+DEFAULT_CANARY_WAIT_MINUTES = 180.0
 DEFAULT_SETTLE_SECONDS = 10.0
 DEFAULT_POLL_SECONDS = 15.0
 DEFAULT_KEEP = 3
@@ -118,6 +120,7 @@ class Settings:
         self.drain_seconds = args.drain_timeout_minutes * 60
         self.settle_seconds = args.settle_seconds
         self.poll_seconds = args.poll_seconds
+        self.canary_wait_seconds = args.canary_wait_minutes * 60
         self.keep = args.keep
         self.harness_updates = args.harness_updates
         self.as_impl = shlex.split(args.as_impl)
@@ -943,12 +946,28 @@ def run(settings, args):
         # The canary timers share this lock: a scheduled canary must not run, nor be judged,
         # while the host is being switched.
         with open(settings.canary_lock, "a") as canary_lock:
-            try:
-                fcntl.flock(canary_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError:
-                log("an end-to-end canary is running; deferring to the next timer tick")
+            if not take_canary_lock(settings, canary_lock):
+                log(f"an end-to-end canary still runs after {settings.canary_wait_seconds / 60:g} minutes; "
+                    "deferring to the next timer tick")
                 return 0
             return locked(settings, args)
+
+
+def take_canary_lock(settings, canary_lock, sleep=time.sleep, clock=time.monotonic):
+    """Take the canary lock, waiting at most canary_wait_seconds for a running canary.
+
+    The daily canary and updater timers may fire together; waiting keeps a normal canary from
+    skipping that day's update. Returns False when the canary outlasts the wait."""
+    deadline = clock() + settings.canary_wait_seconds
+    while True:
+        try:
+            fcntl.flock(canary_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except OSError:
+            left = deadline - clock()
+            if left <= 0:
+                return False
+            sleep(min(settings.poll_seconds, left))
 
 
 def locked(settings, args):
@@ -985,6 +1004,8 @@ def parse(argv):
     parser.add_argument("--systemctl", default=env("UPDATE_SYSTEMCTL", "systemctl"))
     parser.add_argument("--drain-timeout-minutes", type=float,
                         default=env("UPDATE_DRAIN_TIMEOUT_MINUTES", DEFAULT_DRAIN_MINUTES, float))
+    parser.add_argument("--canary-wait-minutes", type=float,
+                        default=env("UPDATE_CANARY_WAIT_MINUTES", DEFAULT_CANARY_WAIT_MINUTES, float))
     parser.add_argument("--settle-seconds", type=float, default=env("UPDATE_SETTLE_SECONDS", DEFAULT_SETTLE_SECONDS, float))
     parser.add_argument("--poll-seconds", type=float, default=env("UPDATE_POLL_SECONDS", DEFAULT_POLL_SECONDS, float))
     parser.add_argument("--keep", type=int, default=env("UPDATE_KEEP", DEFAULT_KEEP, int))
@@ -1003,8 +1024,9 @@ def parse(argv):
     parser.add_argument("--allow-insecure-loopback", action="store_true",
                         default=env("UPDATE_ALLOW_INSECURE_LOOPBACK", False, lambda v: v == "1"))
     args = parser.parse_args(argv)
-    if args.drain_timeout_minutes <= 0 or args.poll_seconds <= 0 or args.settle_seconds < 0 or args.keep < 1:
-        parser.error("--drain-timeout-minutes and --poll-seconds must be positive, --keep at least 1")
+    if args.drain_timeout_minutes <= 0 or args.poll_seconds <= 0 or args.settle_seconds < 0 or args.keep < 1 \
+            or args.canary_wait_minutes < 0:
+        parser.error("--drain-timeout-minutes and --poll-seconds must be positive, --keep at least 1, --canary-wait-minutes not negative")
     return args
 
 

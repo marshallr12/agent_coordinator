@@ -94,7 +94,7 @@ After=network-online.target
 [Service]
 User=agentc-integrator
 Group=agentc-integrator
-ExecStart=/usr/bin/flock --nonblock /var/lib/agentc/integrator/$3 /opt/agentc/bin/agentc-integrator --config /etc/agentc/$2 %i
+ExecStart=/usr/bin/flock --close --nonblock /var/lib/agentc/integrator/$3 /opt/agentc/bin/agentc-integrator --config /etc/agentc/$2 %i
 LoadCredential=github-key:/etc/agentc/integrator-app.pem
 LoadCredential=coordinator:/etc/agentc/integrator-credentials.toml
 Environment=HOME=/var/lib/agentc/integrator

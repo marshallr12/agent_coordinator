@@ -1884,13 +1884,14 @@ reads `/etc/agentc/e2e-canary.env` for `E2E_PROJECT`, `E2E_HARNESSES`,
 | `UPDATE_API_URL` | `https://api.github.com` |
 | `UPDATE_ATTEST_COMMAND` | `gh attestation verify {file} --repo {repo}` |
 | `UPDATE_DRAIN_TIMEOUT_MINUTES` | 240 |
+| `UPDATE_CANARY_WAIT_MINUTES` | 180 (two harnesses at the canary's 90-minute timeout; 0 never waits) |
 | `UPDATE_SETTLE_SECONDS`, `UPDATE_POLL_SECONDS` | 10, 15 |
 | `UPDATE_KEEP` | 3 release directories, besides those a rollback needs |
 | `UPDATE_HARNESS` | 1 |
 | `UPDATE_NTFY_TOPIC`, `UPDATE_NTFY_URL` | `E2E_NTFY_TOPIC`, `https://ntfy.sh` |
 | `UPDATE_MIRROR_BRANCH` | `main` |
 | `UPDATE_AS_IMPL` | `setpriv` to `agentc-impl` with an empty environment |
-| `UPDATE_CANARY_COMMAND` | `python3 -I /opt/agentc/bin/e2e-canary.py --harness {harness} --timeout-minutes {timeout}` |
+| `UPDATE_CANARY_COMMAND` | `python3 -I /opt/agentc/bin/e2e-canary.py --harness {harness} --timeout-minutes {timeout}`; never wrap it in `flock` on `e2e-canary.lock`: the updater already holds that lock, so a wrapped command would wait on it forever |
 | `UPDATE_SUITE_COMMAND` | the release's `scripts/containment-suite.sh` |
 
 The timer's schedule is `UPDATE_CALENDAR` when host-setup runs (default
@@ -1905,6 +1906,12 @@ still exit 2. `sudo python3 -I
 /opt/agentc/bin/agentc-update --check` reports what a run would do and changes
 nothing; `--retry` clears the rejected releases. Each run appends a line to
 `/var/lib/agentc/update.jsonl`.
+
+The updater and the canary timers both default to `daily`, so a canary may
+still be running when the updater starts. The updater takes the canary lock
+(`e2e-canary.lock`) and waits for it up to `UPDATE_CANARY_WAIT_MINUTES` (180:
+two harnesses at the canary's 90-minute timeout); only a canary that outlasts
+that wait defers the run to the next tick. `0` never waits.
 
 #### Manual rollback
 
