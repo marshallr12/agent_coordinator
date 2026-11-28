@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Tests for host-setup.sh: the attention, end-to-end canary and updater
 timers, and the sysvinit parts (agentc-run init script and its restart
-wrapper, cron jobs run by agentc-cron, quiet hours).
+wrapper, agentc-egress init script, cron jobs run by agentc-cron, quiet hours).
 
 Runs without root or systemd: it sources the script (which then defines its
 functions and does nothing else) and checks the unit files it would write, the
@@ -518,6 +518,148 @@ class SysvRunScript(unittest.TestCase):
     def test_uninstall_removes_the_wrapper_and_the_script(self):
         self.assertIn("agentc-run-sysv", bash("declare -f remove_own_paths"))
         self.assertIn("remove_service agentc-run", bash("declare -f uninstall"))
+
+
+class SysvEgressScript(unittest.TestCase):
+    """The agentc-egress LSB script (sysv_script's daemon branch). Its start,
+    stop and status match the proxy's account and process name as well as the
+    pidfile (D1 of the SysV pid-file audit, task 9a67030f)."""
+
+    def test_every_call_matches_the_account_and_process_name_not_the_binary(self):
+        script = bash('sysv_script_text agentc-egress "/opt/agentc/bin/agentc-supervisor egress-proxy" ""')
+        for action in ("--start --oknodo", "--stop --oknodo", "--status"):
+            line = next(l for l in script.splitlines() if f"start-stop-daemon {action}" in l)
+            self.assertIn("--pidfile /run/agentc-egress.pid --user agentc-egress --name agentc-supervis ", line, action)
+        self.assertIn("--chuid agentc-egress", script)
+        self.assertNotIn("--exec", script)
+        self.assertIn("--retry 5 && rm -f /run/agentc-egress.pid ;;", script)
+        self.assertIn('restart|force-reload) "$0" stop && "$0" start ;;', script)
+        with tempfile.NamedTemporaryFile("w", suffix=".sh") as f:
+            f.write(script); f.flush()
+            subprocess.run(["sh", "-n", f.name], check=True)
+
+    def test_the_firewall_oneshot_keeps_its_commands_and_nft_status(self):
+        script = bash('sysv_script_text agentc-firewall "/usr/sbin/nft -f x" "/usr/sbin/nft delete table inet agentc"')
+        self.assertIn("  start) /usr/sbin/nft -f x ;;", script)
+        self.assertIn("  stop) /usr/sbin/nft delete table inet agentc ;;", script)
+        self.assertIn('restart|force-reload) "$0" stop; "$0" start ;;', script)
+        self.assertIn("  status) nft list table inet agentc >/dev/null ;;", script)
+        self.assertNotIn("start-stop-daemon", script)
+        self.assertIn('sysv_script_text "$@" > "/etc/init.d/$name"', bash("declare -f sysv_script"))
+
+    @unittest.skipUnless(Path("/sbin/start-stop-daemon").exists(), "needs start-stop-daemon")
+    def test_a_stale_pidfile_naming_another_process_is_ignored_by_status_start_and_stop(self):
+        d = self.tmpdir()
+        initd = self.simulated_init_script(d, f"{self.elf_proxy(d)} 600")
+        decoy = subprocess.Popen(["sleep", "600"], start_new_session=True)
+        self.addCleanup(decoy.wait); self.addCleanup(decoy.kill)
+        pidfile = d / "pid"
+        pidfile.write_text(f"{decoy.pid}\n")  # a stale pidfile whose pid was handed out again
+        self.assertNotEqual(run(["sh", initd, "status"]).returncode, 0)
+        self.assertEqual(run(["sh", initd, "stop"]).returncode, 0)
+        self.assertIsNone(decoy.poll(), "stop signalled the unrelated process")
+        self.assertFalse(pidfile.exists())
+        pidfile.write_text(f"{decoy.pid}\n")
+        self.assertEqual(run(["sh", initd, "start"]).returncode, 0)
+        proxy = self.wait_running(initd, pidfile)
+        self.assertNotEqual(proxy, decoy.pid)
+        self.assertEqual(run(["sh", initd, "start"]).returncode, 0, "a second start is not an error")
+        self.assertEqual(int(pidfile.read_text()), proxy)
+        self.assertEqual(run(["sh", initd, "stop"]).returncode, 0)
+        RunWrapper.wait_until(self, lambda: not self.alive(proxy))
+        self.assertIsNone(decoy.poll(), "the unrelated process outlived every action")
+
+    @unittest.skipUnless(Path("/sbin/start-stop-daemon").exists(), "needs start-stop-daemon")
+    def test_stop_still_stops_a_proxy_whose_binary_was_replaced(self):
+        d = self.tmpdir()
+        binary = self.elf_proxy(d)
+        initd = self.simulated_init_script(d, f"{binary} 600")
+        self.assertEqual(run(["sh", initd, "start"]).returncode, 0)
+        proxy = self.wait_running(initd, d / "pid")
+        shutil.copy(binary, d / "replacement")
+        os.replace(d / "replacement", binary)  # as host-setup's install does: a new file
+        self.assertTrue(os.readlink(f"/proc/{proxy}/exe").endswith(" (deleted)"))
+        self.assertEqual(run(["sh", initd, "stop"]).returncode, 0)
+        RunWrapper.wait_until(self, lambda: not self.alive(proxy))
+        self.assertFalse((d / "pid").exists())
+
+    @unittest.skipUnless(Path("/sbin/start-stop-daemon").exists(), "needs start-stop-daemon")
+    def test_stop_and_restart_fail_and_keep_the_pidfile_while_the_proxy_still_runs(self):
+        d = self.tmpdir()
+        (d / "bin").mkdir()
+        fake = d / "bin" / "agentc-supervisor"
+        fake.write_text(f"#!/bin/sh\ntrap '' TERM\necho up > {d}/up\nwhile :; do sleep 0.1; done\n")
+        fake.chmod(0o755)
+        # The schedule is shortened from TERM/5/KILL/5 so that a TERM-ignoring
+        # fake outlives it; an unprivileged test cannot make a process survive KILL.
+        initd = self.simulated_init_script(d, f"{fake} egress-proxy", retry="TERM/1")
+        self.assertEqual(run(["sh", initd, "start"]).returncode, 0)
+        proxy = self.wait_running(initd, d / "pid")
+        RunWrapper.wait_for(self, d / "up")
+        stop = run(["sh", initd, "stop"])
+        self.assertEqual(stop.returncode, 2, stop.stdout + stop.stderr)
+        self.assertTrue(self.alive(proxy))
+        self.assertEqual(int((d / "pid").read_text()), proxy, "the pidfile, the only handle, is kept")
+        self.assertNotEqual(run(["sh", initd, "restart"]).returncode, 0)
+        self.assertEqual(int((d / "pid").read_text()), proxy, "restart started no second proxy")
+
+    def tmpdir(self):
+        """A temporary directory removed after the test."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        return Path(tmp.name)
+
+    def elf_proxy(self, d):
+        """A real binary named like the proxy (a copy of sleep), so that its
+        comm is agentc-supervis and /proc/PID/exe names this file."""
+        (d / "bin").mkdir()
+        binary = d / "bin" / "agentc-supervisor"
+        shutil.copy(shutil.which("sleep"), binary)
+        return binary
+
+    def simulated_init_script(self, d, start, retry="5"):
+        """The real egress init script for `start`, with its pidfile and log
+        moved into `d` and this test's own account in place of agentc-egress."""
+        user = subprocess.run(["id", "-un"], capture_output=True, text=True, check=True).stdout.strip()
+        script = bash(f'sysv_script_text agentc-egress "{start}" ""')
+        script = (script.replace("/run/agentc-egress.pid", f"{d}/pid").replace("/var/log/agentc-egress.log", f"{d}/log")
+                  .replace("--user agentc-egress ", f"--user {user} ").replace("--chuid agentc-egress ", f"--chuid {user} ")
+                  .replace("--retry 5 ", f"--retry {retry} ").replace("start-stop-daemon", "/sbin/start-stop-daemon"))
+        self.assertNotIn("agentc-egress.", script)
+        (d / "initd").write_text(script)
+        self.addCleanup(lambda: self.kill_proxy(self.recorded(d / "pid")))
+        return str(d / "initd")
+
+    def wait_running(self, initd, pidfile):
+        """The proxy's pid, once status reports it running (until the started
+        shell execs it, the pidfile names a process that does not match)."""
+        RunWrapper.wait_until(self, lambda: run(["sh", initd, "status"]).returncode == 0)
+        pid = int(pidfile.read_text())
+        self.assertEqual(Path(f"/proc/{pid}/comm").read_text(), "agentc-supervis\n")
+        self.addCleanup(self.kill_proxy, pid)
+        return pid
+
+    @staticmethod
+    def alive(pid):
+        """True while `pid` exists and is the fake proxy (not yet reaped by init)."""
+        try:
+            return Path(f"/proc/{pid}/comm").read_text() == "agentc-supervis\n"
+        except OSError:
+            return False
+
+    @staticmethod
+    def recorded(pidfile):
+        """The pid that `pidfile` names, or None."""
+        try:
+            return int(pidfile.read_text())
+        except (OSError, ValueError):
+            return None
+
+    def kill_proxy(self, pid):
+        """Cleanup: kills fake proxy `pid` if it still runs, even when a failed
+        test lost its pidfile."""
+        if pid is not None and self.alive(pid):
+            os.kill(pid, 9)
 
 
 class SysvinitCheck(unittest.TestCase):
