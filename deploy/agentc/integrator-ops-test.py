@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Regression checks for cutover evidence gates; entirely local fixtures."""
 import json
+import os
+import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -112,13 +115,57 @@ class HostSetup(unittest.TestCase):
         self.assertEqual(sorted(units), ['agentc-integrator-canary@.service', 'agentc-integrator@.service'])
         main = next(l for l in units['agentc-integrator@.service'].splitlines() if l.startswith('ExecStart='))
         canary = next(l for l in units['agentc-integrator-canary@.service'].splitlines() if l.startswith('ExecStart='))
-        self.assertEqual(main, 'ExecStart=/usr/bin/flock --nonblock /var/lib/agentc/integrator/daemon.lock '
+        self.assertEqual(main, 'ExecStart=/usr/bin/flock --close --nonblock /var/lib/agentc/integrator/daemon.lock '
                                '/opt/agentc/bin/agentc-integrator --config /etc/agentc/integrator.toml %i')
-        self.assertEqual(canary, 'ExecStart=/usr/bin/flock --nonblock /var/lib/agentc/integrator/daemon-canary.lock '
+        self.assertEqual(canary, 'ExecStart=/usr/bin/flock --close --nonblock /var/lib/agentc/integrator/daemon-canary.lock '
                                  '/opt/agentc/bin/agentc-integrator --config /etc/agentc/integrator-canary.toml %i')
         for unit in units.values():  # everything else is shared
             self.assertIn('User=agentc-integrator', unit)
             self.assertIn('ReadWritePaths=/var/lib/agentc/integrator\n', unit)
+
+    def test_the_lock_wrapper_closes_the_lock_before_the_daemon_runs(self):
+        units, _ = self.units()
+        for unit in units.values():
+            line = next(l for l in unit.splitlines() if l.startswith('ExecStart='))
+            self.assertTrue(line.startswith('ExecStart=/usr/bin/flock --close --nonblock '), line)
+
+    def test_a_child_the_daemon_leaves_behind_does_not_keep_the_lock(self):
+        flock = shutil.which('flock')
+        if flock is None:
+            self.skipTest('flock is not installed')
+        with tempfile.TemporaryDirectory() as tmp:
+            lock = str(Path(tmp) / 'daemon.lock')
+            pidfile = Path(tmp) / 'child.pid'
+            # A "daemon" that starts a long-lived child and exits, as the unit's wrapper would run it.
+            script = f'sleep 60 & echo $! > {pidfile}'
+            subprocess.run([flock, '--close', '--nonblock', lock, 'sh', '-c', script], check=True)
+            child = int(pidfile.read_text())
+            try:
+                os.kill(child, 0)  # the child outlived the daemon
+                probe = subprocess.run([flock, '--nonblock', lock, 'true'])
+                self.assertEqual(probe.returncode, 0, 'the leftover child still holds daemon.lock')
+            finally:
+                os.kill(child, signal.SIGKILL)
+
+    def test_the_lock_is_held_while_the_daemon_runs(self):
+        flock = shutil.which('flock')
+        if flock is None:
+            self.skipTest('flock is not installed')
+        with tempfile.TemporaryDirectory() as tmp:
+            lock = str(Path(tmp) / 'daemon.lock')
+            daemon = subprocess.Popen([flock, '--close', '--nonblock', lock, 'sleep', '60'])
+            try:
+                for _ in range(100):  # until the wrapper has taken the lock
+                    if subprocess.run([flock, '--nonblock', lock, 'true']).returncode != 0:
+                        break
+                    daemon.poll()
+                    subprocess.run(['sleep', '0.05'])
+                else:
+                    self.fail('the wrapper never held the lock')
+                self.assertEqual(subprocess.run([flock, '--close', '--nonblock', lock, 'true']).returncode, 1)
+            finally:
+                daemon.kill()
+                daemon.wait()
 
     def test_the_canary_configuration_keeps_its_state_and_credentials_apart(self):
         _, text = self.units()

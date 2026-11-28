@@ -7,6 +7,8 @@ The script lives one directory up; this file lives here because the CI job
 import fcntl
 import importlib.util
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -97,6 +99,27 @@ class RepositoryLockTests(unittest.TestCase):
             with open(self.lock, "a") as writer:
                 with self.assertRaises(BlockingIOError):  # and it does exclude a writer
                     fcntl.flock(writer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+class TransferLockTests(unittest.TestCase):
+    def test_a_second_transfer_exits_one_with_one_line_and_leaves_the_first_lock(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory) / "state"
+            state.mkdir()
+            with (state / ".lock").open("a") as first:
+                fcntl.flock(first, fcntl.LOCK_EX | fcntl.LOCK_NB)  # the first transfer
+                code = ("import importlib.util, sys; from pathlib import Path\n"
+                        "spec = importlib.util.spec_from_file_location('t', sys.argv[1])\n"
+                        "module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)\n"
+                        "module.state = Path(sys.argv[2]); module.main()\n")
+                second = subprocess.run([sys.executable, "-I", "-c", code, str(HERE.parent / "gcp-backup-transfer.py"),
+                                         str(state)], capture_output=True, text=True)
+                self.assertEqual(second.returncode, 1)
+                self.assertEqual(second.stderr, "another transfer is running\n")
+                self.assertNotIn("Traceback", second.stderr)
+                with (state / ".lock").open("a") as probe:  # still held by the first transfer
+                    with self.assertRaises(BlockingIOError):
+                        fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
 class ImportTests(unittest.TestCase):

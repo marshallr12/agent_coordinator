@@ -298,21 +298,21 @@ def main(argv: list[str] | None = None) -> int:
     if cli is None:
         print("pilot_renew: --cli is not an executable file", file=sys.stderr)
         return 2
-    lock = open(args.lock_file or f"{claim_path}.lock", "a")  # held for the process lifetime
-    try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        print("pilot_renew: another renewal helper already holds this producer lock", file=sys.stderr)
-        return 2
-    renewer = Renewer(
-        Cli([cli, "--repo-config", args.repo_config, "--session", args.session]),
-        claim,
-        min_remaining=args.min_remaining_seconds,
-        retry_delay=args.read_retry_seconds,
-        retry_max_delay=args.read_retry_max_seconds,
-        startup_seconds=args.startup_read_seconds,
-    )
-    return renewer.run()
+    with open(args.lock_file or f"{claim_path}.lock", "a") as lock:  # held until the renewer returns
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            print("pilot_renew: another renewal helper already holds this producer lock", file=sys.stderr)
+            return 2
+        renewer = Renewer(
+            Cli([cli, "--repo-config", args.repo_config, "--session", args.session]),
+            claim,
+            min_remaining=args.min_remaining_seconds,
+            retry_delay=args.read_retry_seconds,
+            retry_max_delay=args.read_retry_max_seconds,
+            startup_seconds=args.startup_read_seconds,
+        )
+        return renewer.run()
 
 
 if __name__ == "__main__":

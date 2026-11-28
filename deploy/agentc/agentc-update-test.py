@@ -6,6 +6,7 @@ supervisor (its preflight outcome is written into the script), a fake canary and
 containment suite. The release server is a loopback HTTP server. No root or systemd needed.
 """
 import contextlib
+import fcntl
 import hashlib
 import importlib.util
 import io
@@ -291,6 +292,41 @@ class GoodAndBadReleases(Host):
         self.assertEqual(self.unit_state(), "active")
         self.assertNotIn("systemctl stop agentc-run.service", self.events())
         self.assertFalse(self.kill_switch())
+
+    def hold_canary_lock(self, seconds):
+        """A running canary: holds the shared lock for `seconds`, then lets go."""
+        holder = open(self.state / "e2e-canary.lock", "a")
+        self.addCleanup(holder.close)
+        fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        timer = threading.Timer(seconds, holder.close)
+        self.addCleanup(timer.cancel)
+        timer.start()
+
+    def test_the_update_waits_for_a_running_canary_to_finish(self):
+        self.releases.publish(NEW, release_files(NEW))
+        self.hold_canary_lock(0.3)
+        self.assertEqual(self.run_update("--canary-wait-minutes", "0.2"), 0, self.stderr)
+        self.assertEqual(self.results()[-1]["outcome"], "ok")
+        self.assertIn("# " + NEW, self.live("agentc-supervisor"))
+
+    def test_a_canary_that_outlasts_the_wait_defers_the_update_untouched(self):
+        self.releases.publish(NEW, release_files(NEW))
+        self.hold_canary_lock(30)
+        self.assertEqual(self.run_update("--canary-wait-minutes", "0.01"), 0, self.stderr)
+        self.assertIn("an end-to-end canary still runs after 0.01 minutes", self.stderr)
+        self.assertFalse((self.state / "update.jsonl").exists())
+        self.assertIn("# host", self.live("agentc-supervisor"))
+        self.assertEqual(self.events(), [])
+
+    def test_a_zero_wait_defers_at_once(self):
+        self.hold_canary_lock(30)
+        self.assertEqual(self.run_update("--canary-wait-minutes", "0"), 0, self.stderr)
+        self.assertIn("deferring to the next timer tick", self.stderr)
+
+    def test_the_canary_wait_defaults_to_two_harness_timeouts(self):
+        self.assertEqual(update.Settings(update.parse([])).canary_wait_seconds, 180 * 60)
+        with mock.patch.dict(os.environ, {"UPDATE_CANARY_WAIT_MINUTES": "5"}):
+            self.assertEqual(update.Settings(update.parse([])).canary_wait_seconds, 300)
 
     def test_an_owners_kill_switch_stops_the_update_and_stays(self):
         self.releases.publish(NEW, release_files(NEW))
