@@ -28,8 +28,9 @@ commands and recovery steps.
 
 ## Repository and credential configuration
 
-For an existing Git repository, `agent-coordinator adopt` writes and commits
-this binding for you; see [Adopt a repository](#adopt-a-repository). It uses the
+For an existing Git repository, `agent-coordinator adopt` writes this binding
+for you and commits it unless `--no-commit` is given, which leaves it
+uncommitted; see [Adopt a repository](#adopt-a-repository). It uses the
 credential the CLI already holds and does not create one, so the credential
 steps below still apply. To connect a repository by hand instead, commit a
 non-secret `.agent-coordinator.toml` at the repository root:
@@ -316,9 +317,11 @@ What a run does, in order:
    [the instruction block](#the-instruction-block).
 7. **Verify.** The binding loads from the root and from a nested directory, the
    credential works, the project is listed, and the client is compatible.
-8. **Commit.** Only the files adopt wrote, with the message `Connect repository
-   to Agent Coordinator`. It honours hooks and signing, adds no trailer, and
-   never pushes.
+8. **Commit.** Unless `--no-commit` is given (an interactive run with neither
+   flag asks, defaulting to yes), only the files adopt wrote, with the message
+   `Connect repository to Agent Coordinator`. It honours hooks and signing,
+   adds no trailer, and never pushes. With `--no-commit` the files stay
+   uncommitted.
 9. **Migrate.** Optional; see [backlog migration](#backlog-migration).
 
 | Option | Meaning |
@@ -332,7 +335,7 @@ What a run does, in order:
 | `--harness claude\|codex\|both\|auto` | Assistants whose instruction files to prepare. Default `auto`: what is installed or already configured, else both. |
 | `--no-browser` | Print the dashboard link without opening it. |
 | `--approval-timeout SECS` | How long to wait for the project to appear. Default 900. |
-| `--commit`, `--no-commit` | Commit the files adopt wrote. Default: commit. |
+| `--commit`, `--no-commit` | Commit the files adopt wrote, or leave them uncommitted. Default: commit; an interactive run with neither flag asks first. |
 | `--migrate ask\|now\|off` | Backlog migration session. Default `ask`. |
 | `--migration-agent claude\|codex` | Assistant that runs the migration. Default: the first selected one that is installed. |
 | `--replace-binding` | Overwrite a binding that points to another service or project. |
@@ -419,7 +422,8 @@ marker is never guessed at: that file is left for you to fix.
 ### Backlog migration
 
 When `HANDOFF.md` or `BACKLOG.md` is at the repository root and the run is
-interactive, adopt offers, after the repository is connected and committed, to
+interactive, adopt offers, after the repository is connected (and committed,
+unless `--no-commit` was given), to
 start an interactive Claude Code or Codex session that migrates those documents
 into coordinator tasks, knowledge records and decisions and then archives them
 under `docs/pre-coordinator/`. Adopt itself creates no records; you review and
