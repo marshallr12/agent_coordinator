@@ -482,8 +482,6 @@ dependencies = [
 name = "coordinator-client"
 version = "0.1.2"
 dependencies = [
- "anyhow",
- "coordinator-core",
  "reqwest",
  "serde",
  "serde_json",
@@ -491,7 +489,6 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-util",
- "uuid",
 ]
 
 [[package]]

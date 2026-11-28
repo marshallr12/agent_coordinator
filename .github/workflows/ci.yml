@@ -86,7 +86,14 @@ jobs:
           rustup default stable
       # This is a native Windows run, not a Linux cross-compilation check.
       # Windows validation remains pending until this job actually passes.
+      # Deny warnings here because the Linux Clippy step never compiles
+      # Windows-only code. Cargo's build.warnings setting fails the build on any
+      # warning from a workspace crate, covering rustc lints and Cargo's own
+      # manifest lints (RUSTFLAGS=-D warnings covers only rustc). Dependencies
+      # from crates.io stay capped, so their warnings cannot fail this job.
       - name: Run client, CLI, and local runner tests
+        env:
+          CARGO_BUILD_WARNINGS: deny
         run: cargo test -p coordinator-client -p coordinator-cli -p coordinator-local -p coordinator-mcp-transport --locked --no-fail-fast
 
   audit:
