@@ -877,6 +877,11 @@ fails is recorded as `prepare_result` with its reason.
 
 Use separate least-privilege virtual service accounts for `AgentcSupervisor`,
 `AgentcImplementer`, `AgentcReviewer`, `AgentcEgress` and `AgentcPublication`.
+On the installed host these are `NT SERVICE\agentc-supervisor`, the two
+runner services `agentc-runner-implementer` and `agentc-runner-reviewer`
+(the owner's decision of step 8b, which replaced the single
+`agentc-runner` built in phases 4 to 7), `agentc-egress` and
+`agentc-publication`.
 None is an administrator or LocalSystem worker. Deny interactive logon; grant
 only the service and object rights each component actually needs. Inventory token
 privileges and groups during installation and acceptance; never assume the
@@ -1791,8 +1796,67 @@ credentials **8d**.
   this; the installation chapter says so.
 - The four service profiles of run 2 stay loaded on MiniAir until a restart
   and another `uninstall`, and the supervisor's coordinator token stays
-  valid until the owner revokes it.
+  valid until the owner revokes it. Done 2026-11-28: the owner revoked the
+  token, restarted, and an `uninstall` of `dc1457b` removed all four
+  profiles with nothing refused, pending or left.
 - MiniAir is the only machine.
+
+#### Step 8b: a runner account per role (decided 2026-11-28)
+
+Task `c87010e8-112c-4b31-ad77-60821d0844cb`, on MiniAir.
+
+**The owner's decision.** Implementer and reviewer launches are made by two
+runner services, each its own virtual service account:
+`NT SERVICE\agentc-runner-implementer` and
+`NT SERVICE\agentc-runner-reviewer`. They replace the single
+`agentc-runner`. Every launch keeps its own less-privileged AppContainer
+package, as before; the accounts are a second boundary, between the roles,
+not a replacement for the package between launches.
+
+**Why.** What was built through step 8a is one account that makes every
+launch, and the launcher cannot switch accounts
+([the Windows backend](#the-windows-backend)), so separate roles need
+separate runner services. The owner chose them for three reasons:
+
+- *Hive reach.* A launch can open the registry hive of the account it runs
+  as (the role account's own `Environment` key stayed readable in the
+  [cross-account runs](#cross-account-runs-2026-11-09)). With one account,
+  whatever a reviewer launch can read there an implementer launch can read
+  too. With one account per role, a hive is shared only by launches of
+  one role.
+- *Credential separation.* On Linux each role's harness uses its own
+  coordinator credential from its own role home. A runner account per role
+  gives step 8c the same shape: each role's protected state, and the
+  credential in it, can be opened by that role's runner and by no launch of
+  the other role.
+- *Same-role isolation.* Launches of one role still share an account, its
+  hive, its profile and its window station, whose clipboard and atoms are
+  not separated between launches. Between launches of one role the package
+  stays the only boundary; between the roles there are now two. The
+  same-role and cross-role probes this step runs show what each boundary
+  holds.
+
+The single account was cheaper, since it is what steps 7c and 8a installed
+and ran. But it would have left both roles behind the package alone, kept
+anything secret out of a hive every launch can read, and needed step 8c to
+give every launch its own credential rather than one per role.
+
+**What follows from it.**
+
+- `windows-host install`, `status`, `update` and `uninstall` manage five
+  services: the supervisor, both runners, egress and publication. Each
+  runner has its own protected state directory and launch journal, and
+  uninstall sweeps the launch profiles each runner's journal names.
+- Each runner has its own pipe, admitting only the supervisor. The
+  supervisor sends a launch to the runner of its role, and a runner refuses a
+  `prepare` for the other role.
+- The brokers admit both runner accounts and take a launch's role from the
+  runner account Windows reports for the control client, not from the
+  request. Publication is still refused to a reviewer launch.
+- Step 8c puts each role's coordinator credential in that role's protected
+  state.
+
+What was built and demonstrated is recorded below as the work lands.
 
 ## Local broker contracts
 
