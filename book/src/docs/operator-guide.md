@@ -274,6 +274,35 @@ is not one of these is logged with the operation that failed (`prepare_integrati
 of candidate … (reviewed base …) on target tip …`, then the failing Git
 subcommand and its exit status).
 
+### A change to a required check's own workflow file
+
+The roster binds every required check to its workflow file's blob on the target
+tip, so a result that edits that file (for example `.github/workflows/ci.yml`
+when the roster's checks run from it) can never get a deciding run, and no
+privilege allow could land it. The integrator therefore does not open a
+`privilege_gate` decision for it. It posts one `fix_target` report with verdict
+`roster_workflow_changed`, listing the changed files in `roster_workflows`, with
+`blocks_subject`, keyed by the submission so it is raised once however many
+cycles pass, and it integrates the other queue items. Its log line for the item
+reads `roster workflow changed: R <commit> changes <paths>; it can only land
+outside the integrator (report <id>)`. The dashboard's reports page labels it
+**Must ship outside the integrator** and offers no allow or deny. A result that
+changes other gated paths but no roster workflow file still gets an ordinary
+privilege gate.
+
+To land such a change:
+
+1. Ship it from a clean branch with `python3 scripts/ship.py` (see
+   CONTRIBUTING.md), so its required checks run on the exact commit.
+2. Open the task in the dashboard and choose **Reopen for revision**, or have
+   its author run `agent-coordinator revise --reason-code author_withdraw`.
+   `complete-external` refuses a subject still in review or integration
+   (`task_workflow_protected`). A reopened task is claimable again, so first
+   choose **Mark human-delivered** if supervisors would otherwise launch it.
+3. Choose **Complete as delivered externally** (see
+   [Completing a task delivered outside the coordinator](#completing-a-task-delivered-outside-the-coordinator)).
+4. Resolve the report with a note naming the shipped commit.
+
 ### A failing target must not stall every landing
 
 A check can start failing on the target branch with no commit involved: the

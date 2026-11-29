@@ -54,13 +54,23 @@ impl<C: ChecksSource> Integrator<C> {
                         .iter()
                         .map(|c| c.workflow_path.clone())
                         .collect::<Vec<_>>();
+                    let ship_outside =
+                        privilege::changed_roster_workflows(&mirror, &x, &result.r, &required)?;
                     let gates = privilege::findings(&mirror, &x, &result.r, &required)?;
                     let runs = self
                         .checks
                         .check_runs(repo.as_ref(), &result.r, &roster.checks)
                         .await?;
-                    json!({"step": "WouldPush", "result": result, "privilege_findings": gates,
-                        "checks": runs, "authority_verified": false})
+                    // A result that changes a roster workflow file would be
+                    // reported and skipped, never pushed.
+                    let step = if ship_outside.is_empty() {
+                        "WouldPush"
+                    } else {
+                        "WouldShipOutside"
+                    };
+                    json!({"step": step, "result": result, "privilege_findings": gates,
+                        "roster_workflows": ship_outside, "checks": runs,
+                        "authority_verified": false})
                 };
                 let mut record = record;
                 record["time"] = json!(chrono::Utc::now().to_rfc3339());

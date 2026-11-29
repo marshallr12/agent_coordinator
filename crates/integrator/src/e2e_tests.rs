@@ -1186,7 +1186,14 @@ async fn held_authority_elsewhere_is_observed_first() {
 #[tokio::test]
 async fn missing_rules_rewrites_and_workflow_edits_stop_the_integrator() {
     let (remote, base) = seeded_remote();
-    let c = push_candidate(&remote, &base, ".github/workflows/ci.yml", "on: [push]\n");
+    // A workflow outside the roster: editing the roster's own ci.yml is
+    // reported as shipping outside the integrator instead (see below).
+    let c = push_candidate(
+        &remote,
+        &base,
+        ".github/workflows/extra.yml",
+        "on: [push]\n",
+    );
     let mut h = Harness::new(item(&remote, &base, &c)).await;
     h.checks(Some("success"), &["non_fast_forward"]);
     assert_eq!(
@@ -1228,6 +1235,8 @@ fn report_kinds(h: &Harness) -> Vec<Value> {
     h.peek(|m| m.reports.iter().map(|r| r["kind"].clone()).collect())
 }
 
+/// A gated path outside the roster's workflow files: the privilege gate
+/// asks a human, and only an allow of this exact R lets it land.
 #[tokio::test]
 async fn privilege_gated_results_wait_for_a_human_allow() {
     let (remote, base) = seeded_remote();
@@ -1287,6 +1296,136 @@ async fn a_denied_privilege_gate_keeps_r_unpushed() {
         &["ls-remote", "origin", "refs/heads/ac/results/res1"],
     );
     assert!(branch.is_empty(), "R was never pushed for checks");
+}
+
+/// The workflow file both roster checks name.
+const ROSTER_WORKFLOW: &str = ".github/workflows/ci.yml";
+/// Where the second subject's candidate is pushed.
+const S2_REF: &str = "refs/agent-coordinator/candidates/s2";
+
+/// Pushes a candidate off `base` with one commit per `(file, content)` to
+/// `reference`, and returns its tip.
+fn push_candidate_to(
+    remote: &Remote,
+    base: &str,
+    files: &[(&str, &str)],
+    reference: &str,
+) -> String {
+    git(
+        &remote.source,
+        &["checkout", "--quiet", "-B", "candidate", base],
+    );
+    let mut c = base.to_owned();
+    for (file, content) in files {
+        c = commit(&remote.source, file, content);
+    }
+    let refspec = format!("{c}:{reference}");
+    git(
+        &remote.source,
+        &["push", "--quiet", "--force", "origin", &refspec],
+    );
+    git(&remote.source, &["checkout", "--quiet", "main"]);
+    c
+}
+
+/// A harness whose queue holds submission `s1`, a candidate writing
+/// `files`, ahead of a sound `s2`, with passing checks and full rules.
+async fn roster_workflow_harness(remote: &Remote, base: &str, files: &[(&str, &str)]) -> Harness {
+    let changed = push_candidate_to(remote, base, files, CANDIDATE_REF);
+    let good = push_candidate_to(remote, base, &[("good.txt", "good\n")], S2_REF);
+    let mut second = second_item(remote, base, &good);
+    second["candidate_ref"] = json!(S2_REF);
+    let h = Harness::new(second).await;
+    h.mock.lock().unwrap().ahead = vec![item(remote, base, &changed)];
+    h.checks(Some("success"), &RULES);
+    h
+}
+
+/// Asserts that `s1` was reported exactly once as shipping outside the
+/// integrator, with no privilege decision opened and nothing run on its R.
+fn assert_ship_outside_once(h: &Harness) {
+    let reports = h.peek(|m| m.reports.clone());
+    assert_eq!(
+        reports.len(),
+        1,
+        "one report, no privilege_gate: {reports:?}"
+    );
+    let report = &reports[0];
+    assert_eq!(report["kind"], "fix_target");
+    assert_eq!(report["dedupe_key"], "s1:roster_workflow");
+    assert_eq!(
+        (&report["task_id"], &report["submission_id"]),
+        (&json!("t1"), &json!("s1"))
+    );
+    let details = &report["details"];
+    assert_eq!(details["verdict"], "roster_workflow_changed");
+    assert_eq!(details["roster_workflows"], json!([ROSTER_WORKFLOW]));
+    assert_eq!(details["blocks_subject"], true);
+    assert!(
+        details["repository_url"].is_null(),
+        "blocks only its subject"
+    );
+    let first = h.peek(|m| {
+        m.results
+            .iter()
+            .find(|r| r["submission_id"] == "s1")
+            .cloned()
+    });
+    let first = first.expect("s1 has a result");
+    assert_eq!((&details["r"], &details["t0"]), (&first["r"], &first["t0"]));
+    assert_eq!(report["result_id"], first["id"]);
+    let reason = details["reason"].as_str().unwrap();
+    assert!(reason.contains("scripts/ship.py") && reason.contains("complete-external"));
+    let s1_results: Vec<Value> = h.peek(|m| {
+        let own = m.results.iter().filter(|r| r["submission_id"] == "s1");
+        own.map(|r| r["id"].clone()).collect()
+    });
+    let receipts = h.peek(|m| m.receipts.clone());
+    assert!(
+        receipts
+            .iter()
+            .all(|r| !s1_results.contains(&r["result_id"])),
+        "{receipts:?}"
+    );
+}
+
+/// Runs cycles with only `s1` queued (after `s2` landed): each skips it,
+/// naming the roster workflow file, without another report.
+async fn assert_skipped_without_repeating(h: &mut Harness) {
+    h.mock.lock().unwrap().item = None;
+    for _ in 0..3 {
+        let Step::Blocked(reason) = h.cycle().await else {
+            panic!("expected the item to be skipped");
+        };
+        assert!(reason.starts_with("roster workflow changed:"), "{reason}");
+        assert!(reason.contains(ROSTER_WORKFLOW), "{reason}");
+    }
+    assert_ship_outside_once(h);
+}
+
+#[tokio::test]
+async fn a_roster_workflow_change_is_reported_once_and_others_integrate() {
+    let (remote, base) = seeded_remote();
+    let edit = [(ROSTER_WORKFLOW, "on: [push]\n")];
+    let mut h = roster_workflow_harness(&remote, &base, &edit).await;
+    assert_eq!(h.cycle().await, Step::Observed("published".into()));
+    assert_ship_outside_once(&h);
+    assert_skipped_without_repeating(&mut h).await;
+}
+
+#[tokio::test]
+async fn a_roster_workflow_change_with_other_gated_paths_opens_no_privilege_decision() {
+    let (remote, base) = seeded_remote();
+    let deploy = "on: push\njobs:\n  d:\n    env:\n      T: ${{ secrets.TOKEN }}\n";
+    let edits = [
+        (ROSTER_WORKFLOW, "on: [push]\n"),
+        (".github/workflows/deploy.yml", deploy),
+        ("CODEOWNERS", "* @owner\n"),
+    ];
+    let mut h = roster_workflow_harness(&remote, &base, &edits).await;
+    assert_eq!(h.cycle().await, Step::Observed("published".into()));
+    assert_ship_outside_once(&h);
+    assert_skipped_without_repeating(&mut h).await;
 }
 
 #[tokio::test]

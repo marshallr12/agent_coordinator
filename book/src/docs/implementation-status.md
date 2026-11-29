@@ -289,6 +289,15 @@ defined by [PLAN.md](../PLAN.md); this document records current behavior.
   Any reader can also list and show reports through the read-only
   `integrator-reports` CLI commands and the MCP tools
   `coordinator_integrator_reports_list` and `coordinator_integrator_report_get`.
+- The integrator does not ask a human to allow a result that changes the
+  workflow file of a check in its own roster, which no allow could land (the
+  roster binds each check to that file's blob at T0). It posts one `fix_target`
+  report per submission with verdict `roster_workflow_changed` and the changed
+  paths, skips the item while it integrates the others, and the subject's
+  `next_actions` give the `scripts/ship.py`, reopen and `complete-external`
+  route. The dashboard labels the report **Must ship outside the integrator**
+  with no allow or deny (`scripts/test_report_ship_outside.mjs` checks the
+  page in headless Chrome), and the shadow pass logs it as `WouldShipOutside`.
 
 - A target that fails a required check no longer needs a human to clear every
   landing: the service opens one always-admitted fix task when a `target_failing`
