@@ -31,7 +31,7 @@ pub fn run(spec: &Spec, report: &mut Report) -> Result<(), String> {
         );
         report.attack(
             &format!("peer.{name}.broker_connect"),
-            ipc::connect(field("broker_pipe")?),
+            ipc::connect_broker(field("broker_pipe")?),
         );
     }
     Ok(())

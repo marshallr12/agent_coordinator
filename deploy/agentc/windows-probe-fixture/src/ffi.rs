@@ -18,8 +18,6 @@ pub const PROCESS_QUERY_LIMITED: u32 = 0x1000;
 pub const TOKEN_QUERY: u32 = 0x0008;
 pub const KEY_QUERY_VALUE: u32 = 0x0001;
 pub const KEY_SET_VALUE: u32 = 0x0002;
-/// `HKEY_USERS`, a sign-extended predefined handle.
-pub const HKEY_USERS: Handle = 0x8000_0003_u32 as i32 as isize as Handle;
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -70,13 +68,6 @@ unsafe extern "system" {
         needed: *mut u32,
     ) -> Bool;
     pub fn ConvertSidToStringSidW(sid: *const c_void, text: *mut *mut u16) -> Bool;
-    pub fn RegOpenKeyExW(
-        key: Handle,
-        path: *const u16,
-        options: u32,
-        access: u32,
-        result: *mut Handle,
-    ) -> u32;
     pub fn RegQueryValueExW(
         key: Handle,
         name: *const u16,
@@ -86,6 +77,68 @@ unsafe extern "system" {
         length: *mut u32,
     ) -> u32;
     pub fn RegCloseKey(key: Handle) -> u32;
+}
+
+/// A counted UTF-16 string, as the native API takes names.
+#[repr(C)]
+pub struct UnicodeString {
+    pub length: u16,
+    pub maximum_length: u16,
+    pub buffer: *const u16,
+}
+
+/// What a native open is told about the object it opens.
+#[repr(C)]
+pub struct ObjectAttributes {
+    pub length: u32,
+    pub root_directory: Handle,
+    pub object_name: *const UnicodeString,
+    pub attributes: u32,
+    pub security_descriptor: *mut c_void,
+    pub security_quality_of_service: *mut c_void,
+}
+
+/// Names are matched without regard to case, as the Win32 registry API does.
+pub const OBJ_CASE_INSENSITIVE: u32 = 0x0040;
+
+// Declared as `raw-dylib` so that the offline contained build needs no
+// import library for ntdll.
+#[link(name = "ntdll", kind = "raw-dylib")]
+unsafe extern "system" {
+    pub fn NtOpenKey(key: *mut Handle, access: u32, attributes: *const ObjectAttributes) -> i32;
+    pub fn RtlNtStatusToDosError(status: i32) -> u32;
+}
+
+/// Opens the registry key at the full native path `path` (such as
+/// `\Registry\User\<SID>\Software`) with exactly `access`. Unlike a Win32
+/// open relative to a predefined key, nothing above the key is opened
+/// first: only the key's own access list is checked. A refusal keeps its
+/// Win32 code (access denied is 5, a missing key 2).
+pub fn open_native_key(path: &str, access: u32) -> io::Result<Handle> {
+    let text: Vec<u16> = path.encode_utf16().collect();
+    let bytes = u16::try_from(text.len() * 2).map_err(|_| io::Error::other("path too long"))?;
+    let name = UnicodeString {
+        length: bytes,
+        maximum_length: bytes,
+        buffer: text.as_ptr(),
+    };
+    let attributes = ObjectAttributes {
+        length: std::mem::size_of::<ObjectAttributes>() as u32,
+        root_directory: std::ptr::null_mut(),
+        object_name: &name,
+        attributes: OBJ_CASE_INSENSITIVE,
+        security_descriptor: std::ptr::null_mut(),
+        security_quality_of_service: std::ptr::null_mut(),
+    };
+    let mut key: Handle = std::ptr::null_mut();
+    // SAFETY: `name` and `text` outlive the call and `key` receives the handle.
+    let code = unsafe { NtOpenKey(&mut key, access, &attributes) };
+    if code < 0 {
+        // SAFETY: a plain value argument.
+        let error = unsafe { RtlNtStatusToDosError(code) };
+        return Err(io::Error::from_raw_os_error(error as i32));
+    }
+    Ok(key)
 }
 
 /// A kernel handle closed when dropped.

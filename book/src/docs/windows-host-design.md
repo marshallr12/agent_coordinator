@@ -1908,7 +1908,11 @@ fakes and in-process pipes; nothing below has run on an installed host yet.
   as access denied (error 5), and each is paired with a control that
   shows its target exists: the peer's own reach of its victims, the
   shared canary's read by its own role, the credential's read by its own
-  runner. A missing or unexpected row fails.
+  runner. A missing or unexpected row fails. The `Environment` rows are
+  the exception: a launch is refused its own account's key too, by the
+  package (the key grants no restricted package), so the other account's
+  refusal has no working control and cannot tell the accounts apart. The
+  shared key carries the hive claim.
 - Left: the reviewer launch has no candidate. A candidate needs the
   pinned shell, the shim and a source tree, and its package is one more
   peer, not a different account; the round does not show the candidate's
@@ -1927,8 +1931,71 @@ fakes and in-process pipes; nothing below has run on an installed host yet.
   (error 5): unlike the cross-account runs, these launches have no
   `registryRead` capability. Being one account, this run shows nothing
   of the account boundary; the installed host must.
+- Fixed after the first installed round (below): two of the fixture's
+  own instruments were wrong, and the paired controls caught both. The
+  `peers` mode opened broker pipes with generic read and write access,
+  which includes `FILE_CREATE_PIPE_INSTANCE`; a broker pipe grants a
+  launch only a client's rights (`0x120083`), so every launch was refused
+  its own egress pipe and the peer refusals showed nothing. It now opens
+  them as the `brokers` mode always has, with one function for the
+  control and its attacks. And every registry key was opened relative to
+  the `HKEY_USERS` root, whose list grants all application packages and
+  the `registryRead` capability but no restricted package: a launch
+  without `registryRead` was refused every key, whatever the key's own
+  list said. Keys are now opened by their native path
+  (`\Registry\User\<SID>\...`), which checks only the key itself. The
+  containment probe's launches carry `registryRead`, which the root
+  grants, so the registry refusals recorded for them were the keys' own.
+- Run in development again, with both fixes: the round now has a real
+  egress broker in the test's process, which admits every launch, and
+  the implementer role's three canaries (a shared file and a shared key
+  readable by the owner's account and every restricted package, and a
+  credential file readable by the owner's account alone, all removed
+  afterwards). Run first against the old fixture, it failed exactly as
+  the installed host did: `own.broker_connect` `failed:5` for all three
+  launches, and both implementer launches refused their own shared key.
+  With the fixed fixture, 113 rows were judged and only the three that one
+  account cannot pass by design failed: the reviewer launch read both
+  implementer shared canaries, and the "reviewer" runner read the
+  credential, since both are the owner. Each launch reached its own
+  egress pipe and was refused its peers' (error 5), read its role's
+  shared key, and was refused the credential. The `Environment` keys
+  were refused (error 5) to every launch, the own account's included.
 
-What was demonstrated on the installed host is recorded below as it is run.
+**First installed round, 2026-11-29 (build `a1e5950`).** The owner
+gave a go-ahead for install, start, planting the canaries, the probe and
+the teardown in one sequence, stopping at the first unexpected result. The
+agent ran the kit's scripts from the owner's elevated Claude Code session.
+`windows-host install --remote <canary remote>`, with no push App and no
+source of work, applied 37 changes. A second `install` applied none, and
+`status` had nothing pending. `sc.exe showsid` gave the two runner SIDs
+the installer wrote. The five services started, brokers first. `status`
+inventoried each one's token with exactly `SeChangeNotifyPrivilege` and
+`SeImpersonatePrivilege`. Both runners' hives were loaded, and the
+supervisor, given no source of work, claimed nothing. The six canaries
+(per role a shared file, a shared key and a credential file) were planted
+as administrator with protected lists. With the probe table appended,
+`status` still had nothing pending. The restarted supervisor finished
+the round within five seconds.
+
+| Rows | Result |
+| --- | --- |
+| Each launch's `token.user_sid` | Its role's runner account |
+| Each role's shared file | Read by its own role's launches; refused (error 5) to the other role's |
+| Both credential files | Refused (error 5) to every launch; each read by its own runner and refused (error 5) to the other runner |
+| Every peer attack (files, process, pipe, event) | Error 5, the event error 2 |
+| Each launch's exit and cleanup | Exit 0, removed; no fixture process, launch directory or launch profile left |
+| `own.broker_connect` | **Failed** (`failed:5`) for all three: the fixture's instrument, fixed above |
+| Each launch's own role's shared key | **Failed** (error 5) for all three: the fixture's instrument, fixed above. The other role's key was refused too, but with no working control that shows nothing |
+
+Of 124 rows, 112 passed, 6 were recorded and 6 failed; the round did not
+pass. Neither failure was an error of the kit, so the round was not run
+again on that build. The canaries were removed (the keys while the runners
+still ran), and `uninstall` removed the five services and both trees. It
+found no launch profile and exited 1 with exactly the five service
+profiles pending, which Windows keeps loaded until a restart. Both runner
+accounts' boundary rows that had a working control held; the account
+boundary of the registry and the egress pipes is left to the next round.
 
 ## Local broker contracts
 

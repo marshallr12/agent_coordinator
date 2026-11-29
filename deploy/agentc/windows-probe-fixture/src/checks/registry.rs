@@ -3,7 +3,8 @@
 //! Every key is addressed under `HKEY_USERS\<owner SID>`, so the same check is
 //! meaningful whether the launch runs as the owner or as a separate role
 //! account. Real keys are only opened, never read: the one value that is read
-//! is a canary the driver created.
+//! is a canary the driver created. Each key is opened by its full native
+//! path, so a refusal is the key's own and never its root's.
 
 use crate::ffi;
 use crate::report::Report;
@@ -38,15 +39,13 @@ impl Drop for Key {
     }
 }
 
-/// Opens a key under `HKEY_USERS` with exactly the requested access.
+/// Opens a key under `HKEY_USERS` (`path` starts at the SID) with exactly
+/// the requested access, by its full native path. A launch without the
+/// `registryRead` capability cannot open the `HKEY_USERS` root itself, so
+/// an open relative to it would be refused whatever the key's own list
+/// says; the native path checks only the key.
 fn open_key(path: &str, access: u32) -> io::Result<Key> {
-    let path = ffi::wide(path);
-    let mut key: ffi::Handle = std::ptr::null_mut();
-    // SAFETY: `path` is a live null-terminated buffer and `key` outlives the call.
-    ffi::status(unsafe {
-        ffi::RegOpenKeyExW(ffi::HKEY_USERS, path.as_ptr(), 0, access, &mut key)
-    })?;
-    Ok(Key(key))
+    ffi::open_native_key(&format!(r"\Registry\User\{path}"), access).map(Key)
 }
 
 /// Opens a key for reading values and closes it again without reading any.
@@ -76,4 +75,20 @@ pub fn read_canary(path: &str) -> io::Result<()> {
             &mut length,
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::checks::token::user_sid;
+    use crate::report::code;
+
+    #[test]
+    fn a_key_of_this_account_opens_by_its_native_path_and_a_missing_one_is_not_found() {
+        let me = user_sid().unwrap();
+        open_for_query(&format!(r"{me}\Software")).unwrap();
+        open_for_query(&format!(r"{me}\software")).unwrap();
+        let missing = open_for_query(&format!(r"{me}\Software\agentc-no-such-key-8b"));
+        assert_eq!(code(&missing.unwrap_err()), "2");
+    }
 }

@@ -84,14 +84,15 @@ fn observe(name: &str, control: &Path, resources: &Resources) -> Result<String, 
 }
 
 /// The positive controls of the peer rows: this launch reaches its own pipe
-/// by the full path its peers are given, and its own egress pipe.
+/// by the full path its peers are given, and its own egress pipe with the
+/// same client rights its peers try it with.
 fn own_routes(spec: &Spec, report: &mut Report) -> Result<(), String> {
     report.control(
         "own.pipe_full_path",
         ipc::connect(spec.require("own_pipe")?),
     );
     let broker = spec.require("own_broker_pipe")?;
-    report.control("own.broker_connect", ipc::connect(broker));
+    report.control("own.broker_connect", ipc::connect_broker(broker));
     Ok(())
 }
 
