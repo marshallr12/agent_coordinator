@@ -879,9 +879,11 @@ Use separate least-privilege virtual service accounts for `AgentcSupervisor`,
 `AgentcImplementer`, `AgentcReviewer`, `AgentcEgress` and `AgentcPublication`.
 What phases 4 to 7 built is `NT SERVICE\agentc-supervisor`, one runner
 `agentc-runner` for both roles, `agentc-egress` and `agentc-publication`.
-Step 8b decided (not yet built) that two runner services,
-`agentc-runner-implementer` and `agentc-runner-reviewer`, replace
-`agentc-runner`; see [step 8b](#step-8b-a-runner-account-per-role-decided-2026-11-28).
+Step 8b replaced `agentc-runner` with two runner services,
+`agentc-runner-implementer` and `agentc-runner-reviewer`, and the installed
+role round of 2026-11-29 showed each role's launches running as its own
+runner account, with that account a boundary between the roles; see
+[step 8b](#step-8b-a-runner-account-per-role-decided-2026-11-28).
 None is an administrator or LocalSystem worker. Deny interactive logon; grant
 only the service and object rights each component actually needs. Inventory token
 privileges and groups during installation and acceptance; never assume the
@@ -1811,8 +1813,8 @@ by two runner services, each its own virtual service account:
 `NT SERVICE\agentc-runner-reviewer`, replacing the single `agentc-runner`.
 Every launch keeps its own less-privileged AppContainer package, as before;
 the accounts add a second boundary, between the roles, and do not replace
-the package between launches. Until the work below lands, the installer
-still creates `agentc-runner` alone.
+the package between launches. The installer now creates both, and no
+longer `agentc-runner`.
 
 **Why.** What was built through step 8a is one account that makes every
 launch, and the launcher cannot switch accounts
@@ -1846,14 +1848,17 @@ give every launch its own credential rather than one per role.
 
 **What follows from it.** The first two items were put to the owner; the
 rest is this step's design. Built means built and tested natively with
-fakes and in-process pipes; nothing below has run on an installed host yet.
+fakes and in-process pipes. What ran on the installed host is recorded
+after this list, in the two installed rounds.
 
 - Decided, built (`7a21674`): `windows-host install`, `status`, `update`
   and `uninstall` manage five services, `agentc-runner-implementer` and
   `agentc-runner-reviewer` in place of `agentc-runner`; the supervisor
   depends on both. Install refuses a host where `agentc-runner` is still
-  registered; uninstall removes it and its profile. Not yet shown: the
-  token of each installed service inventoried running.
+  registered; uninstall removes it and its profile. Shown on the
+  installed host (below): each of the five services' tokens inventoried
+  running, with exactly `SeChangeNotifyPrivilege` and
+  `SeImpersonatePrivilege`.
 - Decided, not built: step 8c is to put each role's coordinator credential
   where only that role's runner can open it.
 - Built (`7a21674`): each runner has its own protected state directory,
@@ -1995,7 +2000,59 @@ still ran), and `uninstall` removed the five services and both trees. It
 found no launch profile and exited 1 with exactly the five service
 profiles pending, which Windows keeps loaded until a restart. Both runner
 accounts' boundary rows that had a working control held; the account
-boundary of the registry and the egress pipes is left to the next round.
+boundary of the registry and the egress pipes was left to the next round.
+
+**Second installed round, 2026-11-29 (build `c67723c`).** The owner gave
+a new go-ahead for the same sequence with the fixed fixture
+(agentc-supervisor.exe SHA-256 `F5AF7CC0...5F37C5`, fixture.exe
+`4FF2ABF9...1703A2`). Install, the second install, `status`, the token
+inventory and the planted lists were as in the first round. The five
+service profiles the first round left loaded were reused under the same
+SIDs. The round finished within nine seconds of the supervisor's start
+and passed: **124 rows, 118 passed, 6 recorded, none failed, no
+problems.**
+
+| Rows | Result |
+| --- | --- |
+| Each launch's `token.user_sid` | Its role's runner account: `impl-1` and `impl-2` the implementer runner's SID, `rev-1` the reviewer runner's; each in a less-privileged AppContainer in a job, at low integrity |
+| Each launch's own egress pipe (`own.broker_connect`) | Opened, with a broker client's rights |
+| Each peer's egress pipe, same role and cross role | Error 5 |
+| Each role's shared file and shared key | Read by its own role's launches (`allowed`); refused (error 5) to the other role's launch, by the account alone, since both grant every restricted package |
+| Both credential files | Refused (error 5) to all three launches |
+| Each runner reading the credentials | Its own role's read (`ok`); the other role's refused (error 5) |
+| Every other peer attack | Files, process (both rights) and the full-path pipe error 5; the event error 2 |
+| `Environment` keys | Error 5 for both accounts in every launch: recorded, no working control |
+| Each launch's exit and cleanup | Exit 0, removed; no fixture process, launch directory or launch profile left |
+
+The canaries were then removed, the keys while the runners still ran.
+`uninstall` removed the five services and both trees, found no launch
+profile, and exited 1 with exactly the five service profiles pending. The
+after baseline equalled the before baseline, the five loaded profiles
+included. They are removed by `uninstall` after the owner's next restart.
+
+What this round shows, and what it leaves:
+
+- **Demonstrated:** the five installed services each run under their own
+  virtual account with exactly the two required privileges. Launches of
+  each role run as that role's runner account, and the runner account is a
+  boundary between the roles that the package does not provide: a file
+  or a registry key readable by one role's account and by every
+  restricted package is read by that role's launches and refused to the
+  other role's. A credential readable by one runner account is refused to
+  every launch and to the other runner. Same-role and cross-role peers are
+  refused each other's files, processes, pipes and egress pipes. The
+  egress broker admits launches of both runners.
+- **Partial:** between launches of one role the package remains the only
+  boundary. They share an account, its hive, its profile and its window
+  station. The round shows the package refusing same-role peers' files,
+  processes and pipes, but not the window station's clipboard or atoms.
+  The `Environment` rows show nothing of the account boundary.
+- **Left:** the supervisor's run loop still sends every launch to the
+  implementer runner (step 8d). The reviewer launch had no candidate.
+  Nothing put a role's coordinator credential where only its runner can
+  read it (step 8c). No egress request was made through the broker in
+  this round, only the pipe opened; CONNECT through the installed broker
+  was shown in step 6d and its follow-up.
 
 ## Local broker contracts
 
