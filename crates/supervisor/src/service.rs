@@ -24,6 +24,7 @@ pub mod coordinator;
 pub mod drain;
 pub mod lifecycle;
 pub mod pipe_policy;
+pub mod probe;
 pub mod quiet;
 pub mod settings;
 pub mod stand_in;

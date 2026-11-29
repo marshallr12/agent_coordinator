@@ -2,14 +2,14 @@
 
 pub mod brokers;
 mod desktop;
-mod files;
-mod ipc;
+pub mod files;
+pub mod ipc;
 mod network;
 mod owner;
 mod paths;
-mod peers;
+pub mod peers;
 mod process;
-mod registry;
+pub mod registry;
 pub mod scheduler;
 pub mod token;
 

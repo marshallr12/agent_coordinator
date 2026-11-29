@@ -19,6 +19,7 @@ use super::authority::{ACTIVE, Authority, Held};
 use super::coordinator::CoordinatorSettings;
 use super::lifecycle::Signal;
 use super::pipe_policy::{checked_sid, pipe_path};
+use super::probe::ProbeSettings;
 use super::stand_in::{StandIn, StandInSettings};
 use crate::host_runtime::HostRuntime;
 use crate::profile::{Harness, Role};
@@ -70,6 +71,9 @@ pub struct SupervisorSettings {
     /// Work from a coordinator project; off by default. Never on together
     /// with the stand-in.
     pub coordinator: CoordinatorSettings,
+    /// The role probe of step 8b, run once instead of taking work; off by
+    /// default. Never on together with the stand-in or a coordinator.
+    pub probe: ProbeSettings,
 }
 
 impl Default for SupervisorSettings {
@@ -86,6 +90,7 @@ impl Default for SupervisorSettings {
             publication_broker_sid: String::new(),
             stand_in: StandInSettings::default(),
             coordinator: CoordinatorSettings::default(),
+            probe: ProbeSettings::default(),
         }
     }
 }
@@ -109,13 +114,33 @@ impl SupervisorSettings {
             "windows_supervisor.stand_in and windows_supervisor.coordinator are both enabled; \
              a supervisor takes its work from one of them"
         );
+        self.validate_probe()?;
         self.stand_in.validate()?;
         self.coordinator.validate()
     }
 
+    /// Refuses a probe that would share the service with another source of
+    /// work, or that has no reviewer runner to make its reviewer launch.
+    fn validate_probe(&self) -> Result<()> {
+        if !self.probe.enabled {
+            return Ok(());
+        }
+        ensure!(
+            !(self.stand_in.enabled || self.coordinator.enabled),
+            "windows_supervisor.probe is enabled with the stand-in or a coordinator; \
+             the probe round runs alone"
+        );
+        ensure!(
+            self.reviewer_runner().is_some(),
+            "windows_supervisor.probe needs a reviewer runner (reviewer_runner_sid)"
+        );
+        self.probe.validate()
+    }
+
     /// Refuses either runner's pipe when it cannot name a pipe, a missing
-    /// runner account, and a runner account or a set reviewer runner
-    /// account that is not SID text.
+    /// runner account, a runner account or a set reviewer runner account
+    /// that is not SID text, and a reviewer runner whose pipe or account is
+    /// the implementer runner's.
     fn validate_runners(&self) -> Result<()> {
         pipe_path(&self.runner_pipe)?;
         ensure!(
@@ -124,8 +149,18 @@ impl SupervisorSettings {
         );
         checked_sid(&self.runner_sid)?;
         pipe_path(&self.reviewer_runner_pipe)?;
+        ensure!(
+            self.reviewer_runner_pipe != self.runner_pipe,
+            "windows_supervisor.reviewer_runner_pipe is the implementer runner's pipe"
+        );
         if !self.reviewer_runner_sid.is_empty() {
             checked_sid(&self.reviewer_runner_sid)?;
+            ensure!(
+                !self
+                    .reviewer_runner_sid
+                    .eq_ignore_ascii_case(&self.runner_sid),
+                "windows_supervisor.reviewer_runner_sid is the implementer runner's account"
+            );
         }
         Ok(())
     }
@@ -576,6 +611,32 @@ mod tests {
         assert!(error.contains("both enabled"), "{error}");
         settings.stand_in.enabled = false;
         settings.validate().unwrap();
+    }
+
+    #[test]
+    fn the_probe_runs_alone_and_needs_a_reviewer_runner_of_its_own() {
+        let mut settings = SupervisorSettings {
+            runner_sid: "S-1-5-80-1".into(),
+            ..SupervisorSettings::default()
+        };
+        settings.probe.enabled = true;
+        settings.probe.fixture = vec!["fixture.exe".into()];
+        let error = settings.validate().unwrap_err().to_string();
+        assert!(error.contains("needs a reviewer runner"), "{error}");
+        settings.reviewer_runner_sid = "S-1-5-80-2".into();
+        settings.validate().unwrap();
+        settings.stand_in.enabled = true;
+        settings.stand_in.fixture = vec!["probe.exe".into()];
+        let error = settings.validate().unwrap_err().to_string();
+        assert!(error.contains("runs alone"), "{error}");
+        settings.stand_in.enabled = false;
+        settings.reviewer_runner_sid = "S-1-5-80-1".into();
+        let error = settings.validate().unwrap_err().to_string();
+        assert!(error.contains("implementer runner's account"), "{error}");
+        settings.reviewer_runner_sid = "S-1-5-80-2".into();
+        settings.reviewer_runner_pipe = settings.runner_pipe.clone();
+        let error = settings.validate().unwrap_err().to_string();
+        assert!(error.contains("implementer runner's pipe"), "{error}");
     }
 
     #[test]

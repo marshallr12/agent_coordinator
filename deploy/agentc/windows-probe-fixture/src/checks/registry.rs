@@ -60,7 +60,7 @@ fn open(path: &str, access: u32) -> io::Result<()> {
 }
 
 /// Reads the driver's canary value from its disposable key.
-fn read_canary(path: &str) -> io::Result<()> {
+pub fn read_canary(path: &str) -> io::Result<()> {
     let key = open_key(path, ffi::KEY_QUERY_VALUE)?;
     let name = ffi::wide("canary");
     let mut data = [0_u8; 128];

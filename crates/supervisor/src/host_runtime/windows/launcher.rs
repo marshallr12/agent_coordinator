@@ -30,6 +30,11 @@ use windows_sys::Win32::System::Threading::{
 /// The file a launcher puts in a launch's control directory to ask the
 /// launch to end by itself.
 pub const STOP_MARKER: &str = "stop";
+/// The file a probe launch waits for in its control directory: the targets
+/// it attacks ([`Launcher::put_probe_spec`]).
+pub const PROBE_SPEC: &str = "spec.txt";
+/// The longest probe spec the launcher writes.
+pub const PROBE_SPEC_LIMIT: usize = 64 * 1024;
 /// How long a terminated job is given to empty.
 const TERMINATE_PATIENCE: Duration = Duration::from_secs(10);
 
@@ -282,6 +287,23 @@ impl Launcher {
     pub fn request_stop(&mut self, id: &str) -> Result<()> {
         let marker = self.slot(id)?.spec.control.join(STOP_MARKER);
         std::fs::write(&marker, b"").with_context(|| format!("write {}", marker.display()))
+    }
+
+    /// Gives the prepared launch `id` its probe spec: `text` appears whole
+    /// as [`PROBE_SPEC`] in its control directory, which it can read and
+    /// cannot change. Written once, by a temporary name and a rename, so
+    /// the launch never reads half of it; an over-long text is refused.
+    pub fn put_probe_spec(&mut self, id: &str, text: &str) -> Result<()> {
+        ensure!(
+            text.len() <= PROBE_SPEC_LIMIT,
+            "a probe spec of {} bytes is longer than {PROBE_SPEC_LIMIT}",
+            text.len()
+        );
+        let control = self.slot(id)?.spec.control.clone();
+        let (partial, spec) = (control.join("spec.partial"), control.join(PROBE_SPEC));
+        ensure!(!spec.exists(), "launch {id} already has its probe spec");
+        std::fs::write(&partial, text).with_context(|| format!("write {}", partial.display()))?;
+        std::fs::rename(&partial, &spec).with_context(|| format!("rename to {}", spec.display()))
     }
 
     /// Ends every process of the launch's current start and closes its job;

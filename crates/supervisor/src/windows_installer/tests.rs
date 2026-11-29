@@ -82,7 +82,7 @@ fn a_clean_host_gets_the_whole_plan_in_order() {
     let desired = desired();
     let planned = actions(&FakeHost::clean(), &desired);
     let directories = desired.directories.len();
-    assert_eq!(directories, 12);
+    assert_eq!(directories, 14);
     for (spec, action) in desired.directories.iter().zip(&planned) {
         assert_eq!(
             *action,

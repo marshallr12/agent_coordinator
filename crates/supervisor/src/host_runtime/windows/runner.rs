@@ -88,6 +88,9 @@ pub enum Request {
     Observe { launch: String, wait_ms: u64 },
     /// Put the stop marker in the launch's control directory.
     RequestStop { launch: String },
+    /// Give a prepared probe launch the targets it attacks, once, as the
+    /// spec file in its control directory.
+    PutProbeSpec { launch: String, text: String },
     /// End every process of the launch.
     Terminate { launch: String },
     /// Watch a process the launch reported, if it is in the launch's job.
@@ -126,7 +129,10 @@ impl Request {
     /// named, so a new one cannot be added without deciding which it is.
     pub fn kind(&self) -> Kind {
         match self {
-            Self::Prepare { .. } | Self::HoldFile { .. } | Self::Start { .. } => Kind::Begins,
+            Self::Prepare { .. }
+            | Self::HoldFile { .. }
+            | Self::Start { .. }
+            | Self::PutProbeSpec { .. } => Kind::Begins,
             Self::Identity
             | Self::Observe { .. }
             | Self::RequestStop { .. }
@@ -337,6 +343,10 @@ impl Runner {
                 Ok(json!({}))
             }
             Request::Terminate { launch } => self.terminate(&launch),
+            Request::PutProbeSpec { launch, text } => {
+                self.launcher.put_probe_spec(&launch, &text)?;
+                Ok(json!({}))
+            }
             Request::Watch { launch, pid } => {
                 let member = self.launcher.watch(&launch, pid)?;
                 Ok(json!({ "alive_in_job": member }))
@@ -937,6 +947,20 @@ mod tests {
             panic!("not a prepare request");
         };
         role
+    }
+
+    #[test]
+    fn a_probe_spec_is_a_request_that_begins_work_and_names_its_launch_and_text() {
+        let request = json!({"op": "put_probe_spec", "launch": "l1", "text": "launch=a\n"});
+        let parsed: Request = serde_json::from_value(request).unwrap();
+        assert_eq!(parsed.kind(), Kind::Begins, "an ending runner refuses it");
+        let Request::PutProbeSpec { launch, text } = parsed else {
+            panic!("not a probe spec request");
+        };
+        assert_eq!((launch.as_str(), text.as_str()), ("l1", "launch=a\n"));
+        let named = json!({"op": "put_probe_spec", "launch": "l1", "text": "", "name": "go"});
+        let refused = serde_json::from_value::<Request>(named);
+        assert!(refused.is_err(), "the file's name is not the caller's");
     }
 
     #[test]

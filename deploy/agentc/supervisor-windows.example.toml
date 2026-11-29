@@ -144,6 +144,29 @@
 # Every claim, renewal, checkpoint, release and launch event.
 # ledger = 'C:\ProgramData\agentc\supervisor\ledger.jsonl'
 
+# The role probe of step 8b: run once, instead of taking work, through both
+# runners. Two implementer launches and one reviewer launch run the probe
+# fixture's `peers` mode at once and attack each other and the role
+# canaries; the judged rows are written to `evidence`. Never enabled
+# together with the stand-in or a coordinator; needs reviewer_runner_sid.
+[windows_supervisor.probe]
+# enabled = false
+# The fixture program, before the mode's own arguments. No default;
+# required when enabled.
+# fixture = []
+# Existing directories each runner's account can create launch directories in.
+# implementer_launch_root = 'C:\ProgramData\agentc\runner-implementer\probe-launches'
+# reviewer_launch_root = 'C:\ProgramData\agentc\runner-reviewer\probe-launches'
+# The round's evidence. While this file exists the round is not run again.
+# evidence = 'C:\ProgramData\agentc\supervisor\probe-evidence.json'
+# How long each launch has to be ready, and then to report its rows.
+# ready_seconds = 120
+# result_seconds = 240
+# The role canaries the owner planted, each as a table with label, role
+# ("implementer" or "reviewer"), kind ("shared_file", "shared_key" or
+# "credential") and path.
+# canaries = []
+
 # The egress broker (`... windows-service --role egress`). It forwards a
 # launch's CONNECT requests to the hosts the Linux proxy allows
 # (egress_allow and egress_allow_extra) on public addresses only. It refuses

@@ -140,6 +140,12 @@ impl Layout {
     pub fn stand_in_launches(&self) -> String {
         format!(r"{}\stand-in-launches", self.role_state(Role::Runner))
     }
+
+    /// Where the role probe's launches of the runner `role` are made: below
+    /// that runner's own state directory, which only it may modify.
+    pub fn probe_launches(&self, role: Role) -> String {
+        format!(r"{}\probe-launches", self.role_state(role))
+    }
 }
 
 /// Refuses `path` unless it is a drive path with plain components.
@@ -602,6 +608,13 @@ pub(super) fn directory(path: String, extra: &[(&str, u32)], owners: &[&str]) ->
     }
 }
 
+/// A runner's probe launch root at `path`: the runner `sid` owns it and may
+/// modify it, so it can make launch directories there with their own
+/// access lists.
+fn probe_root(path: String, sid: &str) -> DirectorySpec {
+    directory(path, &[(sid, MODIFY)], &[sid])
+}
+
 /// Every directory of the host, parents first. Each runner and the
 /// supervisor may modify their own trees; a broker has full control of its
 /// own directory, which it needs to set that directory's access list again
@@ -620,7 +633,9 @@ fn directories(layout: &Layout, inputs: &Inputs, sids: &Sids) -> Vec<DirectorySp
         directory(layout.installer_dir(), &[], &[]),
         owned(Role::Runner.suffix(), runner, MODIFY),
         directory(layout.stand_in_launches(), &[(runner, MODIFY)], &[runner]),
+        probe_root(layout.probe_launches(Role::Runner), runner),
         owned(Role::ReviewerRunner.suffix(), reviewer, MODIFY),
+        probe_root(layout.probe_launches(Role::ReviewerRunner), reviewer),
         owned("supervisor", supervisor, MODIFY),
         owned("stand-in", supervisor, MODIFY),
         owned(r"stand-in\queue", supervisor, MODIFY),

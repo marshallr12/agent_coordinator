@@ -25,6 +25,7 @@ pub const HKEY_USERS: Handle = 0x8000_0003_u32 as i32 as isize as Handle;
 unsafe extern "system" {
     pub fn GetCurrentProcess() -> Handle;
     pub fn GetCurrentThreadId() -> u32;
+    pub fn ProcessIdToSessionId(pid: u32, session: *mut u32) -> Bool;
     pub fn OpenProcess(access: u32, inherit: Bool, pid: u32) -> Handle;
     pub fn CloseHandle(handle: Handle) -> Bool;
     pub fn IsProcessInJob(process: Handle, job: Handle, result: *mut Bool) -> Bool;
