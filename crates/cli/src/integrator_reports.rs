@@ -209,6 +209,24 @@ mod tests {
         assert_eq!(lines[3], "Next before: r1");
     }
 
+    /// A result that changes a roster workflow file is a `fix_target` report
+    /// whose verdict and reason, not a privilege decision, tell the reader to
+    /// ship it outside the integrator.
+    #[test]
+    fn a_roster_workflow_report_reads_apart_from_a_privilege_gate() {
+        let page = json!({"data":{"next_before":null,"items":[
+            {"id":"r3","kind":"fix_target","task_id":"t2","requires_human":true,
+             "created_at":"2026-11-29T10:00:00.000Z","resolved_at":null,"decision":null,
+             "details":{"verdict":"roster_workflow_changed","roster_workflows":[".github/workflows/ci.yml"],
+                "reason":"land it outside the integrator with scripts/ship.py"}}]}});
+        let lines = table_lines(&page);
+        assert_eq!(
+            lines[1],
+            "r3\tfix_target\tt2\ttrue\t2026-11-29T10:00:00.000Z\topen\t\
+             roster_workflow_changed: land it outside the integrator with scripts/ship.py"
+        );
+    }
+
     #[test]
     fn a_resolved_report_shows_how_it_was_resolved() {
         let report =

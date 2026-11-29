@@ -1453,7 +1453,11 @@ shape that `--json` prints.
 bound project: the findings (`fix_target`, `flaky`, `privilege_gate`,
 `target_rewritten`, `ruleset_missing`, `unreviewed_landing`) that explain why a
 subject waits, such as a failing target. Any authenticated reader may use it. It
-is read-only: a human resolves a report in the manager.
+is read-only: a human resolves a report in the manager. The last column shows the
+recorded verdict and reason: a `fix_target` row with verdict
+`roster_workflow_changed` is a result that changes a required check's own
+workflow file, which has no allow or deny and must ship outside the integrator
+(see the [operator guide](operator-guide.md#a-change-to-a-required-checks-own-workflow-file)).
 
 ```sh
 agent-coordinator integrator-reports list
