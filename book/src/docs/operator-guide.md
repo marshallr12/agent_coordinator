@@ -292,16 +292,23 @@ privilege gate.
 
 To land such a change:
 
-1. Ship it from a clean branch with `python3 scripts/ship.py` (see
-   CONTRIBUTING.md), so its required checks run on the exact commit.
-2. Open the task in the dashboard and choose **Reopen for revision**, or have
-   its author run `agent-coordinator revise --reason-code author_withdraw`.
-   `complete-external` refuses a subject still in review or integration
-   (`task_workflow_protected`). A reopened task is claimable again, so first
-   choose **Mark human-delivered** if supervisors would otherwise launch it.
-3. Choose **Complete as delivered externally** (see
-   [Completing a task delivered outside the coordinator](#completing-a-task-delivered-outside-the-coordinator)).
-4. Resolve the report with a note naming the shipped commit.
+1. Ship the candidate commit itself with `python3 scripts/ship.py` from a clean
+   branch at that commit (see CONTRIBUTING.md), so its required checks run on it
+   and `main` fast-forwards to it.
+2. On its next cycle the integrator finds the target already contains the
+   candidate and closes the subject as already contained, with no push; the
+   task becomes done as usual.
+3. Resolve the report with a note naming the shipped commit.
+
+If `main` had moved and you shipped a rebased or otherwise different commit,
+the subject stays blocked. Then choose **Reopen for revision** on the task (or
+have its author run `agent-coordinator revise --reason-code author_withdraw`),
+because `complete-external` refuses a subject still in review or integration
+(`task_workflow_protected`), and choose **Complete as delivered externally**
+(see
+[Completing a task delivered outside the coordinator](#completing-a-task-delivered-outside-the-coordinator)).
+A reopened task is claimable again, so first choose **Mark human-delivered** if
+supervisors would otherwise launch it. Resolve the report afterwards.
 
 ### A failing target must not stall every landing
 

@@ -679,9 +679,11 @@ fn ship_outside_action(id: &str, details: &Value) -> String {
     let files: Vec<&str> = files.filter_map(Value::as_str).collect();
     format!(
         "Integration is blocked: result {} changes the required-check workflow file {}, so \
-         the integrator can never land it. Land the change outside the integrator with \
-         scripts/ship.py, reopen this submission, complete the task as delivered externally, \
-         then resolve integrator report {id}.",
+         the integrator can never land it. Land the candidate commit outside the integrator \
+         with scripts/ship.py: once the target branch contains it the integrator closes this \
+         subject as already contained. If a different commit was shipped, reopen this \
+         submission and complete the task as delivered externally. Then resolve integrator \
+         report {id}.",
         details["r"].as_str().unwrap_or("(unknown revision)"),
         if files.is_empty() {
             "(unnamed)".to_owned()

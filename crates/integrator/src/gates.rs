@@ -149,8 +149,10 @@ fn ship_outside_reason(result: &ResultRecord, changed: &[String], report: &str) 
 /// What a person does with a result that changes a roster workflow file.
 const SHIP_OUTSIDE: &str = "this change edits the workflow file of a required check in \
     the roster, so no run of R can use the roster's workflow blob and the integrator can \
-    never land it; land it outside the integrator with scripts/ship.py, reopen the \
-    submission, then complete the task as delivered externally (complete-external)";
+    never land it; land the candidate commit outside the integrator with \
+    scripts/ship.py, and once the target contains it the integrator closes the subject \
+    as already contained; if a different commit was shipped, reopen the submission and \
+    complete the task as delivered externally (complete-external)";
 
 /// The `fix_target` report for a result that changes roster workflow files,
 /// keyed by the submission alone so repeated cycles (and later results of
