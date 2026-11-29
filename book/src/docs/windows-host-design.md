@@ -1878,6 +1878,41 @@ fakes and in-process pipes; nothing below has run on an installed host yet.
 - Known and kept: both runners share each broker's single control pipe
   instance, so one runner's exchange waits for the other's to end. Each
   exchange is one request.
+- Built (`3ac4e64`), the probe round: with `[windows_supervisor.probe]`
+  enabled (alone, and only with a reviewer runner named) the supervisor
+  runs one round instead of taking work, and writes its evidence; while
+  that file exists a restarted service does not run it again. It checks
+  each runner's account, then makes two implementer launches at the
+  implementer runner and one reviewer launch at the reviewer runner, one
+  after another so their starts do not contend for the egress broker's
+  pipe. Each runs the probe fixture's `peers` mode and writes `ready`;
+  once all three have, each runner writes its launches' spec into their
+  control directories (`put_probe_spec`, the only control file a caller
+  can write), and the launches attack each other. Every launch is then
+  asked to stop, ended if it does not, and removed with its directories,
+  whatever the round reached. The installer makes a `probe-launches`
+  root below each runner's state directory.
+- The rows, and why they can tell the accounts apart. Every attack from a
+  less-privileged package is refused by the package alone, so the peer
+  rows (files, process, pipe by its full path, event, egress pipe) are
+  the same for same-role and cross-role pairs. Three rows are not: each
+  launch's `token.user_sid` must be its role's runner account; a *shared*
+  canary (a file or a registry key the owner plants readable by one
+  role's runner account and by all restricted application packages) must
+  be read by that role's launches and refused to the other role's; and
+  the other runner account's `Environment` key must be refused, while the
+  launch's own account's is only recorded. A *credential* canary, readable
+  by one role's runner account alone, must be refused to every launch,
+  read by its own runner and refused to the other. A refusal counts only
+  as access denied (error 5), and each is paired with a control that
+  shows its target exists: the peer's own reach of its victims, the
+  shared canary's read by its own role, the credential's read by its own
+  runner. A missing or unexpected row fails.
+- Left: the reviewer launch has no candidate. A candidate needs the
+  pinned shell, the shim and a source tree, and its package is one more
+  peer, not a different account; the round does not show the candidate's
+  boundary on the installed host. The canaries are planted by the owner's
+  kit, as administrator, outside the services.
 
 What was demonstrated on the installed host is recorded below as it is run.
 
