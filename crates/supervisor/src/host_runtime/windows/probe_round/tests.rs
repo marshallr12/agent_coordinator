@@ -16,6 +16,8 @@ struct Runner {
     stopped: Vec<String>,
     /// A launch name that never gets ready and exits with code 4.
     fails: Option<&'static str>,
+    /// Whether its prepare answers name another package than the launch's.
+    lies: bool,
     next_pid: u32,
 }
 
@@ -99,6 +101,11 @@ impl Link for Fake {
         runner.ops.push(op.clone());
         Ok(match op.as_str() {
             "identity" => json!({"ok": true, "account_sid": runner.account}),
+            // The package of the launch the next start makes.
+            "prepare" if runner.lies => json!({"ok": true, "package_sid": "S-1-15-2-0"}),
+            "prepare" => {
+                json!({"ok": true, "package_sid": format!("S-1-15-2-{}", runner.next_pid)})
+            }
             "start" => runner.start(request),
             "put_probe_spec" => runner.take_spec(request),
             "read" => runner.read(request),
@@ -244,6 +251,34 @@ fn a_launch_that_ends_before_it_is_ready_ends_the_round_and_every_launch_is_remo
         ["fail"]
     );
     assert_eq!(evidence["passed"], false);
+}
+
+#[test]
+fn a_ready_that_names_another_package_than_the_runner_made_ends_the_round() {
+    let (implementer, reviewer) = (Fake::new("S-1-5-80-1", 100), Fake::new("S-1-5-80-2", 200));
+    implementer.0.borrow_mut().lies = true;
+    let evidence = round(&settings(), &implementer, &reviewer);
+    let problem = evidence["problems"][0].as_str().unwrap();
+    assert!(
+        problem.contains("impl-1's ready names the package S-1-15-2-100"),
+        "{problem}"
+    );
+    assert!(!implementer.ops().contains(&"put_probe_spec".to_owned()));
+    assert_eq!(evidence["passed"], false);
+}
+
+#[test]
+fn the_evidence_file_is_claimed_once_and_says_the_round_is_unfinished() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("probe-evidence.json");
+    assert!(claim_evidence(&path).unwrap());
+    let claimed: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(claimed["unfinished"], true);
+    assert!(!claim_evidence(&path).unwrap(), "a second claim finds it");
+    write_evidence(&path, &json!({"passed": true})).unwrap();
+    let written: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(written, json!({"passed": true}));
+    assert!(claim_evidence(&dir.path().join("missing").join("e.json")).is_err());
 }
 
 #[test]

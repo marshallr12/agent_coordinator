@@ -69,7 +69,9 @@ pub struct Canary {
     pub label: String,
     pub role: Side,
     pub kind: CanaryKind,
-    /// A file's full path, or a registry key's path below `HKEY_USERS`.
+    /// A file's full path, or a registry key's path below `HKEY_USERS`. A
+    /// key is read as its value named `canary`, which must hold at most
+    /// 128 bytes.
     pub path: String,
 }
 

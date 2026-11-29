@@ -204,8 +204,8 @@ have full control of all of them.
 | `C:\Program Files\agentc` | `BUILTIN\Users`: read and execute | `agentc-supervisor.exe`, `supervisor.toml`, `agent-coordinator.exe` (only with a coordinator), and `releases\<sha256>\` with each kept release's binary and configuration |
 | `C:\ProgramData\agentc` | Nobody | The state tree |
 | `...\installer` | Nobody | `manifest.json`, `journal.jsonl`, `releases.json`, and `update.json` while an update is open |
-| `...\runner-implementer`, `...\runner-implementer\stand-in-launches` | The implementer runner: modify | Its launch journal, `service.log`, stand-in launch directories |
-| `...\runner-reviewer` | The reviewer runner: modify | Its launch journal, `service.log` |
+| `...\runner-implementer`, `...\runner-implementer\stand-in-launches`, `...\runner-implementer\probe-launches` | The implementer runner: modify | Its launch journal, `service.log`, stand-in and probe launch directories |
+| `...\runner-reviewer`, `...\runner-reviewer\probe-launches` | The reviewer runner: modify | Its launch journal, `service.log`, probe launch directories |
 | `...\supervisor` | The supervisor: modify | Launch records, `heartbeat.json`, `service.log`, `unsubmitted.json`, and the coordinator loop's `ledger.jsonl` |
 | `...\supervisor\coordinator` | The supervisor: modify | `credentials.toml` (the supervisor: read only), the `binding.toml` the supervisor writes for the CLI, and `state\`, the CLI's session state and mutation journals, which the CLI restricts to the supervisor's account. Only with a coordinator |
 | `...\runner-implementer\fixture-launches` | The implementer runner: modify | Coordinator launch directories |

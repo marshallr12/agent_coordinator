@@ -164,7 +164,8 @@
 # result_seconds = 240
 # The role canaries the owner planted, each as a table with label, role
 # ("implementer" or "reviewer"), kind ("shared_file", "shared_key" or
-# "credential") and path.
+# "credential") and path. A shared_key's path is below HKEY_USERS, and the
+# key's value named "canary" holds at most 128 bytes.
 # canaries = []
 
 # The egress broker (`... windows-service --role egress`). It forwards a

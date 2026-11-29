@@ -62,6 +62,9 @@ struct Planned {
     /// Whether a prepare, and a start, were asked for.
     prepared: bool,
     started: bool,
+    /// The package the runner made, and the root process it started.
+    package_sid: Option<String>,
+    pid: Option<u64>,
 }
 
 impl Planned {
@@ -84,7 +87,29 @@ impl Planned {
             spec,
             prepared: false,
             started: false,
+            package_sid: None,
+            pid: None,
         }
+    }
+
+    /// Refuses a `ready` that names another package or process than the
+    /// runner said it made: the launch's rows would not be its own.
+    fn confirm(&self, ready: &Ready) -> Result<()> {
+        let package = self.package_sid.as_deref();
+        ensure!(
+            package == Some(ready.package_sid.as_str()),
+            "{}'s ready names the package {}, the runner made {package:?}",
+            self.name,
+            ready.package_sid
+        );
+        let pid = self.pid;
+        ensure!(
+            pid == Some(u64::from(ready.pid)),
+            "{}'s ready names the process {}, the runner started {pid:?}",
+            self.name,
+            ready.pid
+        );
+        Ok(())
     }
 
     /// The request `op` about this launch.
@@ -199,7 +224,8 @@ impl<'a, L: Link> Round<'a, L> {
         request["task"] = json!(format!("probe-{}", planned.name));
         planned.prepared = true;
         let link = self.runners.of(planned.side);
-        call(link, request).with_context(|| format!("prepare {}", planned.name))?;
+        let answer = call(link, request).with_context(|| format!("prepare {}", planned.name))?;
+        planned.package_sid = answer["package_sid"].as_str().map(str::to_owned);
         Ok(())
     }
 
@@ -221,7 +247,8 @@ impl<'a, L: Link> Round<'a, L> {
         request["output"] = json!(work.join("output.log"));
         planned.started = true;
         let link = self.runners.of(planned.side);
-        call(link, request).with_context(|| format!("start {}", planned.name))?;
+        let answer = call(link, request).with_context(|| format!("start {}", planned.name))?;
+        planned.pid = answer["pid"].as_u64();
         Ok(())
     }
 
@@ -233,6 +260,7 @@ impl<'a, L: Link> Round<'a, L> {
             let text = self.wait_file(index, "ready", wait)?;
             let planned = &self.planned[index];
             let ready = Ready::parse(&text).with_context(|| format!("{}'s ready", planned.name))?;
+            planned.confirm(&ready)?;
             members.push(Member {
                 name: planned.name.to_owned(),
                 side: planned.side,
@@ -483,11 +511,14 @@ fn lossy(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
-/// Runs the round once from the service, unless its evidence already
-/// exists, and writes the evidence. The service then takes no work.
+/// Runs the round once from the service, unless its evidence file already
+/// exists, and writes the evidence. The file is claimed, saying the round
+/// is unfinished, before anything is asked of a runner, so a round that
+/// crashed or could not write its end is never run a second time. The
+/// service then takes no work.
 pub fn serve(settings: &SupervisorSettings, environment: BTreeMap<String, String>) -> Result<()> {
     let probe = &settings.probe;
-    if probe.evidence.exists() {
+    if !claim_evidence(&probe.evidence)? {
         let shown = probe.evidence.display();
         eprintln!("agentc-supervisor windows-service: probe: {shown} exists; not run again");
         return Ok(());
@@ -508,6 +539,22 @@ pub fn serve(settings: &SupervisorSettings, environment: BTreeMap<String, String
         evidence["passed"]
     );
     Ok(())
+}
+
+/// Creates the evidence file at `path`, saying the round is unfinished;
+/// false when it exists already.
+fn claim_evidence(path: &Path) -> Result<bool> {
+    let mut options = std::fs::OpenOptions::new();
+    let file = match options.write(true).create_new(true).open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => return Ok(false),
+        Err(error) => return Err(error).with_context(|| format!("create {}", path.display())),
+    };
+    let body = json!({"schema": "agentc-role-probe/1", "unfinished": true,
+                      "started_at_ms": crate::shadow::now_ms()});
+    serde_json::to_writer_pretty(&file, &body)?;
+    file.sync_all().context("flush the evidence file")?;
+    Ok(true)
 }
 
 /// Writes `evidence` whole at `path`: under a temporary name, then renamed.
