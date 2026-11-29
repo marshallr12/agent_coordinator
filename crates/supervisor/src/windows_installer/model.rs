@@ -1,4 +1,4 @@
-//! The desired state of an installed host: one binary, four services, a
+//! The desired state of an installed host: one binary, five services, a
 //! state tree with its access lists, a generated configuration, the record
 //! of what the owner asked for and, when there is a push App, its key; and,
 //! when the supervisor takes its work from a coordinator project, the
@@ -124,6 +124,22 @@ impl Layout {
     pub fn service(&self, role: Role) -> String {
         format!("{}-{}", self.prefix, role.suffix())
     }
+
+    /// The name the single runner of phases 4 to 7 had.
+    pub fn retired_runner(&self) -> String {
+        format!("{}-{RETIRED_RUNNER}", self.prefix)
+    }
+
+    /// `role`'s state directory.
+    pub fn role_state(&self, role: Role) -> String {
+        self.state(role.suffix())
+    }
+
+    /// Where the stand-in's launches are made: below the implementer
+    /// runner's state directory, since only implementer launches are.
+    pub fn stand_in_launches(&self) -> String {
+        format!(r"{}\stand-in-launches", self.role_state(Role::Runner))
+    }
 }
 
 /// Refuses `path` unless it is a drive path with plain components.
@@ -147,7 +163,7 @@ fn absolute(path: &str) -> Result<()> {
     Ok(())
 }
 
-/// One of the four services, in the order they start.
+/// One of the five services, in the order they start.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Role {
@@ -155,41 +171,61 @@ pub enum Role {
     Egress,
     /// The publication broker.
     Publication,
-    /// The role runner.
+    /// The runner of implementer launches (`[windows_service]`).
     Runner,
+    /// The runner of reviewer launches (`[windows_reviewer_service]`).
+    ReviewerRunner,
     /// The supervisor.
     Supervisor,
 }
 
 impl Role {
     /// Every role, in start order.
-    pub const ALL: [Role; 4] = [
+    pub const ALL: [Role; 5] = [
         Role::Egress,
         Role::Publication,
         Role::Runner,
+        Role::ReviewerRunner,
         Role::Supervisor,
     ];
 
-    /// The end of the service's name, and its `--role` argument.
+    /// The two runners.
+    pub const RUNNERS: [Role; 2] = [Role::Runner, Role::ReviewerRunner];
+
+    /// The end of the service's name, of its state directory's and, but
+    /// for the implementer runner's, its `--role` argument.
     pub fn suffix(self) -> &'static str {
         match self {
             Role::Egress => "egress",
             Role::Publication => "publication",
-            Role::Runner => "runner",
+            Role::Runner => "runner-implementer",
+            Role::ReviewerRunner => "runner-reviewer",
             Role::Supervisor => "supervisor",
         }
     }
+
+    /// Whether the role is one of the runners.
+    pub fn is_runner(self) -> bool {
+        Self::RUNNERS.contains(&self)
+    }
 }
 
-/// The four services' SIDs.
+/// The suffix of the single runner phases 4 to 7 installed for both roles,
+/// which step 8b replaced with the two runners. Install refuses a host that
+/// still has it, and uninstall removes it.
+pub const RETIRED_RUNNER: &str = "runner";
+
+/// The five services' SIDs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Sids {
     /// The egress broker's.
     pub egress: String,
     /// The publication broker's.
     pub publication: String,
-    /// The runner's.
+    /// The implementer runner's.
     pub runner: String,
+    /// The reviewer runner's.
+    pub reviewer_runner: String,
     /// The supervisor's.
     pub supervisor: String,
 }
@@ -202,6 +238,7 @@ impl Sids {
             egress: sid(Role::Egress),
             publication: sid(Role::Publication),
             runner: sid(Role::Runner),
+            reviewer_runner: sid(Role::ReviewerRunner),
             supervisor: sid(Role::Supervisor),
         }
     }
@@ -212,6 +249,7 @@ impl Sids {
             Role::Egress => &self.egress,
             Role::Publication => &self.publication,
             Role::Runner => &self.runner,
+            Role::ReviewerRunner => &self.reviewer_runner,
             Role::Supervisor => &self.supervisor,
         }
     }
@@ -435,7 +473,7 @@ pub struct Desired {
     pub inputs: Inputs,
     /// Every directory, parents before children.
     pub directories: Vec<DirectorySpec>,
-    /// The four services, in start order.
+    /// The five services, in start order.
     pub services: Vec<ServiceSpec>,
     /// The SHA-256 of the binary being installed, in hex.
     pub binary_sha256: String,
@@ -525,12 +563,15 @@ impl Desired {
 /// How `role`'s service is registered.
 fn service(layout: &Layout, inputs: &Inputs, role: Role) -> ServiceSpec {
     let name = layout.service(role);
-    let depends = (role == Role::Supervisor).then(|| layout.service(Role::Runner));
+    let depends: Vec<String> = match role {
+        Role::Supervisor => Role::RUNNERS.map(|r| layout.service(r)).into(),
+        _ => Vec::new(),
+    };
     ServiceSpec {
         account: format!(r"NT SERVICE\{name}"),
         bin_path: bin_path(layout, role),
         start: inputs.start,
-        dependencies: depends.into_iter().collect(),
+        dependencies: depends,
         recovery: Recovery::bounded(),
         preshutdown_ms: PRESHUTDOWN_MS,
         privileges: REQUIRED_PRIVILEGES.map(String::from).into(),
@@ -544,6 +585,7 @@ fn bin_path(layout: &Layout, role: Role) -> String {
     let (binary, config) = (layout.binary(), layout.config());
     let base = format!(r#""{binary}" --config "{config}" windows-service"#);
     match role {
+        // The implementer runner is the subcommand's default role, `runner`.
         Role::Runner => base,
         other => format!("{base} --role {}", other.suffix()),
     }
@@ -560,7 +602,7 @@ pub(super) fn directory(path: String, extra: &[(&str, u32)], owners: &[&str]) ->
     }
 }
 
-/// Every directory of the host, parents first. The runner and the
+/// Every directory of the host, parents first. Each runner and the
 /// supervisor may modify their own trees; a broker has full control of its
 /// own directory, which it needs to set that directory's access list again
 /// at every start. Users may read the program directory; nothing else is
@@ -569,14 +611,16 @@ pub(super) fn directory(path: String, extra: &[(&str, u32)], owners: &[&str]) ->
 /// only when they are used.
 fn directories(layout: &Layout, inputs: &Inputs, sids: &Sids) -> Vec<DirectorySpec> {
     let (runner, supervisor) = (sids.runner.as_str(), sids.supervisor.as_str());
+    let reviewer = sids.reviewer_runner.as_str();
     let (egress, publication) = (sids.egress.as_str(), sids.publication.as_str());
     let owned = |rest: &str, sid, mask| directory(layout.state(rest), &[(sid, mask)], &[sid]);
     let mut all = vec![
         directory(layout.program_dir.clone(), &[(USERS, READ_EXECUTE)], &[]),
         directory(layout.state_root.clone(), &[], &[]),
         directory(layout.installer_dir(), &[], &[]),
-        owned("runner", runner, MODIFY),
-        owned(r"runner\stand-in-launches", runner, MODIFY),
+        owned(Role::Runner.suffix(), runner, MODIFY),
+        directory(layout.stand_in_launches(), &[(runner, MODIFY)], &[runner]),
+        owned(Role::ReviewerRunner.suffix(), reviewer, MODIFY),
         owned("supervisor", supervisor, MODIFY),
         owned("stand-in", supervisor, MODIFY),
         owned(r"stand-in\queue", supervisor, MODIFY),

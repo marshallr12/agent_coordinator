@@ -1,7 +1,8 @@
-//! `windows-host uninstall` (phase 7, step 7b): stops and deletes the four
-//! services, removes both trees, and removes what Windows kept for the
-//! services' accounts. The coordinator CLI goes with the program directory,
-//! and the coordinator's directory and credential with the state root.
+//! `windows-host uninstall` (phase 7, step 7b): stops and deletes the five
+//! services, and the single runner a host from before step 8b had, removes
+//! both trees, and removes what Windows kept for the services' accounts.
+//! The coordinator CLI goes with the program directory, and the
+//! coordinator's directory and credential with the state root.
 //!
 //! Every step looks at the host as it is, so a second run, or one after a
 //! restart, does only what is left. Nothing is removed through a link and
@@ -11,18 +12,19 @@
 //! holds anything the installer did not make there is refused before
 //! anything changes, so a mistaken `--program-dir` removes nothing.
 //!
-//! The AppContainer profiles the launches made belong to the runner's
-//! account, which made them, and live in its service profile; they go with
+//! The AppContainer profiles the launches made belong to the account of the
+//! runner that made them, and live in its service profile; they go with
 //! that profile. Windows keeps a service account's profile loaded after the
 //! service stopped, often until a restart: such a profile is reported as
-//! pending, and the next run removes it. That run needs no record: the four
+//! pending, and the next run removes it. That run needs no record: the
 //! accounts follow from the service names. WSL is never touched.
 use super::control::{self, RunState, STOP_ORDER, Services};
 use super::coordinator::CLI;
 use super::install::Machine;
-use super::model::{BINARY, CONFIG, Inputs, Layout, Role, Sids};
+use super::model::{BINARY, CONFIG, Inputs, Layout, RETIRED_RUNNER, Role, Sids};
 use super::observed::{PathState, ProfileState};
 use super::plan;
+use super::service_sid::service_sid;
 use anyhow::{Context, Result};
 use serde::Serialize;
 
@@ -31,10 +33,12 @@ use serde::Serialize;
 /// beside its place.
 const PROGRAM_ENTRIES: [&str; 4] = [BINARY, CONFIG, CLI, "releases"];
 /// What the state root may hold: the installer's and each service's
-/// directories, and the key's.
-const STATE_ENTRIES: [&str; 7] = [
+/// directories, the retired single runner's, and the key's.
+const STATE_ENTRIES: [&str; 9] = [
     "installer",
-    "runner",
+    "runner-implementer",
+    "runner-reviewer",
+    RETIRED_RUNNER,
     "supervisor",
     "stand-in",
     "egress",
@@ -53,8 +57,8 @@ pub struct UninstallReport {
     pub pending: Vec<String>,
     /// Paths that could not be removed, with why.
     pub left: Vec<String>,
-    /// The AppContainer profiles the runner's journal names, which go with
-    /// the runner's service profile.
+    /// The AppContainer profiles the runners' journals name, each of which
+    /// goes with the service profile of the runner that made it.
     pub launch_profiles: Vec<String>,
     /// What the owner must do elsewhere.
     pub notes: Vec<String>,
@@ -137,15 +141,27 @@ fn tree_refusal(host: &dyn Machine, root: &str, allowed: &[&str]) -> Result<Vec<
     })
 }
 
-/// The AppContainer profiles the runner's journal names: one entry per
-/// launch, each naming its profile and a reviewer's candidate profile.
+/// The AppContainer profiles the runners' journals name, the retired
+/// single runner's included: one entry per launch, each naming its profile
+/// and a reviewer's candidate profile.
 fn launch_profiles(host: &dyn Machine, layout: &Layout) -> Result<Vec<String>> {
-    let runner = layout.state(Role::Runner.suffix());
-    if !matches!(host.path(&runner)?, PathState::Directory { .. }) {
-        return Ok(Vec::new());
-    }
     let mut names = Vec::new();
-    for entry in host.entries(&runner)? {
+    let runners = Role::RUNNERS.map(|role| layout.role_state(role));
+    for runner in runners.iter().chain([&layout.state(RETIRED_RUNNER)]) {
+        journal_profiles(host, runner, &mut names)?;
+    }
+    names.sort();
+    names.dedup();
+    Ok(names)
+}
+
+/// Adds the profiles the journal in the runner state directory `runner`
+/// names, when it is a directory.
+fn journal_profiles(host: &dyn Machine, runner: &str, names: &mut Vec<String>) -> Result<()> {
+    if !matches!(host.path(runner)?, PathState::Directory { .. }) {
+        return Ok(());
+    }
+    for entry in host.entries(runner)? {
         let Some(text) = entry
             .ends_with(".json")
             .then(|| host.text(&format!(r"{runner}\{entry}")))
@@ -153,12 +169,10 @@ fn launch_profiles(host: &dyn Machine, layout: &Layout) -> Result<Vec<String>> {
             continue;
         };
         if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text?.unwrap_or_default()) {
-            collect_profiles(&value, &mut names);
+            collect_profiles(&value, names);
         }
     }
-    names.sort();
-    names.dedup();
-    Ok(names)
+    Ok(())
 }
 
 /// Every string a `profile` field holds anywhere in `value`.
@@ -216,6 +230,18 @@ fn manifest_inputs(host: &dyn Machine, layout: &Layout) -> Result<Option<Inputs>
         .flatten())
 }
 
+/// Every service name uninstall removes, in stop order: the five, with the
+/// retired single runner after the supervisor that depended on it.
+fn service_names(layout: &Layout) -> Vec<String> {
+    let mut names: Vec<String> = layout
+        .named(&STOP_ORDER)
+        .into_iter()
+        .map(|(_, n)| n)
+        .collect();
+    names.insert(1, layout.retired_runner());
+    names
+}
+
 /// Stops each registered service, the supervisor first, and deletes it.
 fn remove_services(
     host: &mut dyn Machine,
@@ -224,7 +250,7 @@ fn remove_services(
     report: &mut UninstallReport,
 ) -> Result<()> {
     let mut registered = Vec::new();
-    for (_, name) in layout.named(&STOP_ORDER) {
+    for name in service_names(layout) {
         if host.service(&name)?.is_some() {
             registered.push(name);
         }
@@ -290,26 +316,46 @@ fn remove_profiles(
     report: &mut UninstallReport,
 ) -> Result<()> {
     let sids = Sids::of(layout);
-    for (role, name) in layout.named(&Role::ALL) {
-        let sid = sids.get(role);
-        match host.profile(sid)? {
-            ProfileState::Absent => {}
-            ProfileState::Unloaded => {
-                host.delete_profile(sid)?;
-                report
-                    .removed
-                    .push(format!("the profile of NT SERVICE\\{name} ({sid})"));
-            }
-            ProfileState::Loaded => report.pending.push(format!(
-                "Windows keeps the profile of NT SERVICE\\{name} ({sid}) loaded; restart Windows \
-                 and run uninstall again to remove it{}",
-                if role == Role::Runner {
-                    ", with the launches' AppContainer profiles"
-                } else {
-                    ""
-                }
-            )),
+    let mut accounts: Vec<(bool, String, String)> = layout
+        .named(&Role::ALL)
+        .into_iter()
+        .map(|(role, name)| (role.is_runner(), name, sids.get(role).to_owned()))
+        .collect();
+    let retired = layout.retired_runner();
+    accounts.push((true, retired.clone(), service_sid(&retired)));
+    for (runner, name, sid) in accounts {
+        remove_profile(host, runner, &name, &sid, report)?;
+    }
+    Ok(())
+}
+
+/// Removes the profile of the service `name`'s account `sid`, or reports
+/// it pending while Windows keeps it loaded. A `runner`'s profile holds its
+/// launches' AppContainer profiles.
+fn remove_profile(
+    host: &mut dyn Machine,
+    runner: bool,
+    name: &str,
+    sid: &str,
+    report: &mut UninstallReport,
+) -> Result<()> {
+    match host.profile(sid)? {
+        ProfileState::Absent => {}
+        ProfileState::Unloaded => {
+            host.delete_profile(sid)?;
+            report
+                .removed
+                .push(format!("the profile of NT SERVICE\\{name} ({sid})"));
         }
+        ProfileState::Loaded => report.pending.push(format!(
+            "Windows keeps the profile of NT SERVICE\\{name} ({sid}) loaded; restart Windows \
+             and run uninstall again to remove it{}",
+            if runner {
+                ", with the launches' AppContainer profiles"
+            } else {
+                ""
+            }
+        )),
     }
     Ok(())
 }

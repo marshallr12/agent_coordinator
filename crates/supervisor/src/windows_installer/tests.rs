@@ -1,14 +1,15 @@
 //! The installer's model, plan and apply loop against a host in memory.
 //! These run on every platform.
-use super::access::{AccessList, Entry, FULL, Kind};
+use super::access::{ADMINISTRATORS, AccessList, Entry, FULL, Kind, MODIFY, SYSTEM};
 use super::config_text::{self, Settings};
 use super::fake::{FakeHost, other_start};
 use super::install::{install, install_from, observe, status, status_from};
 use super::journal::Journal;
-use super::model::{Desired, Inputs, Layout, Overrides, RecoveryAction, StartType};
-use super::observed::{KeySource, PathState};
+use super::model::{Desired, Inputs, Layout, Overrides, RecoveryAction, Role, StartType};
+use super::observed::{KeySource, PathState, ServiceState};
 use super::plan::{Action, Change, plan};
 use super::release::Releases;
+use crate::service::settings::Serves;
 
 /// A user who is none of the system, administrators or a service.
 const SOMEONE: &str = "S-1-5-21-1-2-3-1001";
@@ -81,7 +82,7 @@ fn a_clean_host_gets_the_whole_plan_in_order() {
     let desired = desired();
     let planned = actions(&FakeHost::clean(), &desired);
     let directories = desired.directories.len();
-    assert_eq!(directories, 11);
+    assert_eq!(directories, 12);
     for (spec, action) in desired.directories.iter().zip(&planned) {
         assert_eq!(
             *action,
@@ -97,7 +98,7 @@ fn a_clean_host_gets_the_whole_plan_in_order() {
     assert!(matches!(files[3], Action::WriteConfig { .. }));
     assert_eq!(files[4], Action::InstallKey);
     let services = &planned[directories + 5..];
-    assert_eq!(services.len(), 16, "{services:?}");
+    assert_eq!(services.len(), 20, "{services:?}");
     for (spec, four) in desired.services.iter().zip(services.chunks(4)) {
         let service = spec.name.clone();
         assert_eq!(
@@ -123,30 +124,37 @@ fn a_clean_host_gets_the_whole_plan_in_order() {
 }
 
 #[test]
-fn the_services_are_the_four_roles_stopped_under_their_own_accounts() {
+fn the_services_are_the_five_roles_stopped_under_their_own_accounts() {
     let desired = desired();
     let names: Vec<&str> = desired.services.iter().map(|s| s.name.as_str()).collect();
     let expected = [
         "agentc-egress",
         "agentc-publication",
-        "agentc-runner",
+        "agentc-runner-implementer",
+        "agentc-runner-reviewer",
         "agentc-supervisor",
     ];
     assert_eq!(names, expected);
-    let runner = desired.service("agentc-runner").unwrap();
+    let runner = desired.service("agentc-runner-implementer").unwrap();
     assert_eq!(
         runner.bin_path,
         r#""C:\Program Files\agentc\agentc-supervisor.exe" --config "C:\Program Files\agentc\supervisor.toml" windows-service"#
     );
-    assert_eq!(runner.account, r"NT SERVICE\agentc-runner");
+    assert_eq!(runner.account, r"NT SERVICE\agentc-runner-implementer");
     assert!(runner.dependencies.is_empty());
+    let reviewer = desired.service("agentc-runner-reviewer").unwrap();
+    assert_eq!(reviewer.account, r"NT SERVICE\agentc-runner-reviewer");
+    assert!(reviewer.dependencies.is_empty());
     let supervisor = desired.service("agentc-supervisor").unwrap();
     assert!(
         supervisor
             .bin_path
             .ends_with("windows-service --role supervisor")
     );
-    assert_eq!(supervisor.dependencies, ["agentc-runner"]);
+    assert_eq!(
+        supervisor.dependencies,
+        ["agentc-runner-implementer", "agentc-runner-reviewer"]
+    );
     for service in &desired.services {
         assert_eq!(service.start, StartType::Demand);
         assert_eq!(service.preshutdown_ms, 120_000);
@@ -345,7 +353,9 @@ fn a_removed_configuration_entry_is_put_back() {
     let kept = |line: &&str| !line.starts_with("client_sid");
     let text: Vec<&str> = host.texts[&path].lines().filter(kept).collect();
     host.texts.insert(path, text.join("\n"));
-    let entries = vec!["windows_service.client_sid".to_owned()];
+    let entries =
+        ["windows_reviewer_service", "windows_service"].map(|t| format!("{t}.client_sid"));
+    let entries = entries.to_vec();
     assert_eq!(actions(&host, &desired), [Action::WriteConfig { entries }]);
 }
 
@@ -387,7 +397,7 @@ fn owner_edited(text: &str) -> String {
 }
 
 #[test]
-fn the_generated_configuration_loads_and_carries_only_what_has_no_default() {
+fn the_generated_configuration_loads_and_carries_only_what_differs_from_its_default() {
     let desired = desired();
     let text = config_text::merged(None, &desired.settings).unwrap();
     let loaded = Settings::parse(&text).unwrap();
@@ -396,19 +406,21 @@ fn the_generated_configuration_loads_and_carries_only_what_has_no_default() {
     let file: toml::Table = text.parse().unwrap();
     let keys =
         |table: &str| -> Vec<String> { file[table].as_table().unwrap().keys().cloned().collect() };
-    assert_eq!(
-        keys("windows_service"),
-        [
-            "client_sid",
-            "egress_broker_sid",
-            "egress_control_pipe",
-            "publication_broker_sid",
-            "publication_control_pipe"
-        ]
-    );
+    let broker_entries = [
+        "client_sid",
+        "egress_broker_sid",
+        "egress_control_pipe",
+        "publication_broker_sid",
+        "publication_control_pipe",
+    ];
+    let mut implementer = broker_entries.to_vec();
+    implementer.extend(["name", "pipe_name", "serves", "state_dir"]);
+    implementer.sort();
+    assert_eq!(keys("windows_service"), implementer);
+    assert_eq!(keys("windows_reviewer_service"), broker_entries);
     assert_eq!(
         keys("windows_supervisor"),
-        ["publication_broker_sid", "runner_sid"]
+        ["publication_broker_sid", "runner_pipe", "runner_sid"]
     );
     assert_eq!(keys("windows_egress"), ["runner_sid"]);
     assert_eq!(
@@ -421,7 +433,7 @@ fn the_generated_configuration_loads_and_carries_only_what_has_no_default() {
             "supervisor_sid"
         ]
     );
-    assert_eq!(file.len(), 4);
+    assert_eq!(file.len(), 5);
 }
 
 #[test]
@@ -429,10 +441,12 @@ fn each_service_is_configured_with_the_others_sids_and_nobody_elses() {
     let settings = desired().settings;
     let sid = super::service_sid::service_sid;
     let (egress, publication) = (sid("agentc-egress"), sid("agentc-publication"));
-    let (runner, supervisor) = (sid("agentc-runner"), sid("agentc-supervisor"));
-    assert_eq!(settings.runner.client_sid, supervisor);
-    assert_eq!(settings.runner.egress_broker_sid, egress);
-    assert_eq!(settings.runner.publication_broker_sid, publication);
+    let (runner, supervisor) = (sid("agentc-runner-implementer"), sid("agentc-supervisor"));
+    for each in [&settings.runner, &settings.reviewer_runner] {
+        assert_eq!(each.client_sid, supervisor);
+        assert_eq!(each.egress_broker_sid, egress);
+        assert_eq!(each.publication_broker_sid, publication);
+    }
     assert_eq!(settings.supervisor.runner_sid, runner);
     assert_eq!(settings.supervisor.publication_broker_sid, publication);
     assert_eq!(settings.egress.runner_sid, runner);
@@ -451,8 +465,13 @@ fn the_stand_in_is_written_only_when_a_fixture_is_given() {
     let text = config_text::merged(None, &with.settings).unwrap();
     let file: toml::Table = text.parse().unwrap();
     let stand_in = file["windows_supervisor"]["stand_in"].as_table().unwrap();
-    assert_eq!(stand_in.len(), 2, "{stand_in:?}");
+    let keys: Vec<&str> = stand_in.keys().map(String::as_str).collect();
+    assert_eq!(keys, ["enabled", "fixture", "launch_root"], "{stand_in:?}");
     assert_eq!(stand_in["enabled"].as_bool(), Some(true));
+    assert_eq!(
+        stand_in["launch_root"].as_str(),
+        Some(r"C:\ProgramData\agentc\runner-implementer\stand-in-launches")
+    );
     let mut host = installed(&with);
     let without = desired();
     let changed = actions(&host, &without);
@@ -477,9 +496,17 @@ fn another_layout_writes_its_names_directories_and_pipes() {
     };
     let desired = Desired::new(layout, inputs(), "ab".repeat(32), None).unwrap();
     let settings = &desired.settings;
-    assert_eq!(settings.runner.name, "agentc-t1-runner");
-    assert_eq!(settings.runner.pipe_name, "agentc-t1-runner");
-    assert_eq!(settings.supervisor.runner_pipe, "agentc-t1-runner");
+    assert_eq!(settings.runner.name, "agentc-t1-runner-implementer");
+    assert_eq!(settings.runner.pipe_name, "agentc-t1-runner-implementer");
+    assert_eq!(
+        settings.supervisor.runner_pipe,
+        "agentc-t1-runner-implementer"
+    );
+    let reviewer = &settings.reviewer_runner;
+    assert_eq!(reviewer.name, "agentc-t1-runner-reviewer");
+    assert_eq!(reviewer.pipe_name, "agentc-t1-runner-reviewer");
+    let reviewer_state = std::path::PathBuf::from(r"D:\test\state\runner-reviewer");
+    assert_eq!(reviewer.state_dir, reviewer_state);
     assert_eq!(
         settings.egress.control_pipe,
         settings.runner.egress_control_pipe
@@ -554,7 +581,8 @@ fn a_directory_someone_else_owns_is_refused_with_nothing_changed() {
     for path in [
         desired.layout.state_root.clone(),
         desired.layout.program_dir.clone(),
-        desired.layout.state("runner"),
+        desired.layout.role_state(Role::Runner),
+        desired.layout.role_state(Role::ReviewerRunner),
     ] {
         let mut host = installed(&desired);
         let PathState::Directory { owner, .. } = host.paths.get_mut(&path).unwrap() else {
@@ -654,12 +682,85 @@ fn another_release_is_never_installed_over_the_installed_one() {
         said[0].contains("is `windows-host update`"),
         "all stopped: {said:?}"
     );
-    host.services.get_mut("agentc-runner").unwrap().process = Some(41);
+    host.services
+        .get_mut("agentc-runner-implementer")
+        .unwrap()
+        .process = Some(41);
     let said = refused(host, &desired);
     assert!(
         said[0].contains("is `windows-host update`"),
         "running: {said:?}"
     );
+}
+
+/// Registers a service under the retired single runner's name,
+/// `agentc-runner`, with the implementer runner's registration otherwise.
+fn with_retired_runner(host: &mut FakeHost, desired: &Desired) {
+    let name = desired.layout.retired_runner();
+    let mut spec = desired
+        .service("agentc-runner-implementer")
+        .unwrap()
+        .clone();
+    spec.account = format!(r"NT SERVICE\{name}");
+    spec.name = name.clone();
+    let state = ServiceState {
+        spec,
+        process: None,
+    };
+    host.services.insert(name, state);
+}
+
+#[test]
+fn a_host_with_the_retired_runner_is_refused_with_nothing_changed() {
+    let desired = desired();
+    for mut host in [FakeHost::clean(), installed(&desired)] {
+        with_retired_runner(&mut host, &desired);
+        let said = refused(host, &desired);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(
+            said[0].starts_with("the service agentc-runner is registered:"),
+            "{said:?}"
+        );
+        assert!(said[0].ends_with("run `windows-host uninstall` first"));
+    }
+}
+
+#[test]
+fn the_reviewer_runner_is_its_own_service_and_owns_its_own_directory() {
+    let desired = desired();
+    let reviewer = desired.service("agentc-runner-reviewer").unwrap();
+    assert_eq!(
+        reviewer.bin_path,
+        r#""C:\Program Files\agentc\agentc-supervisor.exe" --config "C:\Program Files\agentc\supervisor.toml" windows-service --role runner-reviewer"#
+    );
+    let sid = super::service_sid::service_sid("agentc-runner-reviewer");
+    let directory = desired
+        .directory(r"C:\ProgramData\agentc\runner-reviewer")
+        .unwrap();
+    assert_eq!(directory.owners, std::slice::from_ref(&sid));
+    let grants = [
+        (SYSTEM, FULL),
+        (ADMINISTRATORS, FULL),
+        (sid.as_str(), MODIFY),
+    ];
+    assert_eq!(directory.access, AccessList::directory(&grants));
+}
+
+#[test]
+fn each_runner_is_configured_to_serve_its_own_role_on_its_own_pipe() {
+    let settings = &desired().settings;
+    assert_eq!(settings.runner.serves, Serves::Implementer);
+    let reviewer = &settings.reviewer_runner;
+    assert_eq!(reviewer.serves, Serves::Reviewer);
+    assert_eq!(reviewer.pipe_name, "agentc-runner-reviewer");
+    let state = std::path::PathBuf::from(r"C:\ProgramData\agentc\runner-reviewer");
+    assert_eq!(reviewer.state_dir, state);
+    let text = config_text::merged(None, settings).unwrap();
+    let file: toml::Table = text.parse().unwrap();
+    let serves = |table: &str| file[table].get("serves").and_then(toml::Value::as_str);
+    assert_eq!(serves("windows_service"), Some("implementer"));
+    assert_eq!(serves("windows_reviewer_service"), None, "the default");
+    assert_eq!(Settings::parse(&text).unwrap().reviewer_runner, *reviewer);
 }
 
 #[test]
@@ -780,7 +881,8 @@ fn a_stopped_service_is_not_inventoried_and_a_running_one_is_compared() {
         "a stopped service is no finding, and no pass either"
     );
     host.services.get_mut("agentc-egress").unwrap().process = Some(7);
-    host.services.get_mut("agentc-runner").unwrap().process = Some(8);
+    let runner = "agentc-runner-implementer";
+    host.services.get_mut(runner).unwrap().process = Some(8);
     host.services.get_mut("agentc-supervisor").unwrap().process = Some(9);
     let may = ["SeChangeNotifyPrivilege", "SeImpersonatePrivilege"].map(String::from);
     host.tokens.insert(7, may.to_vec());
@@ -791,13 +893,11 @@ fn a_stopped_service_is_not_inventoried_and_a_running_one_is_compared() {
     let by_name = |name: &str| report.tokens.iter().find(|t| t.service == name).unwrap();
     assert_eq!(by_name("agentc-egress").state, "inventoried");
     assert!(by_name("agentc-egress").unexpected.is_empty());
-    assert_eq!(
-        by_name("agentc-runner").unexpected,
-        ["SeCreateGlobalPrivilege"]
-    );
-    assert_eq!(by_name("agentc-runner").missing, ["SeImpersonatePrivilege"]);
+    assert_eq!(by_name(runner).unexpected, ["SeCreateGlobalPrivilege"]);
+    assert_eq!(by_name(runner).missing, ["SeImpersonatePrivilege"]);
     assert_eq!(by_name("agentc-supervisor").state, "not_inventoried");
     assert_eq!(by_name("agentc-publication").state, "stopped");
+    assert_eq!(by_name("agentc-runner-reviewer").state, "stopped");
 }
 
 #[test]
@@ -965,7 +1065,7 @@ fn an_argument_changes_only_what_it_names() {
     )
     .unwrap();
     let done: Vec<&Action> = report.applied.iter().map(|c| &c.action).collect();
-    assert_eq!(done.len(), 5, "{done:?}");
+    assert_eq!(done.len(), 6, "{done:?}");
     assert_eq!(*done[0], Action::WriteManifest);
     assert!(
         done[1..]

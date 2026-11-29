@@ -4,9 +4,10 @@ use super::control::RunState;
 use super::fake::{FakeHost, FakeServices};
 use super::install::install;
 use super::journal::Journal;
-use super::model::{Desired, Inputs, Layout, Role, Sids};
+use super::model::{Desired, Inputs, Layout, RETIRED_RUNNER, Role, Sids};
 use super::observed::{PathState, ProfileState};
 use super::release::{Release, Releases};
+use super::service_sid::service_sid;
 use super::uninstall::uninstall;
 use super::update::{self, Record, Request, Run, Stage, advance, rollback, save, update};
 
@@ -48,7 +49,7 @@ fn model(sha256: &str) -> Desired {
     desired
 }
 
-/// A host with the old release installed and its four services running,
+/// A host with the old release installed and every service running,
 /// and the configuration's remote changed by hand, so the old and the new
 /// release's configurations differ.
 fn installed() -> (FakeHost, FakeServices) {
@@ -117,7 +118,7 @@ fn releases(host: &FakeHost) -> Releases {
 }
 
 /// Fails unless `release`'s binary and configuration are in place, nothing
-/// is open, and the four services run.
+/// is open, and every service runs.
 fn fully(host: &FakeHost, services: &FakeServices, release: &Release, config: &str) {
     let layout = Layout::default();
     assert_eq!(host.digests[&layout.binary()], release.sha256, "binary");
@@ -126,7 +127,7 @@ fn fully(host: &FakeHost, services: &FakeServices, release: &Release, config: &s
         !host.texts.contains_key(&layout.update_record()),
         "an open record"
     );
-    assert_eq!(services.running().len(), 4, "{:?}", services.states);
+    assert_eq!(services.running().len(), 5, "{:?}", services.states);
     assert_eq!(releases(host).current.as_ref(), Some(release));
 }
 
@@ -154,12 +155,14 @@ fn an_update_keeps_the_old_release_stops_switches_and_starts_in_order() {
         order,
         [
             "stop agentc-supervisor",
-            "stop agentc-runner",
+            "stop agentc-runner-implementer",
+            "stop agentc-runner-reviewer",
             "stop agentc-egress",
             "stop agentc-publication",
             "start agentc-egress",
             "start agentc-publication",
-            "start agentc-runner",
+            "start agentc-runner-implementer",
+            "start agentc-runner-reviewer",
             "start agentc-supervisor",
         ]
     );
@@ -360,25 +363,23 @@ fn an_undo_killed_in_either_window_of_any_stage_ends_with_the_old_release_runnin
 
 #[test]
 fn a_runner_that_stops_with_launches_unconfirmed_stops_the_update_before_the_switch() {
-    let (mut host, mut services) = installed();
-    let before = host.texts[&Layout::default().config()].clone();
-    services.unclean = vec!["agentc-runner".into()];
-    let report = run_update(&mut host, &mut services, &request());
-    assert_eq!(report.outcome, "reverted", "{report:?}");
-    assert!(
-        report
-            .reason
-            .as_deref()
-            .unwrap()
-            .contains("a launch may still run"),
-        "{report:?}"
-    );
-    assert!(!report.stages.contains(&Stage::Switched), "{report:?}");
-    fully(&host, &services, &old(), &before);
-    assert!(
-        !releases(&host).rejected(&new().sha256),
-        "it was never put in place"
-    );
+    for runner in Role::RUNNERS.map(|r| Layout::default().service(r)) {
+        let (mut host, mut services) = installed();
+        let before = host.texts[&Layout::default().config()].clone();
+        services.unclean = vec![runner.clone()];
+        let report = run_update(&mut host, &mut services, &request());
+        assert_eq!(report.outcome, "reverted", "{runner}: {report:?}");
+        let reason = report.reason.as_deref().unwrap();
+        let stopped = format!("{runner} stopped with exit code 1066");
+        assert!(reason.contains(&stopped), "{report:?}");
+        assert!(reason.contains("a launch may still run"), "{report:?}");
+        assert!(!report.stages.contains(&Stage::Switched), "{report:?}");
+        fully(&host, &services, &old(), &before);
+        assert!(
+            !releases(&host).rejected(&new().sha256),
+            "it was never put in place"
+        );
+    }
 }
 
 #[test]
@@ -398,7 +399,7 @@ fn services_that_did_not_run_are_checked_and_stopped_again() {
             .iter()
             .filter(|c| c.starts_with("start"))
             .count()
-            == 4
+            == 5
     );
     assert!(services.running().is_empty(), "{:?}", services.states);
 }
@@ -516,11 +517,91 @@ fn an_update_to_the_installed_release_changes_nothing() {
     assert!(services.calls.is_empty());
 }
 
-/// A host whose runner journal names two launch profiles.
+/// A host whose implementer runner's journal names two launch profiles.
 fn with_launches(host: &mut FakeHost) {
-    let journal = Layout::default().state(r"runner\launch-1.json");
-    let entry = r#"{"stage":"ended","profile":"agentc.standin.1","candidate":{"profile":"agentc.candidate.1"}}"#;
-    host.texts.insert(journal, entry.into());
+    let candidate = Some("agentc.candidate.1");
+    journal_launch(host, "runner-implementer", "agentc.standin.1", candidate);
+}
+
+/// Journals one ended launch with the AppContainer profile `profile`, and
+/// a reviewer's `candidate` profile if any, in the runner state directory
+/// `dir` below the state root.
+fn journal_launch(host: &mut FakeHost, dir: &str, profile: &str, candidate: Option<&str>) {
+    let journal = Layout::default().state(&format!(r"{dir}\launch-1.json"));
+    let mut entry = serde_json::json!({"stage": "ended", "profile": profile});
+    if let Some(candidate) = candidate {
+        entry["candidate"] = serde_json::json!({ "profile": candidate });
+    }
+    host.texts.insert(journal, entry.to_string());
+}
+
+/// Registers the retired single runner, `agentc-runner`, under its own
+/// account, running, and gives it its state directory.
+fn with_retired_runner(host: &mut FakeHost, services: &mut FakeServices) {
+    let layout = Layout::default();
+    let (name, implementer) = (layout.retired_runner(), layout.service(Role::Runner));
+    let mut state = host.services[&implementer].clone();
+    state.spec.name = name.clone();
+    state.spec.account = format!(r"NT SERVICE\{name}");
+    host.services.insert(name.clone(), state);
+    services.states.insert(name, RunState::Running);
+    let directory = host.paths[&layout.role_state(Role::Runner)].clone();
+    host.paths.insert(layout.state(RETIRED_RUNNER), directory);
+}
+
+#[test]
+fn uninstall_stops_and_deletes_the_retired_runner_and_removes_its_profile() {
+    let (mut host, mut services) = installed();
+    with_retired_runner(&mut host, &mut services);
+    let retired = Layout::default().retired_runner();
+    let sid = service_sid(&retired);
+    host.profiles.insert(sid.clone(), ProfileState::Loaded);
+    let report = uninstall(&mut host, &mut services, &Layout::default(), SOURCE).unwrap();
+    assert!(
+        report.refusals.is_empty() && host.services.is_empty(),
+        "{report:?}"
+    );
+    let stops = [
+        "supervisor",
+        "runner",
+        "runner-implementer",
+        "runner-reviewer",
+    ];
+    let stops = stops.map(|s| format!("stop agentc-{s}"));
+    assert_eq!(services.calls[..4], stops, "{:?}", services.calls);
+    assert!(report.removed.contains(&format!("service {retired}")));
+    assert_eq!(report.pending.len(), 1, "{report:?}");
+    assert!(report.pending[0].contains(&format!(r"NT SERVICE\{retired} ({sid})")));
+    assert!(report.pending[0].ends_with("with the launches' AppContainer profiles"));
+    host.profiles.insert(sid.clone(), ProfileState::Unloaded);
+    let again = uninstall(&mut host, &mut services, &Layout::default(), SOURCE).unwrap();
+    let profile = format!(r"the profile of NT SERVICE\{retired} ({sid})");
+    assert_eq!(again.removed, [profile], "{again:?}");
+    assert_eq!(host.profiles.get(&sid), None, "deleted");
+}
+
+#[test]
+fn uninstall_lists_the_launch_profiles_every_runners_journal_names() {
+    let (mut host, mut services) = installed();
+    with_retired_runner(&mut host, &mut services);
+    let candidate = Some("agentc.candidate.1");
+    journal_launch(
+        &mut host,
+        "runner-implementer",
+        "agentc.implementer.1",
+        None,
+    );
+    journal_launch(&mut host, "runner-reviewer", "agentc.reviewer.1", candidate);
+    journal_launch(&mut host, RETIRED_RUNNER, "agentc.retired.1", None);
+    let report = uninstall(&mut host, &mut services, &Layout::default(), SOURCE).unwrap();
+    assert!(report.refusals.is_empty(), "{report:?}");
+    let listed = [
+        "agentc.candidate.1",
+        "agentc.implementer.1",
+        "agentc.retired.1",
+        "agentc.reviewer.1",
+    ];
+    assert_eq!(report.launch_profiles, listed);
 }
 
 /// Every path of the two trees the fake host still holds.
@@ -581,13 +662,13 @@ fn uninstall_stops_each_running_service_before_deleting_it() {
         .iter()
         .filter(|c| c.starts_with("stop"))
         .count();
-    assert_eq!(stops, 4, "{:?}", services.calls);
+    assert_eq!(stops, 5, "{:?}", services.calls);
 }
 
 #[test]
 fn a_link_in_a_tree_is_removed_and_what_it_points_to_is_kept() {
     let (mut host, mut services) = installed();
-    let link = Layout::default().state(r"runner\planted");
+    let link = Layout::default().state(r"runner-implementer\planted");
     host.paths.insert(link.clone(), PathState::Link);
     host.texts
         .insert(r"C:\Users\owner\keep.txt".into(), "kept".into());

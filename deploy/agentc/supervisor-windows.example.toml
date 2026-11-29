@@ -1,5 +1,6 @@
-# agentc-supervisor configuration for the Windows services: the role runner
-# (`agentc-supervisor --config <this file> windows-service`), the supervisor
+# agentc-supervisor configuration for the Windows services: the role runners
+# (`agentc-supervisor --config <this file> windows-service`, and
+# `... windows-service --role runner-reviewer`), the supervisor
 # (`... windows-service --role supervisor`) and the egress and publication
 # brokers (`--role egress`, `--role publication`). Every entry has
 # an in-code default; the commented lines show those defaults. A service is
@@ -53,6 +54,29 @@
 # The publication broker's account, as SID text. Required with
 # publication_control_pipe.
 # publication_broker_sid = ""
+# Which launches this runner prepares: "any", "implementer" or "reviewer".
+# An installed host runs this runner for implementers and the one below for
+# reviewers; "any" is a single runner for both, as in development.
+# serves = "any"
+
+[windows_reviewer_service]
+# The reviewer runner (`... windows-service --role runner-reviewer`). It has
+# every entry [windows_service] has, and an entry left out here takes the
+# default shown, not the one above.
+# name = "agentc-runner-reviewer"
+# state_dir = 'C:\ProgramData\agentc\runner-reviewer'
+# pipe_name = "agentc-runner-reviewer"
+# client_sid = ""
+# stop_grace_seconds = 30
+# preshutdown_grace_seconds = 60
+# preshutdown_timeout_seconds = 120
+# terminate_patience_seconds = 20
+# status_interval_seconds = 3
+# egress_control_pipe = ""
+# egress_broker_sid = ""
+# publication_control_pipe = ""
+# publication_broker_sid = ""
+# serves = "reviewer"
 
 [windows_supervisor]
 # The service's name in the Service Control Manager.

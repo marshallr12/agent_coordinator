@@ -22,6 +22,7 @@ use crate::candidate::capability::Runner as Readiness;
 use crate::host_runtime::Recovery;
 use crate::service::drain::Fleet;
 use crate::service::lifecycle::{Kind, Refused};
+use crate::service::settings::Serves;
 use crate::service::startup::{Judged, Ledger, Verdict};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
@@ -32,6 +33,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use windows_sys::Win32::Security::Isolation::DeleteAppContainerProfile;
+
+/// The name a launch role has in settings and messages.
+fn role_name(role: Role) -> &'static str {
+    match role {
+        Role::Implementer => "implementer",
+        Role::Reviewer => "reviewer",
+    }
+}
 
 /// One request to the runner.
 #[derive(Debug, Deserialize)]
@@ -196,6 +205,8 @@ pub struct Runner {
     /// The publication broker every implementer launch must be admitted
     /// by, if any, and the launches it admitted.
     publication: Admissions,
+    /// The launches this runner prepares, by role.
+    serves: Serves,
 }
 
 /// A reviewer launch's candidate and the threads that serve its pipe.
@@ -230,7 +241,15 @@ impl Runner {
             candidates: BTreeMap::new(),
             egress: Admissions::default(),
             publication: Admissions::default(),
+            serves: Serves::Any,
         })
+    }
+
+    /// This runner, preparing only the launches `serves` admits; a new
+    /// runner prepares every launch.
+    pub fn serving(mut self, serves: Serves) -> Self {
+        self.serves = serves;
+        self
     }
 
     /// This runner, having every launch admitted by the egress broker
@@ -367,6 +386,13 @@ impl Runner {
         purpose: Purpose,
         candidate: Option<CandidateSpec>,
     ) -> Result<Value> {
+        let role = purpose.role.map(role_name);
+        ensure!(
+            self.serves.admits(role),
+            "this runner serves {:?} launches, and launch {launch} has {}",
+            self.serves,
+            role.map_or("no role".to_owned(), |r| format!("the role {r}")),
+        );
         ensure!(
             self.journal.load(launch).is_none(),
             "launch {launch} is already journaled; recover it instead of preparing it again"
@@ -949,6 +975,22 @@ mod tests {
         let too_many = vec!["ab".repeat(32); MAX_KNOWN_DIGESTS + 1];
         let refused = runner.handle(prepare(json!({ "known_digests": too_many })));
         assert!(refused.is_err(), "more digests than a grant may carry");
+        assert_eq!(runner.journal.load("l1"), None, "nothing was journaled");
+    }
+
+    #[test]
+    fn a_role_runner_refuses_the_other_role_before_anything_is_made() {
+        let state = tempfile::tempdir().unwrap();
+        let mut runner = Runner::new(state.path())
+            .unwrap()
+            .serving(Serves::Implementer);
+        for extra in [json!({"role": "reviewer"}), json!({})] {
+            let refused = format!("{:#}", runner.handle(prepare(extra)).unwrap_err());
+            assert!(
+                refused.contains("this runner serves Implementer"),
+                "{refused}"
+            );
+        }
         assert_eq!(runner.journal.load("l1"), None, "nothing was journaled");
     }
 

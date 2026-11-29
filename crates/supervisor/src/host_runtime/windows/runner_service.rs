@@ -83,6 +83,7 @@ fn open(
     let pipe = Pipe::create(&settings.pipe_name, runner_sid, &settings.client_sid, wake)
         .context("the pipe is not served")?;
     let mut runner = Runner::new(&settings.state_dir)?
+        .serving(settings.serves)
         .with_egress(egress_route(settings)?)
         .with_publication(publication_route(settings)?);
     let settled = startup::settle(&mut runner)?;

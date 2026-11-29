@@ -11,7 +11,7 @@
 //! inherits, and known by its SHA-256, which the manifest records.
 use super::access::{ADMINISTRATORS, AccessList, FULL, MODIFY, READ, SYSTEM};
 use super::install::Host;
-use super::model::{DirectorySpec, Inputs, KeySpec, Layout, Sids, directory};
+use super::model::{DirectorySpec, Inputs, KeySpec, Layout, Role, Sids, directory};
 use super::plan::Refusal;
 use anyhow::{Result, ensure};
 
@@ -35,9 +35,10 @@ impl Layout {
         self.program(CLI)
     }
 
-    /// The directory the runner makes each coordinator launch's own in.
+    /// The directory the implementer runner makes each coordinator launch's
+    /// own in: the loop makes only implementer launches so far.
     pub fn coordinator_launch_root(&self) -> String {
-        self.state(r"runner\fixture-launches")
+        format!(r"{}\fixture-launches", self.role_state(Role::Runner))
     }
 }
 

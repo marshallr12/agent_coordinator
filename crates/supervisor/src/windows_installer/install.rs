@@ -142,6 +142,9 @@ pub fn observe(host: &dyn Host, desired: &Desired) -> Result<Observed> {
         let state = host.service(&service.name)?;
         seen.services.insert(service.name.clone(), state);
     }
+    let retired = desired.layout.retired_runner();
+    seen.services
+        .insert(retired.clone(), host.service(&retired)?);
     Ok(seen)
 }
 

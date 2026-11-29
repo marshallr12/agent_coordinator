@@ -61,6 +61,11 @@ pub struct Config {
     /// The Windows role runner when it runs as a service. Read only by the
     /// hidden `windows-service` subcommand.
     pub windows_service: crate::service::settings::ServiceSettings,
+    /// The Windows reviewer runner when it runs as a service. Read only by
+    /// the hidden `windows-service --role runner-reviewer` subcommand; an
+    /// entry it leaves out takes the reviewer runner's default.
+    #[serde(deserialize_with = "crate::service::settings::reviewer_table")]
+    pub windows_reviewer_service: crate::service::settings::ServiceSettings,
     /// The Windows supervisor when it runs as a service. Read only by the
     /// hidden `windows-service --role supervisor` subcommand.
     pub windows_supervisor: crate::service::supervisor::SupervisorSettings,
@@ -148,6 +153,7 @@ impl Default for Config {
             health: crate::run_loop::health::HealthConfig::default(),
             setup: BTreeMap::new(),
             windows_service: crate::service::settings::ServiceSettings::default(),
+            windows_reviewer_service: crate::service::settings::ServiceSettings::reviewer(),
             windows_supervisor: crate::service::supervisor::SupervisorSettings::default(),
             windows_egress: crate::service::broker_settings::EgressSettings::default(),
             windows_publication: crate::service::broker_settings::PublicationSettings::default(),
@@ -275,6 +281,7 @@ mod tests {
             table.len() - tables + inner
         };
         let expected = settings(toml::Table::try_from(&defaults.windows_service).unwrap())
+            + settings(toml::Table::try_from(&defaults.windows_reviewer_service).unwrap())
             + settings(toml::Table::try_from(&defaults.windows_supervisor).unwrap())
             + settings(toml::Table::try_from(&defaults.windows_egress).unwrap())
             + settings(toml::Table::try_from(&defaults.windows_publication).unwrap());

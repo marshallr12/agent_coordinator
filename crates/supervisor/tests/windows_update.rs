@@ -5,20 +5,20 @@
 //! temporary tree, with the role runner in this test process in place of
 //! the runner service: its stop goes through the runner's own lifecycle and
 //! drain, and its start through the runner's own start-up settling, exactly
-//! as the service runs them. The other three services are stand-ins that
+//! as the service runs them. The other four services are stand-ins that
 //! write their start lines. Nothing is registered.
 //!
 //! The uninstall test runs the built binary on a temporary tree with a
 //! service prefix nothing uses: no service exists, so none is stopped or
 //! deleted.
 //!
-//! One test **registers, starts, stops and deletes four services**: it
+//! One test **registers, starts, stops and deletes five services**: it
 //! installs a throwaway host, updates it to a second build, rolls it back
 //! and uninstalls it, all through the built binary. It is ignored and also
 //! refuses to run unless `AGENTC_INSTALLER_STARTS_SERVICES=1` is set: a
 //! machine's owner must ask for it. Its host has a random service prefix
 //! and lives in `C:\agentc-t<id>`, beside any real host. Windows keeps the
-//! four service accounts' profiles until a restart; the test prints how to
+//! five service accounts' profiles until a restart; the test prints how to
 //! remove them then. All of these need an elevated session.
 #![cfg(windows)]
 
@@ -47,7 +47,7 @@ use std::time::{Duration, Instant};
 /// A remote for the configuration; nothing ever contacts it.
 const REMOTE: &str = "https://github.com/example/project.git";
 
-/// The real files of this machine, with the four services' registrations
+/// The real files of this machine, with the five services' registrations
 /// answered from the model: nothing is registered.
 struct Files {
     inner: WindowsHost,
@@ -144,7 +144,7 @@ struct Live {
     stopping: Option<Instant>,
 }
 
-/// The four services: the runner in this process and three stand-ins.
+/// The five services: the implementer runner in this process and four stand-ins.
 struct InProcess {
     layout: Layout,
     runner: Option<Live>,
@@ -187,7 +187,7 @@ impl InProcess {
     fn log_start(&self, role: Role) {
         use std::io::Write;
         let path = self.layout.log(role);
-        let time = if role == Role::Runner {
+        let time = if role.is_runner() {
             "2026-11-24T04:00:00Z "
         } else {
             ""
@@ -203,7 +203,7 @@ impl InProcess {
     /// Starts the runner over its state directory: start-up settling first,
     /// then the start line, as `runner_service` does.
     fn start_runner(&mut self) -> anyhow::Result<()> {
-        let mut runner = Runner::new(Path::new(&self.layout.state("runner")))?;
+        let mut runner = Runner::new(Path::new(&self.layout.role_state(Role::Runner)))?;
         self.settled.push(startup::settle(&mut runner)?);
         self.log_start(Role::Runner);
         let life = Lifecycle::new(Monotonic::new(), limits());
@@ -441,7 +441,7 @@ fn an_update_drains_the_runner_switches_and_settles_its_journal_on_the_new_binar
     let mut tree = Tree::new();
     let desired = model(&tree);
     lay_out(&mut tree, &desired);
-    let runner_state = PathBuf::from(tree.layout.state("runner"));
+    let runner_state = PathBuf::from(tree.layout.role_state(Role::Runner));
     let mut services = InProcess::new(&tree.layout);
     for (_, name) in tree.layout.named(&Role::ALL) {
         services.start(&name).unwrap();
@@ -620,7 +620,7 @@ fn uninstall_removes_both_trees_never_through_a_junction_and_leaves_wsl_alone() 
     std::fs::create_dir(&outside).unwrap();
     std::fs::write(outside.join("keep.txt"), "kept").unwrap();
     junction(
-        &Path::new(&tree.layout.state("runner")).join("planted"),
+        &Path::new(&tree.layout.role_state(Role::Runner)).join("planted"),
         &outside,
     );
     let readonly = PathBuf::from(tree.layout.state(r"supervisor\ledger.jsonl"));
@@ -668,7 +668,7 @@ fn uninstall_removes_both_trees_never_through_a_junction_and_leaves_wsl_alone() 
 }
 
 /// The variable an owner sets to let the registered-host test register,
-/// start, stop and delete four services.
+/// start, stop and delete five services.
 const STARTS: &str = "AGENTC_INSTALLER_STARTS_SERVICES";
 
 /// A throwaway host registered with the Service Control Manager: a random
@@ -716,7 +716,7 @@ impl Registered {
         (output.status.code().unwrap_or(-1), report, errors)
     }
 
-    /// The four services' names.
+    /// The five services' names.
     fn names(&self) -> Vec<String> {
         self.layout
             .named(&Role::ALL)
@@ -744,7 +744,7 @@ impl Drop for Registered {
 fn asked_to_start() -> bool {
     let asked = std::env::var(STARTS).is_ok_and(|value| value == "1");
     if !asked {
-        eprintln!("skipped: set {STARTS}=1 to let this test register and start four services");
+        eprintln!("skipped: set {STARTS}=1 to let this test register and start five services");
     }
     asked
 }
@@ -780,7 +780,7 @@ fn every_start_logged(host: &Registered) -> bool {
 }
 
 #[test]
-#[ignore = "registers, starts, stops and deletes four services; needs the owner's consent and an elevated session"]
+#[ignore = "registers, starts, stops and deletes five services; needs the owner's consent and an elevated session"]
 fn a_registered_host_updates_rolls_back_and_uninstalls() {
     if !asked_to_start() || !elevated("the registered host") {
         return;
