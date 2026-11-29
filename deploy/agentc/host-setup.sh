@@ -42,6 +42,10 @@ set -euo pipefail
 
 PREFIX=/opt/agentc
 STATE=/var/lib/agentc
+# Root-only (0700) home of the update and canary lock files. flock(2) needs only an
+# open descriptor, so a lock in a directory an agent account can search could be held
+# by a launch; nothing but root can reach this one.
+LOCKS=$STATE/locks
 ETC=/etc/agentc
 AGENTS=(agentc-impl agentc-rev)
 PROXY_PORT=${PROXY_PORT:-3128}
@@ -274,6 +278,17 @@ create_dirs() {
   # by the implementer and helper accounts.
   refuse_symlink "$STATE/push"
   install -d -o root -g root -m 0711 "$STATE/push"
+  # The update and canary locks: root only. A lock file an unprivileged user can open
+  # can be held by it, stalling the updater and canaries. Older hosts kept them
+  # directly under $STATE (root, 0644, openable by every launch); nothing uses those
+  # now, so remove them.
+  refuse_symlink "$LOCKS"
+  install -d -o root -g root -m 0700 "$LOCKS"
+  for path in update.lock e2e-canary.lock; do
+    rm -f -- "$STATE/$path"
+    refuse_symlink "$LOCKS/$path"
+    install -o root -g root -m 0600 /dev/null "$LOCKS/$path"
+  done
   # The reviewer principal's write credential and sessions (run loop reviews):
   # root only, never readable by a launch.
   for path in "$STATE/verdict" "$STATE/verdict/home"; do
@@ -1210,7 +1225,7 @@ e2e_paths() {
   echo "$UNIT_DIR/agentc-e2e-canary@.timer"
   echo "$E2E_ENV"
   echo "$E2E_SCRIPT"
-  echo "$STATE/e2e-canary.lock"
+  echo "$LOCKS/e2e-canary.lock"
 }
 
 # The service template for harness %i. It runs as root (the agent firewall
@@ -1225,7 +1240,7 @@ After=network-online.target
 [Service]
 Type=oneshot
 EnvironmentFile=$E2E_ENV
-ExecStart=/usr/bin/flock $STATE/e2e-canary.lock /usr/bin/python3 -I $E2E_SCRIPT --harness %i
+ExecStart=/usr/bin/flock $LOCKS/e2e-canary.lock /usr/bin/python3 -I $E2E_SCRIPT --harness %i
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
@@ -1397,7 +1412,7 @@ update_paths() {
   echo "$UPDATE_SCRIPT"
   echo "$STATE/update-state.json"
   echo "$STATE/update-state.json.tmp"
-  echo "$STATE/update.lock"
+  echo "$LOCKS/update.lock"
 }
 
 # The updater's oneshot service. Unlike the canary units it is not sandboxed:
@@ -1570,7 +1585,7 @@ cron_entries() {
   e2e_ready || return 0
   while IFS= read -r harness; do
     cron_line "e2e-canary-$harness" "$E2E_CALENDAR" --env "$E2E_ENV" -- \
-      /usr/bin/flock "$STATE/e2e-canary.lock" /usr/bin/python3 -I "$E2E_SCRIPT" --harness "$harness"
+      /usr/bin/flock "$LOCKS/e2e-canary.lock" /usr/bin/python3 -I "$E2E_SCRIPT" --harness "$harness"
   done < <(e2e_harnesses)
 }
 

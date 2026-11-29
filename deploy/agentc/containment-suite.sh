@@ -19,6 +19,7 @@ set -uo pipefail
 
 PREFIX=/opt/agentc
 STATE=/var/lib/agentc
+LOCKS=$STATE/locks
 SUP=$PREFIX/bin/agentc-supervisor
 PROXY=http://127.0.0.1:${PROXY_PORT:-3128}
 STAGING=http://127.0.0.1:${STAGING_PORT:-18080}
@@ -161,6 +162,31 @@ check_writes() {
   expect_fail "$user: cannot write the mirror" as "$user" touch "$STATE/mirror.git/escape"
   expect_fail "$user: cannot write ${other}'s state" as "$user" touch "$STATE/${other#agentc-}/escape"
   expect_fail "$user: cannot read ${other}'s clones" as "$user" ls "$STATE/${other#agentc-}/clones"
+}
+
+# The update and canary locks must be unreachable to the role accounts (and so to a
+# launch, which runs as the role's uid under a sandbox that only narrows access):
+# flock(2) needs just an open descriptor, so a file the role can open is a lock it
+# can hold, stalling host updates and canaries. Opening the file for reading is the
+# weakest access that would do.
+check_locks() {
+  local user=$1 name
+  for name in update.lock e2e-canary.lock; do
+    expect_fail "$user: cannot open $name for reading" as "$user" sh -c ": < $LOCKS/$name"
+    expect_fail "$user: cannot lock $name" as "$user" flock --nonblock "$LOCKS/$name" true
+  done
+  expect_fail "$user: cannot list the lock directory" as "$user" ls "$LOCKS"
+}
+
+# Checks the lock files as root: a root-only directory holding root-only files, and
+# no leftover lock file directly under the state directory.
+check_lock_files() {
+  [ "$(stat -c '%u %a' -- "$LOCKS" 2>/dev/null)" = "0 700" ] && pass "$LOCKS is root:0700" || fail "$LOCKS is not root:0700"
+  local name
+  for name in update.lock e2e-canary.lock; do
+    [ "$(stat -c '%u %a' -- "$LOCKS/$name" 2>/dev/null)" = "0 600" ] && pass "$name is root:0600" || fail "$name is not root:0600"
+    [ ! -e "$STATE/$name" ] && pass "no legacy $STATE/$name" || fail "legacy $STATE/$name is still there; remove it"
+  done
 }
 
 # Persistent seed parents must deny replacement as well as content writes.
@@ -953,12 +979,14 @@ main() {
   make_suite_bin "$SUP"; push_bin=$SUITE_BIN
   fill_push_bin "$push_bin" || { echo "cannot create the push suite bin dir" >&2; exit 1; }
   check_apparmor_bwrap
+  check_lock_files
   for pair in "agentc-impl agentc-rev" "agentc-rev agentc-impl"; do
     set -- $pair
     prepare_clone "$1"
     check_profiles "$1"
     check_git "$1"
     check_writes "$1" "$2"
+    check_locks "$1"
     check_seeds "$1"
     check_egress "$1"
     if ! harness_skipped codex "$1/codex: sandbox checks"; then check_codex_sandbox "$1"; fi
