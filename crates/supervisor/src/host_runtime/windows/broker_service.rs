@@ -8,7 +8,8 @@
 //! it exists, used only if one of them owns it and given that list again),
 //! sends its diagnostics to `service.log` there, logs what its token holds
 //! ([`token_inventory`]), builds its handler, creates its control pipe for
-//! the runner's account and only then reports running. A failure at any
+//! the runners' accounts ([`BrokerCore::served`]) and only then reports
+//! running. A failure at any
 //! step stops the service; there is no broker without the control pipe's
 //! access list.
 //!
@@ -201,7 +202,8 @@ fn close(host: &Host, control: Control, service: &str) -> Result<bool> {
 
 /// Opens the broker `service` as this process's account: validates `core`,
 /// secures its state directory, logs the token's inventory, builds the
-/// handler and serves the control pipe to the runner's account. `wake`
+/// handler and serves the control pipe to the runners' accounts, each
+/// opening launches of its own roles only ([`BrokerCore::served`]). `wake`
 /// interrupts the control pipe's waits. Everything the service does
 /// before it reports running, except sending its diagnostics to its log.
 pub fn open(
@@ -215,7 +217,7 @@ pub fn open(
     log_inventory(service)?;
     let me = token::current_user_sid()?;
     let broker = Broker::new(service, &me, handler()?)?;
-    Control::new(core.control_pipe, broker, core.runner_sid, wake)
+    Control::new(core.control_pipe, broker, &core.served(), wake)
 }
 
 /// Logs this process's token as one JSON line: its user, groups and
@@ -227,7 +229,7 @@ fn log_inventory(service: &str) -> Result<()> {
     Ok(())
 }
 
-/// Serves the runner on the control pipe until a stop or preshutdown
+/// Serves the runners on the control pipe until a stop or preshutdown
 /// request. A failure that repeats is logged once with a count, and the
 /// loop waits a [`TICK`] after each one rather than spinning.
 fn serve_until_stopped(host: &Host, control: &mut Control, service: &str) {

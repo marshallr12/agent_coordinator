@@ -89,6 +89,12 @@
 # that account does not own is never used, and while this is empty the
 # service refuses to start.
 # runner_sid = ""
+# The reviewer runner service's pipe, below \\.\pipe\ (checked at start, not
+# used yet).
+# reviewer_runner_pipe = "agentc-runner-reviewer"
+# The reviewer runner service's account, as SID text; checked at start when
+# set and not used yet. Empty: there is no reviewer runner.
+# reviewer_runner_sid = ""
 # Seconds between status reports while the service is stopping.
 # status_interval_seconds = 3
 # The pipe the publication broker asks, before each push, whether a launch
@@ -151,9 +157,13 @@
 # The control pipe the runner admits launches through, below \\.\pipe\
 # (the runner's windows_service.egress_control_pipe).
 # control_pipe = "agentc-egress-control"
-# The runner service's account, as SID text: the only client the control
-# pipe serves. No usable default.
+# The runner service's account, as SID text. No usable default. It opens
+# launches of both roles unless reviewer_runner_sid is set, and then
+# implementer launches only.
 # runner_sid = ""
+# The reviewer runner service's account, as SID text, which then opens
+# reviewer launches only. Empty: there is no reviewer runner.
+# reviewer_runner_sid = ""
 # Files the egress account must not be able to open. The service tries each
 # at start and refuses to run if it can open one; one that is not there is
 # logged as not checked.
@@ -173,7 +183,9 @@
 # The control pipe the runner admits implementer launches through, below
 # \\.\pipe\ (the runner's windows_service.publication_control_pipe).
 # control_pipe = "agentc-publication-control"
-# The runner service's account, as SID text. No usable default.
+# The implementer runner service's account, as SID text: the only client the
+# control pipe serves, and only for implementer launches, since a reviewer
+# launch never publishes. No usable default.
 # runner_sid = ""
 # The one remote candidates are published to. No usable default.
 # remote = ""

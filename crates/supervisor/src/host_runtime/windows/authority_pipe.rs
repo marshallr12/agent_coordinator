@@ -56,7 +56,7 @@ impl AuthorityServer {
         authority: Arc<Authority>,
         wake: Option<HANDLE>,
     ) -> Result<Self> {
-        let pipe = Pipe::control(name, supervisor, publication, wake)
+        let pipe = Pipe::control(name, supervisor, &[publication], wake)
             .with_context(|| format!("create the authority pipe {name}"))?;
         Ok(Self { pipe, authority })
     }
@@ -274,7 +274,7 @@ mod tests {
     #[test]
     fn a_supervisor_that_never_answers_refuses_within_the_patience() {
         let name = unique();
-        let mut pipe = Pipe::control(&name, &me(), &me(), None).unwrap();
+        let mut pipe = Pipe::control(&name, &me(), &[&me()], None).unwrap();
         std::thread::spawn(move || {
             if let Ok(Accepted::Client(mut session)) = pipe.accept(Duration::from_secs(10)) {
                 let _ = session.read_line(Duration::from_secs(10));

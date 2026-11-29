@@ -406,23 +406,26 @@ fn the_generated_configuration_loads_and_carries_only_what_differs_from_its_defa
     let file: toml::Table = text.parse().unwrap();
     let keys =
         |table: &str| -> Vec<String> { file[table].as_table().unwrap().keys().cloned().collect() };
-    let broker_entries = [
-        "client_sid",
-        "egress_broker_sid",
-        "egress_control_pipe",
-        "publication_broker_sid",
-        "publication_control_pipe",
-    ];
-    let mut implementer = broker_entries.to_vec();
+    let reviewer_entries = ["client_sid", "egress_broker_sid", "egress_control_pipe"];
+    let mut implementer = reviewer_entries.to_vec();
     implementer.extend(["name", "pipe_name", "serves", "state_dir"]);
+    implementer.extend(["publication_broker_sid", "publication_control_pipe"]);
     implementer.sort();
     assert_eq!(keys("windows_service"), implementer);
-    assert_eq!(keys("windows_reviewer_service"), broker_entries);
+    assert_eq!(keys("windows_reviewer_service"), reviewer_entries);
     assert_eq!(
         keys("windows_supervisor"),
-        ["publication_broker_sid", "runner_pipe", "runner_sid"]
+        [
+            "publication_broker_sid",
+            "reviewer_runner_sid",
+            "runner_pipe",
+            "runner_sid"
+        ]
     );
-    assert_eq!(keys("windows_egress"), ["runner_sid"]);
+    assert_eq!(
+        keys("windows_egress"),
+        ["reviewer_runner_sid", "runner_sid"]
+    );
     assert_eq!(
         keys("windows_publication"),
         [
@@ -442,15 +445,32 @@ fn each_service_is_configured_with_the_others_sids_and_nobody_elses() {
     let sid = super::service_sid::service_sid;
     let (egress, publication) = (sid("agentc-egress"), sid("agentc-publication"));
     let (runner, supervisor) = (sid("agentc-runner-implementer"), sid("agentc-supervisor"));
+    let reviewer = sid("agentc-runner-reviewer");
     for each in [&settings.runner, &settings.reviewer_runner] {
         assert_eq!(each.client_sid, supervisor);
         assert_eq!(each.egress_broker_sid, egress);
-        assert_eq!(each.publication_broker_sid, publication);
     }
+    assert_eq!(settings.runner.publication_broker_sid, publication);
+    let reviewer_runner = &settings.reviewer_runner;
+    assert_eq!(
+        reviewer_runner.publication().unwrap(),
+        None,
+        "no publication"
+    );
     assert_eq!(settings.supervisor.runner_sid, runner);
+    assert_eq!(settings.supervisor.reviewer_runner_sid, reviewer);
+    assert_eq!(
+        settings.supervisor.reviewer_runner_pipe,
+        "agentc-runner-reviewer"
+    );
     assert_eq!(settings.supervisor.publication_broker_sid, publication);
     assert_eq!(settings.egress.runner_sid, runner);
-    assert_eq!(settings.publication.runner_sid, runner);
+    assert_eq!(settings.egress.reviewer_runner_sid, reviewer);
+    let publication_core = settings.publication.core();
+    assert_eq!(
+        publication_core.served(),
+        [(runner.as_str(), Serves::Implementer)]
+    );
     assert_eq!(settings.publication.supervisor_sid, supervisor);
 }
 
@@ -507,6 +527,7 @@ fn another_layout_writes_its_names_directories_and_pipes() {
     assert_eq!(reviewer.pipe_name, "agentc-t1-runner-reviewer");
     let reviewer_state = std::path::PathBuf::from(r"D:\test\state\runner-reviewer");
     assert_eq!(reviewer.state_dir, reviewer_state);
+    assert_eq!(settings.supervisor.reviewer_runner_pipe, reviewer.pipe_name);
     assert_eq!(
         settings.egress.control_pipe,
         settings.runner.egress_control_pipe

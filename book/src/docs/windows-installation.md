@@ -184,10 +184,16 @@ launches of its own role and refuses any other.
 A service's SID is derived from its name (`sc.exe showsid
 agentc-runner-implementer` prints it) and is the same on every machine. Each
 service is configured with the others' SIDs and with nobody else's: the
-brokers serve only the implementer runner, each runner serves only the
-supervisor and uses a broker's pipe only when that broker's SID owns it, and
-the supervisor's authority pipe serves only the publication broker. The
-supervisor's runner pipe is the implementer runner's.
+egress broker serves both runners and opens a launch only for a role its
+runner serves, by the account Windows reports for the runner; the
+publication broker serves only the implementer runner, and only for
+implementer launches, since a reviewer launch never publishes; each runner
+serves only the supervisor and uses a broker's pipe only when that broker's
+SID owns it; and the supervisor's authority pipe serves only the publication
+broker.
+The supervisor's runner pipe is the implementer runner's. The supervisor is
+configured with the reviewer runner's pipe and SID too, which it checks at
+start and does not use yet.
 
 Every directory has a complete, protected access list: nothing is inherited
 from `C:\ProgramData` or `C:\Program Files`. The system and administrators
@@ -249,6 +255,7 @@ that say who wrote it:
 
 ```toml
 [windows_egress]
+reviewer_runner_sid = "S-1-5-80-98028746-2285156463-597573916-1049293888-2622348257"
 runner_sid = "S-1-5-80-3121910587-1885421601-361127671-679912157-2738331146"
 
 [windows_publication]
@@ -262,8 +269,6 @@ supervisor_sid = "S-1-5-80-3306791472-2437056731-757402864-3670258214-3591831055
 client_sid = "S-1-5-80-3306791472-2437056731-757402864-3670258214-3591831055"
 egress_broker_sid = "S-1-5-80-1897209490-1139552037-2514284598-2277624500-1663993593"
 egress_control_pipe = "agentc-egress-control"
-publication_broker_sid = "S-1-5-80-2610527295-3093505124-3895824955-3994243965-1923114604"
-publication_control_pipe = "agentc-publication-control"
 
 [windows_service]
 client_sid = "S-1-5-80-3306791472-2437056731-757402864-3670258214-3591831055"
@@ -278,6 +283,7 @@ state_dir = 'C:\ProgramData\agentc\runner-implementer'
 
 [windows_supervisor]
 publication_broker_sid = "S-1-5-80-2610527295-3093505124-3895824955-3994243965-1923114604"
+reviewer_runner_sid = "S-1-5-80-98028746-2285156463-597573916-1049293888-2622348257"
 runner_pipe = "agentc-runner-implementer"
 runner_sid = "S-1-5-80-3121910587-1885421601-361127671-679912157-2738331146"
 ```
@@ -287,9 +293,15 @@ the reviewer runner. The in-code defaults of `[windows_service]` are those of
 a single runner for both roles, `agentc-runner` with `serves = "any"`, so the
 implementer runner's name, pipe, state directory and `serves` are written, as
 is the supervisor's `runner_pipe`. The reviewer runner's in-code defaults are
-its own, so only its SIDs and control pipes are written. The two control
+its own, so only its SIDs and the egress control pipe are written, and the
+supervisor's `reviewer_runner_pipe` is its default. The reviewer runner is
+given no publication broker: a reviewer launch never publishes. The control
 pipes are written because their default is empty, which offers a launch no
-broker at all.
+broker at all. The reviewer runner's SID, `reviewer_runner_sid`, is written
+in `[windows_egress]` and `[windows_supervisor]` because its default is
+empty: no reviewer runner, and an egress broker that lets `runner_sid` open
+launches of both roles. `[windows_publication]` has no such entry: its
+`runner_sid` opens implementer launches only, in every configuration.
 
 With a coordinator, the file also has a `[windows_supervisor.coordinator]`
 table: `enabled = true`, `service_url`, `project_id` and `fixture` as

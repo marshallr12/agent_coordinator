@@ -6,6 +6,7 @@
 //! the runner offers no launch a broker until its own
 //! `egress_control_pipe` or `publication_control_pipe` is set either.
 use super::pipe_policy::{checked_sid, pipe_path};
+use super::settings::Serves;
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -22,11 +23,19 @@ pub struct BrokerCore<'a> {
     pub state_dir: &'a Path,
     /// The control pipe below `\\.\pipe\`.
     pub control_pipe: &'a str,
-    /// The one account the control pipe serves, as SID text.
+    /// The runner's account, as SID text: the implementer runner's when a
+    /// reviewer runner is named or the broker serves implementer launches
+    /// only, else a runner of both roles.
     pub runner_sid: &'a str,
+    /// The reviewer runner's account, as SID text; empty when there is none.
+    pub reviewer_runner_sid: &'a str,
+    /// Whether the broker serves implementer launches only: its control
+    /// pipe then serves `runner_sid` for implementer launches and nobody
+    /// else, whatever `reviewer_runner_sid` says.
+    pub implementer_only: bool,
 }
 
-impl BrokerCore<'_> {
+impl<'a> BrokerCore<'a> {
     /// Refuses settings the service could not honor.
     pub fn validate(&self) -> Result<()> {
         let table = self.table;
@@ -41,7 +50,41 @@ impl BrokerCore<'_> {
             "{table}.runner_sid names no runner account; the control pipe would serve nobody"
         );
         checked_sid(self.runner_sid)?;
+        self.validate_reviewer()
+    }
+
+    /// Refuses a reviewer runner's account that is not SID text or is the
+    /// runner's own: one account cannot be both runners.
+    fn validate_reviewer(&self) -> Result<()> {
+        if self.reviewer_runner_sid.is_empty() {
+            return Ok(());
+        }
+        checked_sid(self.reviewer_runner_sid)?;
+        ensure!(
+            !self
+                .reviewer_runner_sid
+                .eq_ignore_ascii_case(self.runner_sid),
+            "{}.reviewer_runner_sid is runner_sid; each runner needs an account of its own",
+            self.table
+        );
         Ok(())
+    }
+
+    /// The runners the control pipe serves, each with the launches it may
+    /// open: for a broker of implementer launches only, the runner for
+    /// those; otherwise the runner alone for every role when no reviewer
+    /// runner is named, else the implementer runner and the reviewer runner.
+    pub fn served(&self) -> Vec<(&'a str, Serves)> {
+        if self.implementer_only {
+            return vec![(self.runner_sid, Serves::Implementer)];
+        }
+        if self.reviewer_runner_sid.is_empty() {
+            return vec![(self.runner_sid, Serves::Any)];
+        }
+        vec![
+            (self.runner_sid, Serves::Implementer),
+            (self.reviewer_runner_sid, Serves::Reviewer),
+        ]
     }
 }
 
@@ -59,6 +102,11 @@ pub struct EgressSettings {
     /// The runner service's account, as SID text. Empty: the service
     /// refuses to start.
     pub runner_sid: String,
+    /// The reviewer runner service's account, as SID text. Empty: there is
+    /// no reviewer runner, and `runner_sid` opens launches of both roles;
+    /// set, `runner_sid` opens implementer launches and this account
+    /// reviewer launches only.
+    pub reviewer_runner_sid: String,
     /// Files the egress account must not be able to open, such as the
     /// publication broker's push key. The service tries each at start and
     /// refuses to run if it can open one; a file that is not there is
@@ -76,6 +124,7 @@ impl Default for EgressSettings {
             state_dir: PathBuf::from(r"C:\ProgramData\agentc\egress"),
             control_pipe: "agentc-egress-control".into(),
             runner_sid: String::new(),
+            reviewer_runner_sid: String::new(),
             must_not_open: vec![PathBuf::from(DEFAULT_PUSH_KEY)],
         }
     }
@@ -90,6 +139,8 @@ impl EgressSettings {
             state_dir: &self.state_dir,
             control_pipe: &self.control_pipe,
             runner_sid: &self.runner_sid,
+            reviewer_runner_sid: &self.reviewer_runner_sid,
+            implementer_only: false,
         }
     }
 }
@@ -105,8 +156,10 @@ pub struct PublicationSettings {
     pub state_dir: PathBuf,
     /// The control pipe the runner admits implementer launches through.
     pub control_pipe: String,
-    /// The runner service's account, as SID text. Empty: the service
-    /// refuses to start.
+    /// The runner service's account, as SID text: the one account the
+    /// control pipe serves, and only for implementer launches, since a
+    /// reviewer launch never publishes. Empty: the service refuses to
+    /// start.
     pub runner_sid: String,
     /// The one remote candidates are published to. Empty: the service
     /// refuses to start.
@@ -149,7 +202,8 @@ impl Default for PublicationSettings {
 }
 
 impl PublicationSettings {
-    /// The settings every broker service has.
+    /// The settings every broker service has. The broker serves
+    /// implementer launches only, so it names no reviewer runner.
     pub fn core(&self) -> BrokerCore<'_> {
         BrokerCore {
             table: "windows_publication",
@@ -157,6 +211,8 @@ impl PublicationSettings {
             state_dir: &self.state_dir,
             control_pipe: &self.control_pipe,
             runner_sid: &self.runner_sid,
+            reviewer_runner_sid: "",
+            implementer_only: true,
         }
     }
 
@@ -252,6 +308,70 @@ mod tests {
         };
         egress.core().validate().unwrap();
         publication().validate().unwrap();
+    }
+
+    const REVIEWER: &str = "S-1-5-80-11-12-13-14-15";
+
+    #[test]
+    fn without_a_reviewer_runner_the_runner_opens_egress_launches_of_both_roles() {
+        let egress = EgressSettings {
+            runner_sid: RUNNER.into(),
+            ..EgressSettings::default()
+        };
+        assert_eq!(egress.core().served(), [(RUNNER, Serves::Any)]);
+    }
+
+    #[test]
+    fn publication_serves_the_runner_for_implementer_launches_only_even_beside_a_reviewer_runner() {
+        let egress = EgressSettings {
+            runner_sid: RUNNER.into(),
+            reviewer_runner_sid: REVIEWER.into(),
+            ..EgressSettings::default()
+        };
+        assert_eq!(egress.core().served().len(), 2, "egress names both runners");
+        let publication = publication();
+        let core = publication.core();
+        assert!(core.implementer_only && core.reviewer_runner_sid.is_empty());
+        assert_eq!(core.served(), [(RUNNER, Serves::Implementer)]);
+        let named = BrokerCore {
+            reviewer_runner_sid: REVIEWER,
+            ..core
+        };
+        assert_eq!(named.served(), [(RUNNER, Serves::Implementer)]);
+    }
+
+    #[test]
+    fn with_a_reviewer_runner_each_runner_opens_egress_launches_of_its_own_role() {
+        let egress = EgressSettings {
+            runner_sid: RUNNER.into(),
+            reviewer_runner_sid: REVIEWER.into(),
+            ..EgressSettings::default()
+        };
+        egress.core().validate().unwrap();
+        let both = [(RUNNER, Serves::Implementer), (REVIEWER, Serves::Reviewer)];
+        assert_eq!(egress.core().served(), both);
+    }
+
+    #[test]
+    fn a_reviewer_runner_needs_plain_sid_text_and_an_account_of_its_own() {
+        for reviewer in ["everyone", "S-1-5-80-1)(A;;GA;;;WD", RUNNER] {
+            let egress = EgressSettings {
+                runner_sid: RUNNER.into(),
+                reviewer_runner_sid: reviewer.into(),
+                ..EgressSettings::default()
+            };
+            assert!(egress.core().validate().is_err(), "{reviewer:?}");
+        }
+        let same = EgressSettings {
+            runner_sid: RUNNER.into(),
+            reviewer_runner_sid: RUNNER.into(),
+            ..EgressSettings::default()
+        };
+        let refused = same.core().validate().unwrap_err().to_string();
+        assert!(
+            refused.contains("windows_egress.reviewer_runner_sid"),
+            "{refused}"
+        );
     }
 
     #[test]

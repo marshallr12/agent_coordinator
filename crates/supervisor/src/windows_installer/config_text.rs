@@ -47,6 +47,8 @@ const MANAGED: [(&str, &[&str]); 5] = [
             "state_dir",
             "runner_pipe",
             "runner_sid",
+            "reviewer_runner_pipe",
+            "reviewer_runner_sid",
             "authority_pipe",
             "publication_broker_sid",
             "stand_in",
@@ -60,6 +62,7 @@ const MANAGED: [(&str, &[&str]); 5] = [
             "state_dir",
             "control_pipe",
             "runner_sid",
+            "reviewer_runner_sid",
             "must_not_open",
         ],
     ),
@@ -181,33 +184,42 @@ fn pipe(layout: &Layout, rest: &str) -> String {
 }
 
 /// The runner `role` serves the supervisor, prepares only its own role's
-/// launches and admits them through both brokers.
+/// launches and admits them through the egress broker. Only the
+/// implementer runner is given the publication broker: a reviewer launch
+/// never publishes, and that broker does not serve the reviewer runner.
 fn runner(layout: &Layout, sids: &Sids, role: Role) -> ServiceSettings {
-    let serves = match role {
-        Role::ReviewerRunner => Serves::Reviewer,
-        _ => Serves::Implementer,
-    };
-    ServiceSettings {
+    let reviewer = role == Role::ReviewerRunner;
+    let mut settings = ServiceSettings {
         name: layout.service(role),
         state_dir: PathBuf::from(layout.role_state(role)),
         pipe_name: pipe(layout, role.suffix()),
-        serves,
+        serves: if reviewer {
+            Serves::Reviewer
+        } else {
+            Serves::Implementer
+        },
         client_sid: sids.supervisor.clone(),
         egress_control_pipe: pipe(layout, "egress-control"),
         egress_broker_sid: sids.egress.clone(),
-        publication_control_pipe: pipe(layout, "publication-control"),
-        publication_broker_sid: sids.publication.clone(),
         ..ServiceSettings::default()
+    };
+    if !reviewer {
+        settings.publication_control_pipe = pipe(layout, "publication-control");
+        settings.publication_broker_sid = sids.publication.clone();
     }
+    settings
 }
 
-/// The supervisor trusts the runner's pipe and answers the publication broker.
+/// The supervisor trusts the implementer runner's pipe, names the reviewer
+/// runner's and answers the publication broker.
 fn supervisor(layout: &Layout, inputs: &Inputs, sids: &Sids) -> SupervisorSettings {
     let mut settings = SupervisorSettings {
         name: layout.service(Role::Supervisor),
         state_dir: PathBuf::from(layout.state("supervisor")),
         runner_pipe: pipe(layout, Role::Runner.suffix()),
         runner_sid: sids.runner.clone(),
+        reviewer_runner_pipe: pipe(layout, Role::ReviewerRunner.suffix()),
+        reviewer_runner_sid: sids.reviewer_runner.clone(),
         authority_pipe: pipe(layout, "supervisor-authority"),
         publication_broker_sid: sids.publication.clone(),
         ..SupervisorSettings::default()
@@ -256,19 +268,20 @@ fn coordinator(layout: &Layout, inputs: &Inputs) -> CoordinatorSettings {
     }
 }
 
-/// The egress broker serves the runner and must not reach the push key.
+/// The egress broker serves both runners and must not reach the push key.
 fn egress(layout: &Layout, sids: &Sids) -> EgressSettings {
     EgressSettings {
         name: layout.service(Role::Egress),
         state_dir: PathBuf::from(layout.state("egress")),
         control_pipe: pipe(layout, "egress-control"),
         runner_sid: sids.runner.clone(),
+        reviewer_runner_sid: sids.reviewer_runner.clone(),
         must_not_open: vec![PathBuf::from(layout.key())],
     }
 }
 
-/// The publication broker serves the runner, asks the supervisor and
-/// publishes to the owner's remote.
+/// The publication broker serves the implementer runner, asks the
+/// supervisor and publishes to the owner's remote.
 fn publication(layout: &Layout, inputs: &Inputs, sids: &Sids) -> PublicationSettings {
     PublicationSettings {
         name: layout.service(Role::Publication),

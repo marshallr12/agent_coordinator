@@ -22,6 +22,7 @@ use agentc_supervisor::host_runtime::windows::egress_broker::{
 use agentc_supervisor::host_runtime::windows::launcher::Launcher;
 use agentc_supervisor::host_runtime::windows::token;
 use agentc_supervisor::service::pipe_policy::{CLIENT_ACCESS, pipe_path};
+use agentc_supervisor::service::settings::Serves;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
@@ -199,7 +200,7 @@ impl Served {
         let (me, name) = (token::current_user_sid().unwrap(), name.to_owned());
         let egress = Egress::new(vec![ALLOWED.into()], upstream);
         let broker = Broker::new(SERVICE, &me, Arc::new(egress)).unwrap();
-        let control = Control::new(&name, broker, &me, None).unwrap();
+        let control = Control::new(&name, broker, &[(&me, Serves::Any)], None).unwrap();
         let done = Arc::new(AtomicBool::new(false));
         let thread = Some(serve_control(control, done.clone()));
         Self { name, done, thread }
