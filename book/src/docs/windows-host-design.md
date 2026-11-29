@@ -1844,25 +1844,42 @@ and ran. But it would have left both roles behind the package alone, kept
 anything secret out of a hive every launch can read, and needed step 8c to
 give every launch its own credential rather than one per role.
 
-**What follows from it.** None of this is built yet. The first two items
-were put to the owner; the rest is this step's proposed design.
+**What follows from it.** The first two items were put to the owner; the
+rest is this step's design. Built means built and tested natively with
+fakes and in-process pipes; nothing below has run on an installed host yet.
 
-- Decided: `windows-host install`, `status` and `uninstall` are to manage
-  both runner accounts, and the token of each installed service is to be
-  inventoried running.
-- Decided: step 8c is to put each role's coordinator credential where only
-  that role's runner can open it.
-- Proposed: each runner has its own protected state directory, launch
-  journal and pipe, the pipe admitting only the supervisor. The supervisor
-  sends a launch to the runner of its role, and a runner refuses a `prepare`
-  for the other role. Uninstall sweeps the launch profiles each runner's
-  journal names.
-- Proposed: the brokers admit both runner accounts and take a launch's role
-  from the runner account Windows reports for the control client, not from
-  the request. Publication stays refused to a reviewer launch.
+- Decided, built (`7a21674`): `windows-host install`, `status`, `update`
+  and `uninstall` manage five services, `agentc-runner-implementer` and
+  `agentc-runner-reviewer` in place of `agentc-runner`; the supervisor
+  depends on both. Install refuses a host where `agentc-runner` is still
+  registered; uninstall removes it and its profile. Not yet shown: the
+  token of each installed service inventoried running.
+- Decided, not built: step 8c is to put each role's coordinator credential
+  where only that role's runner can open it.
+- Built (`7a21674`): each runner has its own protected state directory,
+  launch journal, pipe (admitting only the supervisor) and configuration
+  table (`[windows_service]` with `serves = "implementer"`,
+  `[windows_reviewer_service]` with `serves = "reviewer"`); a runner
+  refuses a `prepare` for another role or for none. Uninstall sweeps the
+  launch profiles both runners' journals, and the retired runner's, name.
+- Built (`7d28e1d`): a broker's control pipe admits a list of runner
+  accounts. The egress broker serves both runners and takes a launch's role
+  from the runner account Windows reports for the control client: an open
+  of a role that account does not serve is refused, and one runner account
+  cannot close or re-open a launch another holds. The publication broker
+  serves the implementer runner alone, for implementer launches only, and
+  the reviewer runner is given no publication broker.
+- Not built, left for step 8d: the supervisor's run loop still sends every
+  launch to the implementer runner. It is configured with the reviewer
+  runner's pipe and SID (`reviewer_runner_pipe`, `reviewer_runner_sid`),
+  which it only validates; routing the loop's launches by role, and
+  recovering launches across both runners' journals, come with the first
+  reviewer launch the loop makes.
+- Known and kept: both runners share each broker's single control pipe
+  instance, so one runner's exchange waits for the other's to end. Each
+  exchange is one request.
 
-Each item is marked built, and what was demonstrated is recorded, as the
-work lands.
+What was demonstrated on the installed host is recorded below as it is run.
 
 ## Local broker contracts
 
