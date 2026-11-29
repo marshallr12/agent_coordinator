@@ -127,7 +127,7 @@ async function checkReports({ evaluate }) {
   assert(gate.heading === 'Privilege gate', `A privilege gate keeps its label, saw "${gate.heading}".`);
   const shipDialog = await evaluate(dialogOf('report-ship'));
   assert(!shipDialog.decision, 'Resolving a ship-outside report must not offer allow or deny.');
-  assert(shipDialog.description.includes('scripts/ship.py') && shipDialog.description.includes('delivered externally'), `The dialog must explain the ship route: ${shipDialog.description}`);
+  assert(['scripts/ship.py', 'already contained', 'delivered externally'].every((part) => shipDialog.description.includes(part)), `The dialog must explain the ship route and its fallback: ${shipDialog.description}`);
   const gateDialog = await evaluate(dialogOf('report-gate'));
   assert(gateDialog.decision, 'A privilege gate still asks for allow or deny.');
 }

@@ -3823,7 +3823,7 @@
   // Explains what resolving this kind of report does.
   function resolveDescription(report) {
     if (report.kind === 'privilege_gate') return 'This result changes privileged repository paths, such as workflows or code owners. Allow lets the integrator push it; deny keeps it off the target branch. Inspect the result before deciding.';
-    if (shipsOutside(report)) return 'This result changes the workflow file of a required check, so the integrator can never land it and there is nothing to allow. Land it with scripts/ship.py, reopen the submission, complete the task as delivered externally, then resolve this report with a note.';
+    if (shipsOutside(report)) return 'This result changes the workflow file of a required check, so the integrator can never land it and there is nothing to allow. Land the candidate commit with scripts/ship.py: once the target branch contains it, the integrator closes the task as already contained. If you shipped a different commit, reopen the submission and complete the task as delivered externally. Then resolve this report with a note.';
     return 'Record what you did about this finding. Resolving closes the report; it does not change the task or the target branch.';
   }
   // Adds the allow/deny select with no preselected value; allow also needs a

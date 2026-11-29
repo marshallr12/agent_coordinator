@@ -6035,7 +6035,14 @@ async fn a_roster_workflow_change_blocks_its_subject_with_the_ship_route() {
     assert_eq!(blocked["verdict"], "roster_workflow_changed", "{workflow}");
     assert_eq!(blocked["result_revision"], R);
     let action = workflow["next_actions"][0].as_str().unwrap();
-    for part in ["scripts/ship.py", ".github/workflows/ci.yml", R, "reopen"] {
+    let parts = [
+        "scripts/ship.py",
+        ".github/workflows/ci.yml",
+        R,
+        "already contained",
+        "reopen",
+    ];
+    for part in parts {
         assert!(action.contains(part), "{part}: {action}");
     }
     assert!(

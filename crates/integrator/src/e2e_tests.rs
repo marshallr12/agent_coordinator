@@ -1357,14 +1357,6 @@ fn assert_ship_outside_once(h: &Harness) {
         (&report["task_id"], &report["submission_id"]),
         (&json!("t1"), &json!("s1"))
     );
-    let details = &report["details"];
-    assert_eq!(details["verdict"], "roster_workflow_changed");
-    assert_eq!(details["roster_workflows"], json!([ROSTER_WORKFLOW]));
-    assert_eq!(details["blocks_subject"], true);
-    assert!(
-        details["repository_url"].is_null(),
-        "blocks only its subject"
-    );
     let first = h.peek(|m| {
         m.results
             .iter()
@@ -1372,21 +1364,37 @@ fn assert_ship_outside_once(h: &Harness) {
             .cloned()
     });
     let first = first.expect("s1 has a result");
-    assert_eq!((&details["r"], &details["t0"]), (&first["r"], &first["t0"]));
     assert_eq!(report["result_id"], first["id"]);
+    assert_ship_outside_details(&report["details"], &first);
+    assert_nothing_ran_for_s1(h);
+}
+
+/// Asserts the details of `s1`'s report: the verdict, the changed roster
+/// file, R and T0 of its first result, and a reason naming the route.
+fn assert_ship_outside_details(details: &Value, first: &Value) {
+    assert_eq!(details["verdict"], "roster_workflow_changed");
+    assert_eq!(details["roster_workflows"], json!([ROSTER_WORKFLOW]));
+    assert_eq!(details["blocks_subject"], true);
+    assert!(
+        details["repository_url"].is_null(),
+        "blocks only its subject"
+    );
+    assert_eq!((&details["r"], &details["t0"]), (&first["r"], &first["t0"]));
     let reason = details["reason"].as_str().unwrap();
     assert!(reason.contains("scripts/ship.py") && reason.contains("complete-external"));
+}
+
+/// Asserts that no check receipt names any result of `s1`.
+fn assert_nothing_ran_for_s1(h: &Harness) {
     let s1_results: Vec<Value> = h.peek(|m| {
         let own = m.results.iter().filter(|r| r["submission_id"] == "s1");
         own.map(|r| r["id"].clone()).collect()
     });
     let receipts = h.peek(|m| m.receipts.clone());
-    assert!(
-        receipts
-            .iter()
-            .all(|r| !s1_results.contains(&r["result_id"])),
-        "{receipts:?}"
-    );
+    let ran = receipts
+        .iter()
+        .any(|r| s1_results.contains(&r["result_id"]));
+    assert!(!ran, "{receipts:?}");
 }
 
 /// Runs cycles with only `s1` queued (after `s2` landed): each skips it,
@@ -1401,6 +1409,26 @@ async fn assert_skipped_without_repeating(h: &mut Harness) {
         assert!(reason.contains(ROSTER_WORKFLOW), "{reason}");
     }
     assert_ship_outside_once(h);
+}
+
+/// The route the report gives: once the owner ships the exact candidate
+/// with scripts/ship.py, the target contains it and the integrator closes
+/// the subject as already contained, with no push and no second report.
+#[tokio::test]
+async fn a_shipped_roster_workflow_change_closes_as_already_contained() {
+    let (remote, base) = seeded_remote();
+    let c = push_candidate(&remote, &base, ROSTER_WORKFLOW, "on: [push]\n");
+    let mut h = Harness::new(item(&remote, &base, &c)).await;
+    h.checks(Some("success"), &RULES);
+    assert!(matches!(h.cycle().await, Step::Blocked(r) if r.starts_with("roster workflow")));
+    let ship = format!("{c}:refs/heads/main");
+    git(&remote.source, &["push", "--quiet", "origin", &ship]);
+    assert_eq!(h.cycle().await, Step::Observed("published".into()));
+    assert_eq!(report_kinds(&h), ["fix_target"], "no second report");
+    assert!(
+        h.peek(|m| m.receipts.is_empty()),
+        "nothing ran or was pushed"
+    );
 }
 
 #[tokio::test]
@@ -2249,6 +2277,21 @@ async fn shadow_computes_without_publication_mutations_or_reruns() {
         assert!(m.candidates.is_empty() && m.not_mechanical.is_empty());
     });
     assert_eq!(h.reruns(), 0);
+}
+
+/// Shadow logs a result that changes a roster workflow file as one the live
+/// loop would report and skip, never as a proposed push, and sends nothing.
+#[tokio::test]
+async fn shadow_logs_a_roster_workflow_change_as_would_ship_outside() {
+    let (remote, base) = seeded_remote();
+    let c = push_candidate(&remote, &base, ROSTER_WORKFLOW, "on: [push]\n");
+    let h = Harness::new(item(&remote, &base, &c)).await;
+    h.checks(Some("success"), &RULES);
+    let records = h.integrator.shadow_cycle("p").await.unwrap();
+    let record = records.iter().find(|r| r["result"].is_object()).unwrap();
+    assert_eq!(record["step"], "WouldShipOutside", "{record}");
+    assert_eq!(record["roster_workflows"], json!([ROSTER_WORKFLOW]));
+    assert!(h.peek(|m| m.reports.is_empty() && m.results.is_empty()));
 }
 
 // P6: a check that declares its inputs lets a candidate with unchanged inputs
