@@ -742,13 +742,16 @@ reports and only a human resolves one.
   whether or not the result also changes other gated paths. The report names
   no `repository_url` or `target_branch`, so it blocks only its own subject,
   and the service opens no fix task for it. Such a change can only land
-  outside the integrator: its owner ships the candidate commit with
-  `scripts/ship.py`, and once the target contains it the integrator observes
-  the subject as already contained (no push) and it completes as usual. If a
-  different commit was shipped, a human reopens the submission (or its author
-  revises it with `author_withdraw`) and completes the task with
-  `complete-external`. Either way a human then resolves the report. The
-  subject's `next_actions` give that route. It raises `ruleset_missing` (once per
+  outside the integrator: its owner ships it with `scripts/ship.py`, and once
+  the target holds it the integrator completes the subject on its own. For the
+  exact candidate the result equals the tip and is observed as already
+  contained (no push); for a rebased copy the merge of the candidate into the
+  new tip changes no path, so neither gate fires and the integrator lands a
+  merge commit whose tree equals the tip's. A human resolves the report only
+  after that, since resolving it does not unblock the item. If the subject is
+  instead revised or stays blocked, a human reopens the submission (or its
+  author revises it with `author_withdraw`) and completes the task with
+  `complete-external`. The subject's `next_actions` give that route. It raises `ruleset_missing` (once per
   freeze episode, which ends when the rules are back) and `target_rewritten`
   when it freezes a target. Its tip monitor compares each target's tip with
   the tip it recorded last: a tip that does not descend from it is

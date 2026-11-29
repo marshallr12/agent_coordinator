@@ -292,23 +292,29 @@ privilege gate.
 
 To land such a change:
 
-1. Ship the candidate commit itself with `python3 scripts/ship.py` from a clean
-   branch at that commit (see CONTRIBUTING.md), so its required checks run on it
-   and `main` fast-forwards to it.
-2. On its next cycle the integrator finds the target already contains the
-   candidate and closes the subject as already contained, with no push; the
-   task becomes done as usual.
-3. Resolve the report with a note naming the shipped commit.
+1. Ship the change with `python3 scripts/ship.py` from a clean branch (see
+   CONTRIBUTING.md), so its required checks run on the shipped commit. Ship the
+   candidate commit itself when `main` has not moved; `ship.py` only
+   fast-forwards, so if `main` moved, rebase the change onto it first.
+2. Leave the task alone: on its next cycle the integrator completes the subject
+   on its own. If you shipped the exact candidate, the target already contains
+   it and the integrator observes it as already contained, with no push. If you
+   shipped a rebased copy, merging the candidate into the new tip changes no
+   path, so neither gate fires and the integrator lands a merge commit whose
+   tree equals the target's. Either way the task becomes done as usual.
+3. Only then resolve the report, with a note naming the shipped commit. The
+   report is keyed by the submission, so resolving it early does not unblock
+   anything: the item is still skipped, but its task no longer shows the block.
 
-If `main` had moved and you shipped a rebased or otherwise different commit,
-the subject stays blocked. Then choose **Reopen for revision** on the task (or
-have its author run `agent-coordinator revise --reason-code author_withdraw`),
-because `complete-external` refuses a subject still in review or integration
-(`task_workflow_protected`), and choose **Complete as delivered externally**
-(see
+If the subject is revised (for example the shipped content differs from the
+candidate and the merge conflicts) or stays blocked, choose **Reopen for
+revision** on the task, or have its author run `agent-coordinator revise
+--reason-code author_withdraw`, because `complete-external` refuses a subject
+still in review or integration (`task_workflow_protected`). Then choose
+**Complete as delivered externally** (see
 [Completing a task delivered outside the coordinator](#completing-a-task-delivered-outside-the-coordinator)).
 A reopened task is claimable again, so first choose **Mark human-delivered** if
-supervisors would otherwise launch it. Resolve the report afterwards.
+supervisors would otherwise launch it.
 
 ### A failing target must not stall every landing
 

@@ -1,6 +1,8 @@
 //! Pre-cutover observation. This path calls only service/forge reads and
 //! local Git computation; it never enters the live cycle or publication path.
-use crate::{checks::ChecksSource, git, github::RepoId, integrate::Integrator, privilege, roster};
+use crate::integrate::{Integrator, Job};
+use crate::roster::{self, Roster};
+use crate::{checks::ChecksSource, git, github::RepoId, privilege};
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
@@ -48,29 +50,7 @@ impl<C: ChecksSource> Integrator<C> {
                 let record = if !git::merges_cleanly(&mirror, &x, &item.candidate_revision)? {
                     json!({"step": "WouldReviseConflict", "submission": item.submission_id, "t0": x})
                 } else {
-                    let result = self.compute_result(&job, &roster)?;
-                    let required = roster
-                        .checks
-                        .iter()
-                        .map(|c| c.workflow_path.clone())
-                        .collect::<Vec<_>>();
-                    let ship_outside =
-                        privilege::changed_roster_workflows(&mirror, &x, &result.r, &required)?;
-                    let gates = privilege::findings(&mirror, &x, &result.r, &required)?;
-                    let runs = self
-                        .checks
-                        .check_runs(repo.as_ref(), &result.r, &roster.checks)
-                        .await?;
-                    // A result that changes a roster workflow file would be
-                    // reported and skipped, never pushed.
-                    let step = if ship_outside.is_empty() {
-                        "WouldPush"
-                    } else {
-                        "WouldShipOutside"
-                    };
-                    json!({"step": step, "result": result, "privilege_findings": gates,
-                        "roster_workflows": ship_outside, "checks": runs,
-                        "authority_verified": false})
+                    self.shadow_proposal(&job, &roster, &repo).await?
                 };
                 let mut record = record;
                 record["time"] = json!(chrono::Utc::now().to_rfc3339());
@@ -84,5 +64,39 @@ impl<C: ChecksSource> Integrator<C> {
                 "project": project, "mode": "shadow", "step": "Idle"}));
         }
         Ok(records)
+    }
+
+    /// The shadow record for one item that merges cleanly: the R the live
+    /// loop would compute, its privilege findings and check runs. A result
+    /// that changes a roster workflow file would be reported and skipped
+    /// (`WouldShipOutside`), never pushed; any other is `WouldPush`.
+    async fn shadow_proposal(
+        &self,
+        job: &Job,
+        roster: &Roster,
+        repo: &Option<RepoId>,
+    ) -> Result<Value> {
+        let result = self.compute_result(job, roster)?;
+        let required: Vec<String> = roster
+            .checks
+            .iter()
+            .map(|c| c.workflow_path.clone())
+            .collect();
+        let (mirror, x) = (&job.mirror, &job.x);
+        let ship_outside = privilege::changed_roster_workflows(mirror, x, &result.r, &required)?;
+        let gates = privilege::findings(mirror, x, &result.r, &required)?;
+        let runs = self
+            .checks
+            .check_runs(repo.as_ref(), &result.r, &roster.checks)
+            .await?;
+        let step = if ship_outside.is_empty() {
+            "WouldPush"
+        } else {
+            "WouldShipOutside"
+        };
+        Ok(
+            json!({"step": step, "result": result, "privilege_findings": gates,
+            "roster_workflows": ship_outside, "checks": runs, "authority_verified": false}),
+        )
     }
 }

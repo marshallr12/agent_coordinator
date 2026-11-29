@@ -294,12 +294,14 @@ defined by [PLAN.md](../PLAN.md); this document records current behavior.
   roster binds each check to that file's blob at T0). It posts one `fix_target`
   report per submission with verdict `roster_workflow_changed` and the changed
   paths, skips the item while it integrates the others, and the subject's
-  `next_actions` give the route: ship the candidate with `scripts/ship.py`,
-  after which the integrator closes it as already contained (reopen and
-  `complete-external` only when a different commit was shipped). The
-  dashboard labels the report **Must ship outside the integrator**
-  with no allow or deny (`scripts/test_report_ship_outside.mjs` checks the
-  page in headless Chrome), and the shadow pass logs it as `WouldShipOutside`.
+  `next_actions` give the route: ship the change with `scripts/ship.py`, after
+  which the integrator completes the subject on its own (as already contained
+  for the exact candidate, or by landing a merge that changes nothing for a
+  rebased copy), with reopen and `complete-external` only if the subject is
+  revised or stays blocked instead. The dashboard labels the report
+  **Must ship outside the integrator** on the reports page and the task page,
+  with no allow or deny (`scripts/test_report_ship_outside.mjs` checks both in
+  headless Chrome), and the shadow pass logs it as `WouldShipOutside`.
 
 - A target that fails a required check no longer needs a human to clear every
   landing: the service opens one always-admitted fix task when a `target_failing`

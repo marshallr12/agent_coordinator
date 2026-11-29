@@ -1412,10 +1412,11 @@ async fn assert_skipped_without_repeating(h: &mut Harness) {
 }
 
 /// The route the report gives: once the owner ships the exact candidate
-/// with scripts/ship.py, the target contains it and the integrator closes
-/// the subject as already contained, with no push and no second report.
+/// with scripts/ship.py, the target contains it and the integrator observes
+/// R = T0 without a push or a second report (the real service records that
+/// observation as `already_contained`; this mock answers `published`).
 #[tokio::test]
-async fn a_shipped_roster_workflow_change_closes_as_already_contained() {
+async fn a_shipped_roster_workflow_change_closes_without_a_push() {
     let (remote, base) = seeded_remote();
     let c = push_candidate(&remote, &base, ROSTER_WORKFLOW, "on: [push]\n");
     let mut h = Harness::new(item(&remote, &base, &c)).await;
@@ -1428,6 +1429,32 @@ async fn a_shipped_roster_workflow_change_closes_as_already_contained() {
     assert!(
         h.peek(|m| m.receipts.is_empty()),
         "nothing ran or was pushed"
+    );
+}
+
+/// When `main` moved and the owner shipped a rebased copy of the change,
+/// merging the candidate into the new tip changes no path, so neither gate
+/// fires and the integrator completes the subject on its own, landing a
+/// merge commit whose tree equals the target's.
+#[tokio::test]
+async fn a_rebased_ship_of_a_roster_workflow_change_completes_with_an_empty_merge() {
+    let (remote, base) = seeded_remote();
+    let c = push_candidate(&remote, &base, ROSTER_WORKFLOW, "on: [push]\n");
+    let mut h = Harness::new(item(&remote, &base, &c)).await;
+    h.checks(Some("success"), &RULES);
+    assert!(matches!(h.cycle().await, Step::Blocked(r) if r.starts_with("roster workflow")));
+    advance_main(&remote, "other.txt");
+    let shipped = commit_message(&remote.source, ROSTER_WORKFLOW, "on: [push]\n", "ship");
+    git(&remote.source, &["push", "--quiet", "origin", "main"]);
+    assert_eq!(h.cycle().await, Step::Observed("published".into()));
+    assert_eq!(report_kinds(&h), ["fix_target"], "no second report");
+    let tip = remote_main(&remote);
+    let trees = |rev: &str| git(&remote.source, &["rev-parse", &format!("{rev}^{{tree}}")]);
+    git(&remote.source, &["fetch", "--quiet", "origin", "main"]);
+    assert_eq!(
+        trees(&tip),
+        trees(&shipped),
+        "the landed merge changes nothing"
     );
 }
 

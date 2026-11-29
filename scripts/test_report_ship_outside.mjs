@@ -1,7 +1,8 @@
 // Browser test of the integrator reports page for a result that changes a required check's own workflow
 // file (a `fix_target` report with verdict `roster_workflow_changed`): its card is labelled distinctly from a
 // privilege gate, names the changed workflow files, and its resolve dialog explains the scripts/ship.py route
-// and offers no allow/deny decision, while a privilege gate's dialog still does.
+// and offers no allow/deny decision, while a privilege gate's dialog still does. The task page's integration
+// block names the same finding.
 //
 //   CHROME_BIN=/path/to/chrome [CHROME_ARGS="--no-sandbox"] node scripts/test_report_ship_outside.mjs
 //
@@ -30,6 +31,15 @@ const reports = [
     details: { r: '6'.repeat(40), t0: '7'.repeat(40), workflows: [{ path: '.github/workflows/deploy.yml', reasons: ['new_file'] }] } },
 ];
 
+// A task waiting in integration whose integration is blocked by the ship-outside report.
+const blockedTask = {
+  id: 't1', title: 'Roster workflow task', description: 'Edits ci.yml.', revision: 2, kind: 'code', lifecycle: 'open', work_status: 'waiting_integration', created_at: '2026-11-29T08:00:00Z', acceptance_criteria: [],
+  attempts: [], checkpoints: [], lifecycle_events: [], replaces: [], job_evidence: { jobs: [], reservations: [], job_total: 0 },
+  workflow: { phase: 'integration', blockers: [], activities: [], next_actions: ['Integration is blocked: land the change with scripts/ship.py.'],
+    submission: { id: 's1', task_id: 't1', kind: 'code', summary: 'Candidate', candidate_revision: '8'.repeat(40), candidate_tree: '9'.repeat(40), candidate_ref: 'refs/fixture', task_revision: 2, project_policy_revision: 3, acceptance_evidence: [] },
+    integration_blocked: { report_id: 'report-ship', kind: 'fix_target', verdict: 'roster_workflow_changed', result_revision: '5'.repeat(40), requires_human: true, fix_task: null } },
+};
+
 function json(response, data, status = 200) {
   response.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
   response.end(JSON.stringify({ data }));
@@ -47,6 +57,7 @@ async function route(request, response) {
   if (path === '/api/v1/projects') return json(response, { items: projects });
   if (path === '/api/v1/projects/p1/orientation') return json(response, { project: policy, policy_revision: policy.policy_revision });
   if (path === '/api/v1/projects/p1/integrator/reports') return json(response, { items: reports, next_before: null });
+  if (path === '/api/v1/projects/p1/tasks/t1') return json(response, blockedTask);
   json(response, { items: [], next_cursor: null });
 }
 
@@ -127,7 +138,7 @@ async function checkReports({ evaluate }) {
   assert(gate.heading === 'Privilege gate', `A privilege gate keeps its label, saw "${gate.heading}".`);
   const shipDialog = await evaluate(dialogOf('report-ship'));
   assert(!shipDialog.decision, 'Resolving a ship-outside report must not offer allow or deny.');
-  assert(['scripts/ship.py', 'already contained', 'delivered externally'].every((part) => shipDialog.description.includes(part)), `The dialog must explain the ship route and its fallback: ${shipDialog.description}`);
+  assert(['scripts/ship.py', 'completes the task on its own', 'only after that', 'delivered externally'].every((part) => shipDialog.description.includes(part)), `The dialog must explain the ship route and its fallback: ${shipDialog.description}`);
   const gateDialog = await evaluate(dialogOf('report-gate'));
   assert(gateDialog.decision, 'A privilege gate still asks for allow or deny.');
 }
@@ -151,7 +162,12 @@ async function main() {
     await page.send('Page.navigate', { url: `http://127.0.0.1:${serverPort}/#/projects/p1/reports` });
     await page.waitPage("!document.querySelector('#reports-view').hidden && document.querySelectorAll('#reports-list .report-card').length === 2", 'reports page');
     await checkReports(page);
-    console.log('PASS: a roster_workflow_changed report is labelled apart from a privilege gate, names the changed workflow file, and its resolve dialog explains the scripts/ship.py route without an allow/deny decision.');
+    await page.send('Page.navigate', { url: 'about:blank' });
+    await page.send('Page.navigate', { url: `http://127.0.0.1:${serverPort}/#/projects/p1/task/t1` });
+    await page.waitPage("document.querySelector('#task-detail-heading')?.textContent === 'Roster workflow task' && [...document.querySelectorAll('#workflow-content strong')].some((node) => node.textContent === 'Integration blocked')", 'task page');
+    const block = await page.evaluate("[...document.querySelectorAll('#workflow-content .inline-alert')].find((node) => node.querySelector('strong')?.textContent === 'Integration blocked').textContent");
+    assert(block.includes('Report Must ship outside the integrator') && block.includes('report-ship'), `The task page must name the ship-outside finding: ${block}`);
+    console.log('PASS: a roster_workflow_changed report is labelled apart from a privilege gate on the reports page and the task page, names the changed workflow file, and its resolve dialog explains the scripts/ship.py route without an allow/deny decision.');
   } finally {
     socket?.close();
     if (chrome.pid && chrome.exitCode === null) { const exited = once(chrome, 'exit'); chrome.kill('SIGTERM'); await exited; }
