@@ -877,11 +877,11 @@ fails is recorded as `prepare_result` with its reason.
 
 Use separate least-privilege virtual service accounts for `AgentcSupervisor`,
 `AgentcImplementer`, `AgentcReviewer`, `AgentcEgress` and `AgentcPublication`.
-On the installed host these are `NT SERVICE\agentc-supervisor`, the two
-runner services `agentc-runner-implementer` and `agentc-runner-reviewer`
-(the owner's decision of step 8b, which replaced the single
-`agentc-runner` built in phases 4 to 7), `agentc-egress` and
-`agentc-publication`.
+What phases 4 to 7 built is `NT SERVICE\agentc-supervisor`, one runner
+`agentc-runner` for both roles, `agentc-egress` and `agentc-publication`.
+Step 8b decided (not yet built) that two runner services,
+`agentc-runner-implementer` and `agentc-runner-reviewer`, replace
+`agentc-runner`; see [step 8b](#step-8b-a-runner-account-per-role-decided-2026-11-28).
 None is an administrator or LocalSystem worker. Deny interactive logon; grant
 only the service and object rights each component actually needs. Inventory token
 privileges and groups during installation and acceptance; never assume the
@@ -1805,18 +1805,21 @@ credentials **8d**.
 
 Task `c87010e8-112c-4b31-ad77-60821d0844cb`, on MiniAir.
 
-**The owner's decision.** Implementer and reviewer launches are made by two
-runner services, each its own virtual service account:
+**The owner's decision.** Implementer and reviewer launches are to be made
+by two runner services, each its own virtual service account:
 `NT SERVICE\agentc-runner-implementer` and
-`NT SERVICE\agentc-runner-reviewer`. They replace the single
-`agentc-runner`. Every launch keeps its own less-privileged AppContainer
-package, as before; the accounts are a second boundary, between the roles,
-not a replacement for the package between launches.
+`NT SERVICE\agentc-runner-reviewer`, replacing the single `agentc-runner`.
+Every launch keeps its own less-privileged AppContainer package, as before;
+the accounts add a second boundary, between the roles, and do not replace
+the package between launches. Until the work below lands, the installer
+still creates `agentc-runner` alone.
 
 **Why.** What was built through step 8a is one account that makes every
 launch, and the launcher cannot switch accounts
 ([the Windows backend](#the-windows-backend)), so separate roles need
-separate runner services. The owner chose them for three reasons:
+separate runner services. The owner was offered one runner account or two,
+with a recommendation for two, and accepted it. The reasons put to the
+owner:
 
 - *Hive reach.* A launch can open the registry hive of the account it runs
   as (the role account's own `Environment` key stayed readable in the
@@ -1841,22 +1844,25 @@ and ran. But it would have left both roles behind the package alone, kept
 anything secret out of a hive every launch can read, and needed step 8c to
 give every launch its own credential rather than one per role.
 
-**What follows from it.**
+**What follows from it.** None of this is built yet. The first two items
+were put to the owner; the rest is this step's proposed design.
 
-- `windows-host install`, `status`, `update` and `uninstall` manage five
-  services: the supervisor, both runners, egress and publication. Each
-  runner has its own protected state directory and launch journal, and
-  uninstall sweeps the launch profiles each runner's journal names.
-- Each runner has its own pipe, admitting only the supervisor. The
-  supervisor sends a launch to the runner of its role, and a runner refuses a
-  `prepare` for the other role.
-- The brokers admit both runner accounts and take a launch's role from the
-  runner account Windows reports for the control client, not from the
-  request. Publication is still refused to a reviewer launch.
-- Step 8c puts each role's coordinator credential in that role's protected
-  state.
+- Decided: `windows-host install`, `status` and `uninstall` are to manage
+  both runner accounts, and the token of each installed service is to be
+  inventoried running.
+- Decided: step 8c is to put each role's coordinator credential where only
+  that role's runner can open it.
+- Proposed: each runner has its own protected state directory, launch
+  journal and pipe, the pipe admitting only the supervisor. The supervisor
+  sends a launch to the runner of its role, and a runner refuses a `prepare`
+  for the other role. Uninstall sweeps the launch profiles each runner's
+  journal names.
+- Proposed: the brokers admit both runner accounts and take a launch's role
+  from the runner account Windows reports for the control client, not from
+  the request. Publication stays refused to a reviewer launch.
 
-What was built and demonstrated is recorded below as the work lands.
+Each item is marked built, and what was demonstrated is recorded, as the
+work lands.
 
 ## Local broker contracts
 
