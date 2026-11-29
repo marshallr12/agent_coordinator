@@ -627,6 +627,7 @@ class SysvEgressScript(unittest.TestCase):
                   .replace("--retry 5 ", f"--retry {retry} ").replace("start-stop-daemon", "/sbin/start-stop-daemon"))
         self.assertNotIn("agentc-egress.", script)
         (d / "initd").write_text(script)
+        (d / "initd").chmod(0o755)  # restart runs "$0" stop && "$0" start, so the script must be executable
         self.addCleanup(lambda: self.kill_proxy(self.recorded(d / "pid")))
         return str(d / "initd")
 
