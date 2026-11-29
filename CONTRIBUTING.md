@@ -42,7 +42,11 @@ Human changes reach `main` only as fast-forwards to commits whose required
 checks are already green. Run `python3 scripts/ship.py` from a clean,
 committed branch: it pushes HEAD to `ac/human/<branch>`, waits for
 *Coordination checks* and *Documentation checks* to succeed on that exact
-commit, then fast-forwards `main` and confirms the remote tip. The Actions wait
+commit, then fast-forwards `main` and confirms the remote tip. Only the `push`
+runs that its own push registers on `ac/human/<branch>` count; runs of the same
+commit on other branches or events, or registered before the push, are ignored.
+If `ac/human/<branch>` already points at the commit, its existing push runs are
+judged instead. The Actions wait
 has a monotonic 1,800-second overall deadline, including each `gh` query and
 polling delay; `--checks-timeout SECONDS` accepts a positive, finite override.
 Each query is capped at 300 seconds within that overall budget. Required

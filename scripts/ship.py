@@ -6,6 +6,16 @@ GitHub Actions workflow succeeds on that exact commit, then fast-forwards
 ``main`` to it. It never force-pushes, and success is judged by reading the
 remote back, never by a push exit code.
 
+Only the runs started by ship's own push count: ``push`` runs of the commit on
+``ac/human/<name>`` that were not registered before the push. Runs of the same
+commit on other branches, from other events or from an earlier push of another
+branch tip are ignored, so they cannot approve the commit before the push's own
+runs are registered. When ``ac/human/<name>`` already points at the commit (for
+example, re-running ship after a timeout), the push starts no runs, so the
+branch's existing push runs of the commit are judged instead; if any required
+workflow has none there yet, ship still allows the usual appearance window,
+because an interrupted earlier push's runs may still be registering.
+
 The selected remote is resolved once to literal fetch and push URL snapshots
 naming one GitHub repository; every later Git and gh operation uses those
 snapshots. Git would re-resolve a literal URL through a configured remote of
@@ -30,6 +40,7 @@ POLL_SECONDS = 15
 APPEAR_TIMEOUT_SECONDS = 300
 QUERY_TIMEOUT_SECONDS = 300
 CHECKS_TIMEOUT_SECONDS = 1800
+RUN_LIST_LIMIT = 100
 
 
 def run(*args, check=True, timeout=None):
@@ -169,16 +180,46 @@ def validated_remote(remote):
     return fetch_url, push_url, repository
 
 
-def runs_for(sha, repository, timeout=None):
-    """Lists the latest run of each required workflow on sha in repository."""
-    fields = "databaseId,workflowName,status,conclusion,createdAt"
+def list_runs(sha, repository, branch, timeout=None):
+    """Lists the push runs of sha on branch in repository, oldest first.
+
+    gh filters by branch and event; the same filters are applied again here so
+    a gh that ignored one cannot let another branch's or event's run through.
+    """
+    fields = "databaseId,workflowName,status,conclusion,createdAt,headBranch,event"
     # A full github.com host stops GH_HOST from redirecting the query.
     runs = json.loads(run("gh", "run", "list", "--repo", f"github.com/{repository}",
-                          "--commit", sha, "--json", fields, timeout=timeout))
+                          "--commit", sha, "--branch", branch, "--event", "push",
+                          "--limit", str(RUN_LIST_LIMIT), "--json", fields, timeout=timeout))
+    own = [r for r in runs if r.get("headBranch") == branch and r.get("event") == "push"]
+    return sorted(own, key=lambda r: r["createdAt"])
+
+
+def runs_for(sha, repository, branch, known_ids=frozenset(), timeout=None):
+    """Maps each required workflow to its latest push run of sha on branch,
+    leaving out the runs in known_ids (those registered before ship's push)."""
     latest = {}
-    for item in sorted(runs, key=lambda r: r["createdAt"]):
-        latest[item["workflowName"]] = item
+    for item in list_runs(sha, repository, branch, timeout=timeout):
+        if item["databaseId"] not in known_ids:
+            latest[item["workflowName"]] = item
     return {name: latest[name] for name in REQUIRED_WORKFLOWS if name in latest}
+
+
+def runs_before_push(push_url, sha, repository, branch):
+    """The run IDs that cannot belong to ship's coming push of sha to branch.
+
+    When branch already points at sha the push starts no runs, and the existing
+    push runs of sha on branch came from pushing this same commit to this same
+    branch, so none is excluded. Otherwise every run already registered for sha
+    on branch predates the push and is excluded.
+    """
+    if remote_tip(push_url, branch) == sha:
+        return frozenset()
+    try:
+        runs = list_runs(sha, repository, branch, timeout=QUERY_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired:
+        sys.exit(f"ship: GitHub Actions query timed out before pushing {sha}")
+    return frozenset(r["databaseId"] for r in runs)
 
 
 def positive_seconds(value):
@@ -192,8 +233,10 @@ def positive_seconds(value):
     return seconds
 
 
-def wait_for_checks(sha, repository, checks_timeout=CHECKS_TIMEOUT_SECONDS):
-    """Wait for checks on sha within monotonic appearance and overall deadlines."""
+def wait_for_checks(sha, repository, branch, known_ids=frozenset(),
+                    checks_timeout=CHECKS_TIMEOUT_SECONDS):
+    """Wait for the required push runs of sha on branch, other than known_ids,
+    to succeed within monotonic appearance and overall deadlines."""
     started = time.monotonic()
     deadline = started + positive_seconds(checks_timeout)
     appear_deadline = started + APPEAR_TIMEOUT_SECONDS
@@ -214,7 +257,7 @@ def wait_for_checks(sha, repository, checks_timeout=CHECKS_TIMEOUT_SECONDS):
         if missing:
             remaining = min(remaining, appear_deadline - now)
         try:
-            runs = runs_for(sha, repository, timeout=remaining)
+            runs = runs_for(sha, repository, branch, known_ids, timeout=remaining)
         except subprocess.TimeoutExpired:
             require_budget(time.monotonic())
             sys.exit(f"ship: GitHub Actions query timed out on {sha}")
@@ -263,9 +306,10 @@ def main():
     fetch_url, push_url, repository = validated_remote(args.remote)
     require_fast_forward(fetch_url, args.target, sha)
     human = f"ac/human/{args.name}"
+    known_ids = runs_before_push(push_url, sha, repository, human)
     push_and_confirm(push_url, sha, human, f"{human} does not point at {sha[:12]}")
-    print(f"ship: waiting for {', '.join(REQUIRED_WORKFLOWS)} on {sha[:12]}")
-    wait_for_checks(sha, repository, checks_timeout=args.checks_timeout)
+    print(f"ship: waiting for {', '.join(REQUIRED_WORKFLOWS)} on {sha[:12]} pushed to {human}")
+    wait_for_checks(sha, repository, human, known_ids, checks_timeout=args.checks_timeout)
     require_fast_forward(fetch_url, args.target, sha)
     push_and_confirm(push_url, sha, args.target,
                      f"{args.target} was not fast-forwarded to {sha[:12]}")

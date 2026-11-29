@@ -197,7 +197,8 @@ class ShipTestCase(unittest.TestCase):
                     alias_push_url = "git@github.com:Other/Unchecked.git"
                 runs = [] if polls == 1 else [
                     {"databaseId": index, "workflowName": name, "status": "completed",
-                     "conclusion": conclusion, "createdAt": "2026-10-02T00:00:00Z"}
+                     "conclusion": conclusion, "createdAt": "2026-10-02T00:00:00Z",
+                     "headBranch": "ac/human/candidate", "event": "push"}
                     for index, name in enumerate(ship.REQUIRED_WORKFLOWS)
                 ]
                 return completed(args, json.dumps(runs))
@@ -259,7 +260,9 @@ class MainTests(ShipTestCase):
         # use those URLs even if the remote now names a different repository.
         self.assertEqual(len([args for args in self.calls if args[1] == "remote"]), 2)
         network_calls = [args for args in self.calls if args[1] in ("fetch", "push", "ls-remote")]
-        self.assertEqual(len(network_calls), 6)
+        # Seven: the pre-push read of the human branch (for the run snapshot)
+        # adds one ls-remote to the two fetches, two pushes and two readbacks.
+        self.assertEqual(len(network_calls), 7)
         for args in network_calls:
             if args[1] == "fetch":
                 self.assertEqual(args[3], "https://github.com/Owner/Repo.git")
@@ -285,7 +288,12 @@ class MainTests(ShipTestCase):
         with self.assertRaisesRegex(SystemExit, "does not point"):
             self.invoke(human_tip=MOVED)
         self.assertEqual(len([args for args in self.calls if args[1] == "push"]), 1)
-        self.assertFalse(any(args[0] == "gh" for args in self.calls))
+        # The human branch pointed elsewhere, so only the pre-push run snapshot
+        # queried gh; nothing waited on checks after the failed readback.
+        push = next(i for i, args in enumerate(self.calls) if args[1] == "push")
+        gh_calls = [i for i, args in enumerate(self.calls) if args[0] == "gh"]
+        self.assertEqual(len(gh_calls), 1)
+        self.assertLess(gh_calls[0], push)
 
     def test_target_readback_mismatch_refuses_success(self):
         with self.assertRaisesRegex(SystemExit, "was not fast-forwarded"):

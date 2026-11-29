@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deadline tests for ship; all subprocesses and clocks are mocked."""
+"""Deadline and own-run tests for ship; all subprocesses and clocks are mocked."""
 
 from collections import deque
 import importlib.util
@@ -16,16 +16,21 @@ SHIP = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(SHIP)
 SHA = "1234567890abcdef" * 2 + "12345678"
 REPO = "Owner/Repo"
+BRANCH = "ac/human/topic"
 
 
-def actions(status="in_progress", conclusion=None):
+def actions(status="in_progress", conclusion=None, first_id=0, branch=BRANCH, event="push",
+            created="2026-10-02T00:00:00Z"):
+    """One run per required workflow of SHA, as gh run list reports them."""
     return [
         {
-            "databaseId": index,
+            "databaseId": first_id + index,
             "workflowName": name,
             "status": status,
             "conclusion": conclusion,
-            "createdAt": "2026-10-02T00:00:00Z",
+            "createdAt": created,
+            "headBranch": branch,
+            "event": event,
         }
         for index, name in enumerate(SHIP.REQUIRED_WORKFLOWS)
     ]
@@ -47,7 +52,9 @@ class FakeClock:
         self.now += duration
 
 
-class ShipDeadlineTests(unittest.TestCase):
+class ShipHarness(unittest.TestCase):
+    """Mocks gh, sleep and the monotonic clock; no real process can start."""
+
     def setUp(self):
         self.clock = FakeClock()
         self.calls = []
@@ -68,6 +75,8 @@ class ShipDeadlineTests(unittest.TestCase):
         self.assertEqual(args[:3], ("gh", "run", "list"))
         self.assertEqual(args[args.index("--commit") + 1], SHA)
         self.assertEqual(args[args.index("--repo") + 1], f"github.com/{REPO}")
+        self.assertEqual(args[args.index("--branch") + 1], BRANCH)
+        self.assertEqual(args[args.index("--event") + 1], "push")
         self.assertTrue(kwargs["text"])
         self.assertTrue(kwargs["capture_output"])
         self.assertGreater(kwargs["timeout"], 0)
@@ -91,7 +100,7 @@ class ShipDeadlineTests(unittest.TestCase):
 
     def assert_exit(self, message, timeout=SHIP.CHECKS_TIMEOUT_SECONDS):
         with self.assertRaises(SystemExit) as error:
-            SHIP.wait_for_checks(SHA, REPO, checks_timeout=timeout)
+            SHIP.wait_for_checks(SHA, REPO, BRANCH, checks_timeout=timeout)
         self.assertIn(message, str(error.exception))
         self.assertIn(SHA, str(error.exception))
 
@@ -101,6 +110,9 @@ class ShipDeadlineTests(unittest.TestCase):
             self.assertLessEqual(duration, SHIP.POLL_SECONDS)
             self.assertLessEqual(started + duration, deadline)
 
+
+
+class ShipDeadlineTests(ShipHarness):
     def test_pending_forever_uses_the_default_overall_deadline(self):
         self.assertEqual(SHIP.CHECKS_TIMEOUT_SECONDS, 1800)
         self.assert_exit("timed out")
@@ -147,7 +159,7 @@ class ShipDeadlineTests(unittest.TestCase):
                 self.calls.clear()
                 self.responses.clear()
                 self.responses.extend([actions()] * 21 + [actions("completed", "success")])
-                SHIP.wait_for_checks(SHA, REPO, checks_timeout=budget)
+                SHIP.wait_for_checks(SHA, REPO, BRANCH, checks_timeout=budget)
                 self.assertEqual(self.clock.now, self.clock.started + 315)
                 self.assertEqual(len(self.calls), 22)
                 self.assertTrue(all(timeout == 300 for _, timeout in self.calls))
@@ -200,7 +212,7 @@ class ShipDeadlineTests(unittest.TestCase):
 
     def test_completed_success_returns_without_polling(self):
         self.default_runs = actions("completed", "success")
-        SHIP.wait_for_checks(SHA, REPO)
+        SHIP.wait_for_checks(SHA, REPO, BRANCH)
         self.assertEqual(self.calls, [(1000.0, 300.0)])
         self.assertEqual(self.clock.sleeps, [])
 
@@ -209,7 +221,7 @@ class ShipDeadlineTests(unittest.TestCase):
             self.delayed(2, actions()),
             self.delayed(1, actions("completed", "success")),
         ])
-        SHIP.wait_for_checks(SHA, REPO, checks_timeout=20)
+        SHIP.wait_for_checks(SHA, REPO, BRANCH, checks_timeout=20)
         self.assertEqual(self.calls, [(1000.0, 20.0), (1017.0, 3.0)])
         self.assertEqual(self.clock.now, self.clock.started + 18)
         self.assertEqual(self.clock.sleeps, [(1002.0, 15)])
@@ -258,7 +270,103 @@ class ShipDeadlineTests(unittest.TestCase):
                      mock.patch.object(SHIP.sys, "argv", argv), \
                      mock.patch.object(SHIP.sys, "stdout", new_callable=io.StringIO):
                     SHIP.main()
-                    wait.assert_called_once_with(SHA, REPO, checks_timeout=expected)
+                    wait.assert_called_once_with(SHA, REPO, "ac/human/topic", frozenset(),
+                                                 checks_timeout=expected)
+        self.process.assert_not_called()
+
+
+class ShipOwnRunsTests(ShipHarness):
+    """Only push runs on ship's branch that its own push registered may decide."""
+
+    def wait(self, known_ids=frozenset(), timeout=SHIP.CHECKS_TIMEOUT_SECONDS):
+        SHIP.wait_for_checks(SHA, REPO, BRANCH, known_ids, checks_timeout=timeout)
+
+    def test_stale_success_from_other_branches_and_events_is_ignored_while_own_runs_pend(self):
+        stale = (actions("completed", "success", first_id=50, branch="main")
+                 + actions("completed", "success", first_id=60, event="pull_request"))
+        self.responses.extend([stale, stale + actions(first_id=10),
+                               stale + actions("completed", "success", first_id=10)])
+        self.wait()
+        self.assertEqual(len(self.calls), 3)
+        self.assertEqual(len(self.clock.sleeps), 2)
+
+    def test_runs_registered_before_the_push_cannot_approve_the_commit(self):
+        earlier = actions("completed", "success", first_id=0)
+        self.default_runs = earlier
+        with self.assertRaises(SystemExit) as error:
+            self.wait(known_ids=frozenset({0, 1}))
+        self.assertIn("never started", str(error.exception))
+        self.assertEqual(self.clock.now, self.clock.started + 300)
+
+    def test_own_failure_after_an_earlier_success_fails_the_ship(self):
+        earlier = actions("completed", "success", first_id=0, created="2026-10-01T00:00:00Z")
+        own = actions("completed", "success", first_id=10)
+        own[1]["conclusion"] = "failure"
+        self.responses.extend([earlier, earlier + actions(first_id=10), earlier + own])
+        with self.assertRaises(SystemExit) as error:
+            self.wait(known_ids=frozenset({0, 1}))
+        self.assertIn("Documentation checks did not succeed", str(error.exception))
+        self.assertIn(SHA, str(error.exception))
+
+    def test_own_success_after_earlier_runs_is_accepted(self):
+        earlier = actions("completed", "failure", first_id=0, created="2026-10-01T00:00:00Z")
+        self.responses.extend([earlier, earlier + actions("completed", "success", first_id=10)])
+        self.wait(known_ids=frozenset({0, 1}))
+        self.assertEqual(len(self.calls), 2)
+
+    def test_rows_gh_should_have_filtered_out_are_ignored(self):
+        rows = actions("completed", "success", branch="main") + actions(
+            "completed", "success", first_id=10, event="workflow_dispatch")
+        self.default_runs = rows
+        self.assertEqual(SHIP.list_runs(SHA, REPO, BRANCH, timeout=10), [])
+        self.default_runs = rows + actions(first_id=20)
+        self.assertEqual([r["databaseId"] for r in SHIP.list_runs(SHA, REPO, BRANCH, timeout=10)],
+                         [20, 21])
+
+
+class RunsBeforePushTests(ShipHarness):
+    """The pre-push snapshot of runs that cannot belong to ship's push."""
+
+    def snapshot(self, tip):
+        with mock.patch.object(SHIP, "remote_tip", return_value=tip) as remote:
+            known = SHIP.runs_before_push("push-url", SHA, REPO, BRANCH)
+        remote.assert_called_once_with("push-url", BRANCH)
+        return known
+
+    def test_branch_already_at_the_commit_keeps_its_existing_push_runs(self):
+        self.assertEqual(self.snapshot(SHA), frozenset())
+        self.assertEqual(self.calls, [])
+
+    def test_runs_registered_before_a_moving_push_are_excluded(self):
+        self.default_runs = actions("completed", "success", first_id=7)
+        self.assertEqual(self.snapshot("f" * 40), frozenset({7, 8}))
+        self.assertEqual(self.snapshot(""), frozenset({7, 8}))
+
+    def test_hung_snapshot_query_stops_before_pushing(self):
+        self.responses.append(self.hung)
+        with self.assertRaises(SystemExit) as error:
+            self.snapshot("")
+        self.assertIn("before pushing", str(error.exception))
+        self.assertEqual(self.calls, [(1000.0, 300)])
+
+    def test_main_takes_the_snapshot_before_pushing_and_waits_on_it(self):
+        order = mock.Mock()
+        order.snapshot.return_value = frozenset({3})
+        with mock.patch.object(SHIP, "run", return_value="topic"), \
+             mock.patch.object(SHIP, "clean_head", return_value=SHA), \
+             mock.patch.object(SHIP, "validated_remote", return_value=("f", "p", REPO)), \
+             mock.patch.object(SHIP, "require_fast_forward"), \
+             mock.patch.object(SHIP, "runs_before_push", order.snapshot), \
+             mock.patch.object(SHIP, "push_and_confirm", order.push), \
+             mock.patch.object(SHIP, "wait_for_checks", order.wait), \
+             mock.patch.object(SHIP.sys, "argv", ["ship.py", "--name", "topic"]), \
+             mock.patch.object(SHIP.sys, "stdout", new_callable=io.StringIO):
+            SHIP.main()
+        names = [call[0] for call in order.mock_calls]
+        self.assertEqual(names, ["snapshot", "push", "wait", "push"])
+        order.snapshot.assert_called_once_with("p", SHA, REPO, BRANCH)
+        order.wait.assert_called_once_with(SHA, REPO, BRANCH, frozenset({3}),
+                                           checks_timeout=SHIP.CHECKS_TIMEOUT_SECONDS)
         self.process.assert_not_called()
 
 
