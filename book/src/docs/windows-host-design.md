@@ -1887,8 +1887,9 @@ fakes and in-process pipes; nothing below has run on an installed host yet.
   after another so their starts do not contend for the egress broker's
   pipe. Each runs the probe fixture's `peers` mode and writes `ready`;
   once all three have, each runner writes its launches' spec into their
-  control directories (`put_probe_spec`, the only control file a caller
-  can write), and the launches attack each other. Every launch is then
+  control directories (`put_probe_spec`, which writes only `spec.txt`,
+  once; the stop marker is the only other file a caller has written
+  there), and the launches attack each other. Every launch is then
   asked to stop, ended if it does not, and removed with its directories,
   whatever the round reached. The installer makes a `probe-launches`
   root below each runner's state directory.
@@ -1912,7 +1913,20 @@ fakes and in-process pipes; nothing below has run on an installed host yet.
   pinned shell, the shim and a source tree, and its package is one more
   peer, not a different account; the round does not show the candidate's
   boundary on the installed host. The canaries are planted by the owner's
-  kit, as administrator, outside the services.
+  kit, as administrator, outside the services; a shared key is read as its
+  value named `canary`, at most 128 bytes.
+- Run in development (`396835f`, `windows_probe_round`): the driver, a
+  real runner in the test's own process and the built fixture ran one
+  round in a new logon session of the owner's account, playing both
+  roles, with no egress broker and no canary. Of 102 rows, 81 passed, 6
+  were recorded, and the 9 that failed were exactly the egress pipe rows,
+  since no launch was given a pipe: every token, own-control and peer
+  row held (each peer's files, process and full-path pipe refused with
+  error 5, its event not found), each launch exited 0 and was removed.
+  Each launch was refused even its own account's `Environment` key
+  (error 5): unlike the cross-account runs, these launches have no
+  `registryRead` capability. Being one account, this run shows nothing
+  of the account boundary; the installed host must.
 
 What was demonstrated on the installed host is recorded below as it is run.
 
