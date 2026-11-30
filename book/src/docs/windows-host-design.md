@@ -2054,6 +2054,33 @@ What this round shows, and what it leaves:
   this round, only the pipe opened; CONNECT through the installed broker
   was shown in step 6d and its follow-up.
 
+**Not run.** The native tests that need installed or registered services
+are ignored and were not run for this step, so they count for nothing
+here: `install_registers_the_host_once_and_repairs_only_what_drifts` and
+`a_registered_host_updates_rolls_back_and_uninstalls` (each registers the
+five services), and the owner-attended egress and publication tests that
+need the installed brokers. The installed rounds above ran `install`,
+`status` and `uninstall` on the host; no installed `update` was run.
+`windows_probe_round` runs a round only when `AGENTC_TEST_PROBE_FIXTURE`
+names a built fixture; its runs are the development rounds above.
+
+**Evidence.** The kit and both installed rounds' evidence are coordinator
+artifact `36568acd-6690-4ab6-a971-2bbb46ef7b7f`, pinned, one zip of
+123 374 bytes with SHA-256
+`3ac4a6b5f9892b1ea8d28e86934ecff242e57958d7aaa10c57659f35f08fbca0`: the
+kit's scripts, the expected outcomes written before each round, every
+step's log with each command, its output and its exit code, the
+installer's reports, the probe evidence, service logs, journals and
+heartbeats collected after each round, and the before and after
+baselines. The second round is below `evidence/`, the first below
+`evidence-attempt1/` with the development rounds' red and green evidence.
+`MANIFEST.txt` gives the SHA-256 of the four binaries, which are not in
+the archive. It was packed by registered job
+`2fcee99e-648b-4160-bdc5-ff2a947dd0df` from a copy of the kit in which
+the owner's account name is replaced with `OWNER` (`SANITIZED.txt` lists
+the two files that changed), then downloaded again and its hash checked.
+Times there are UTC.
+
 ## Local broker contracts
 
 Named pipes are local-only, reject remote clients, and have an explicit DACL.
