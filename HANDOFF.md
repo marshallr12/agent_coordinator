@@ -73,8 +73,9 @@ on 2026-11-21. This section keeps only what a new session needs.
   - MINIAIR's CLI must move to `c05a052` (else `client_upgrade_required`).
   - Ruleset bypass from `180fab91`: add the integrator GitHub App to the bypass list (mode
     Always) if exempt subjects should land while a required check is red. Not done.
-  - `e6685dbf` (P6 third window): planned, human-delivered. The owner supplies the 20 value
-    tasks and admits it. Decided: median ready→Done, staggered release, baseline recomputed with
+  - `e6685dbf` (P6 third window): **open since 2026-11-30 15:13:29 UTC (window 3 running to
+    12-14 15:13:29 UTC; latest bullet below)**, human-delivered. The owner supplied the 20 value
+    tasks; the agent admitted it in the owner's browser at the owner's request. Decided: median ready→Done, staggered release, baseline recomputed with
     the same measure, no cron observer, mxmini keeps quiet hours.
     **Preparation done 2026-11-21 (owner's pick; read-only, nothing created in the
     coordinator)**, files in `~/.local/state/agent-coordinator-evidence/p6-window3-prep/`:
@@ -235,7 +236,12 @@ on 2026-11-21. This section keeps only what a new session needs.
       read-back: revision 2, open and ready, `opened_at` 15:13:29.064Z, no other field
       changed. `p6-window3-prep/window.json` is pinned with start = that `opened_at` and
       end 2026-12-14T15:13:29.064Z, plus the 20 ids and times, the script digests and the
-      start-difference note (sha256 in `window.json.sha256`). **Next:** none until the exit
+      start-difference note (sha256 in `window.json.sha256`). After pinning, before any
+      audit run, `assemble.py` was corrected and re-hashed (recorded in `window.json`
+      `digest_corrections`): canaries judged per whole UTC day the window touches (the daily
+      runs at ~00:37/05:03 UTC precede a 15:13 start), and HRI records counted from each
+      task's own counting start. `read-db.py` and `fetch-main-activity.py` were checked with
+      the pinned file. Start-day section added to `PRECONDITIONS.md`. **Next:** none until the exit
       audit after 12-14 15:13 UTC. Do not open the 20 by hand.
     - **Rollout scripts prepared 2026-11-22 (owner's pick; local files only):**
       `~/.local/state/agent-coordinator-evidence/rollout-main-prep/` (`README.md` first).
