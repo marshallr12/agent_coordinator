@@ -2079,7 +2079,7 @@ the archive. It was packed by registered job
 `2fcee99e-648b-4160-bdc5-ff2a947dd0df` from a copy of the kit in which
 the owner's account name is replaced with `OWNER` (`SANITIZED.txt` lists
 the two files that changed), then downloaded again and its hash checked.
-Times there are UTC.
+The kit's logs give MiniAir's local time with its offset (UTC-5).
 
 ## Local broker contracts
 
