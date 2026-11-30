@@ -214,6 +214,29 @@ on 2026-11-21. This section keeps only what a new session needs.
       `4372ea4c` (and at 18:00 `752597b3`) open before the window starts: the owner decides
       whether to push their openings back. Next-session prompt saved as
       `~/Downloads/2026-11-30_agent-coordinator-prompt.txt`.
+    - **Window 3 started 2026-11-30 15:13:29 UTC; `window.json` pinned.** The session began
+      at 15:02 UTC, after the 14:00 deadline. `4372ea4c` had opened at 14:00:01Z and was
+      claimed at 14:00:23Z and submitted at 14:50Z (waiting review), all before the start.
+      **Owner decisions 11-30:** count `4372ea4c` in window 3 (the 1 h 13 min start
+      difference is noted, not critical); leave `752597b3` at 18:00 UTC. Start-day checks
+      all met (evidence `p6-window3-start-20261130/`): canary ok on UTC 11-30 for oracle-1
+      (00:37Z) and mxmini (05:03Z, project `canary-mxmini`); main `0918791` green on all five
+      check runs, 136 files ahead of `9a324c5`; production `9a324c5` clean, and both hosts'
+      `/opt/agentc/bin` binaries equal the `9a324c5` rollout hashes; no open requires-human
+      report (13 open: 9 flaky, 4 unreviewed_landing). The other 19 value tasks are planned
+      with `not_before` as in `schedule.json`. **Audit scripts for window 3** written in
+      `p6-window3-audit/` (`read-db.py`, `read-oracle.py`, `fetch-main-activity.py`,
+      `assemble.py`, `SHA256SUMS`). They take `window.json` as their argument, ready =
+      `opened_at`, and value tasks count from their own `opened_at`, so `4372ea4c` counts.
+      Queries were checked against an empty database built from the `9a324c5` migrations and
+      `assemble.py` on a synthetic fixture; they have **not been run against production**.
+      **Admission:** the agent admitted `e6685dbf` at the owner's request through the
+      dashboard's Edit task dialog (Admission only) in the owner's signed-in session. CLI
+      read-back: revision 2, open and ready, `opened_at` 15:13:29.064Z, no other field
+      changed. `p6-window3-prep/window.json` is pinned with start = that `opened_at` and
+      end 2026-12-14T15:13:29.064Z, plus the 20 ids and times, the script digests and the
+      start-difference note (sha256 in `window.json.sha256`). **Next:** none until the exit
+      audit after 12-14 15:13 UTC. Do not open the 20 by hand.
     - **Rollout scripts prepared 2026-11-22 (owner's pick; local files only):**
       `~/.local/state/agent-coordinator-evidence/rollout-main-prep/` (`README.md` first).
       `render.py --commit … --task … --attempt … --session …` writes the script set for the
