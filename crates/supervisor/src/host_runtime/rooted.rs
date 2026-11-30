@@ -102,6 +102,29 @@ pub fn is_regular(base: &Path, relative: &Path) -> bool {
         .is_ok_and(|metadata| metadata.is_file())
 }
 
+/// Removes the file `relative` below `base` (if any) without following a
+/// symlink at any component: its parent is opened beneath `base` and the name
+/// unlinked through `/proc/self/fd/<parent>`. A symlink at the leaf is
+/// unlinked, never followed.
+pub fn remove_file(base: &Path, relative: &Path) -> Result<()> {
+    let shown = base.join(relative);
+    let (Some(parent), Some(name)) = (relative.parent(), relative.file_name()) else {
+        anyhow::bail!("{} has no parent below {}", shown.display(), base.display());
+    };
+    let directory = match open_beneath(base, parent, libc::O_PATH | libc::O_DIRECTORY, 0) {
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        opened => opened
+            .with_context(|| format!("open {} without following symlinks", shown.display()))?,
+    };
+    let path = Path::new("/proc/self/fd")
+        .join(directory.as_raw_fd().to_string())
+        .join(name);
+    match std::fs::remove_file(&path) {
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        removed => removed.with_context(|| format!("remove {}", shown.display())),
+    }
+}
+
 /// Removes the tree at `relative` below `base` (if any) without following a
 /// symlink at any component: its parent is opened beneath `base`, and the
 /// tree is removed through `/proc/self/fd/<parent>`, which names that open
@@ -234,5 +257,22 @@ mod tests {
         remove_tree(&base, Path::new("missing/gone")).unwrap();
         assert!(!base.join("runs/s1").exists() && !base.join("runs/s2").exists());
         assert_eq!(fs::read(base.join("real/file.toml")).unwrap(), b"token");
+    }
+
+    #[test]
+    fn file_removal_never_follows_symlinks() {
+        let (_dir, base) = base();
+        fs::create_dir(base.join("runs")).unwrap();
+        std::os::unix::fs::symlink(base.join("real"), base.join("dir")).unwrap();
+        std::os::unix::fs::symlink(base.join("real/file.toml"), base.join("runs/link")).unwrap();
+        assert!(remove_file(&base, Path::new("dir/file.toml")).is_err());
+        assert_eq!(fs::read(base.join("real/file.toml")).unwrap(), b"token");
+        remove_file(&base, Path::new("runs/link")).unwrap();
+        remove_file(&base, Path::new("runs/gone")).unwrap();
+        remove_file(&base, Path::new("missing/gone")).unwrap();
+        assert!(!base.join("runs/link").is_symlink());
+        assert_eq!(fs::read(base.join("real/file.toml")).unwrap(), b"token");
+        remove_file(&base, Path::new("real/file.toml")).unwrap();
+        assert!(!base.join("real/file.toml").exists());
     }
 }

@@ -20,6 +20,8 @@ pub mod lease;
 #[cfg(target_os = "linux")]
 pub mod live;
 #[cfg(target_os = "linux")]
+mod live_evidence;
+#[cfg(target_os = "linux")]
 mod live_health;
 #[cfg(target_os = "linux")]
 mod live_report;

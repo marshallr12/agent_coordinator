@@ -597,6 +597,10 @@ test -e "$CLAUDE_CONFIG_DIR/settings.json"
 deny sh -c "printf x >> \"\$CLAUDE_CONFIG_DIR/settings.json\""
 deny sh -c "printf x > \"\$CLAUDE_CONFIG_DIR/planted\""
 deny sh -c "printf x > \"\$RUN/verification.json\""
+test "$(cat "$RUN/evidence/manifest.json")" = manifest
+deny sh -c "printf x > \"\$RUN/evidence/manifest.json\""
+deny sh -c "printf x > \"\$RUN/evidence/new\""
+deny rm "$RUN/evidence/manifest.json"
 test "$(cat "$RUN/verification-session.json")" = session
 deny sh -c "printf x > \"\$RUN/verification-session.json\""
 test "$(awk "/^CapEff:/ { print \$2 }" /proc/self/status)" = 0000000000000000
@@ -762,6 +766,13 @@ deny unshare -Ur true
                 fs::write(fixture.spec.run.join(run_files::VERIFICATION), "{}").unwrap();
                 let session = fixture.spec.run.join(run_files::VERIFICATION_SESSION);
                 fs::write(session, "session").unwrap();
+                // The submission's artifacts, read-only to the harness and to
+                // candidates alike.
+                let evidence = fixture.spec.run.join(run_files::EVIDENCE);
+                fs::create_dir(&evidence).unwrap();
+                fs::write(evidence.join("manifest.json"), "manifest").unwrap();
+                script.push_str("deny overwrite \"$RUN/evidence/manifest.json\"\n");
+                script.push_str("deny touch \"$RUN/evidence/new\"\n");
             }
             fixture.successful(&script);
             for path in [
@@ -841,6 +852,33 @@ deny unshare -Ur true
                 "a run mount precedes the mask"
             );
         }
+    }
+
+    #[test]
+    fn the_evidence_directory_stays_read_only_under_the_outer_sandbox() {
+        let fixture = Fixture::new(Role::Reviewer);
+        let args = fixture.command("true").args;
+        let run = fixture.spec.run.as_os_str();
+        let evidence = fixture.spec.run.join(run_files::EVIDENCE);
+        let writable = ["--bind", "--bind-try", "--dev-bind", "--dev-bind-try"];
+        for (index, option) in args.iter().enumerate() {
+            if writable.iter().any(|name| option == name) {
+                for path in [&args[index + 1], &args[index + 2]] {
+                    let path = Path::new(path);
+                    assert!(
+                        !evidence.starts_with(path) && !path.starts_with(&evidence),
+                        "{} {} makes the evidence writable",
+                        option.to_string_lossy(),
+                        path.display()
+                    );
+                }
+            }
+        }
+        // `$RUN` is bound read-only and evidence is not among the writable
+        // directories, so it is read-only through the `$RUN` mount.
+        let read_only = [OsString::from("--ro-bind"), run.into(), run.into()];
+        assert!(args.windows(3).any(|window| window == read_only));
+        assert!(!writable_directories(&fixture.spec).contains(&evidence));
     }
 
     #[test]
