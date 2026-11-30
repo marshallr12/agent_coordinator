@@ -9115,3 +9115,406 @@ async fn a_roster_entry_may_declare_validated_inputs_that_the_api_shows() {
         "no declaration, no field: {listed}"
     );
 }
+
+/// Submits general work as `c` with `reviewer` named (when given); returns the raw reply.
+async fn submit_naming(
+    f: &Fixture,
+    c: &Caller,
+    p: &str,
+    (t, attempt): (&Value, &Value),
+    reviewer: Option<Value>,
+) -> (StatusCode, Value) {
+    let policy = policy_of(f, p).await;
+    let mut body = json!({"generation":attempt["generation"],"task_revision":t["revision"],"project_policy_revision":policy,"workflow_policy_revision":0,"kind":"general","summary":"delivered on the host","acceptance_evidence":[{"criterion":"required behavior verified","evidence":"verified in workflow test"}],"handoff":"review exact evidence","repository":null,"base_revision":null,"candidate_revision":null,"candidate_tree":null});
+    if let Some(reviewer) = reviewer {
+        body["reviewer"] = reviewer;
+    }
+    let path = format!(
+        "/api/v1/projects/{p}/attempts/{}/submissions",
+        attempt["id"].as_str().unwrap()
+    );
+    f.call(c, "POST", &path, body).await
+}
+
+/// The project's current policy revision.
+async fn policy_of(f: &Fixture, p: &str) -> i64 {
+    sqlx::query_scalar("SELECT policy_revision FROM projects WHERE id=?")
+        .bind(p)
+        .fetch_one(&f.state.pool)
+        .await
+        .unwrap()
+}
+
+/// Claims a new human-delivered task in `p` as `owner`; returns the task and its attempt.
+async fn delivered_attempt(f: &Fixture, p: &str, owner: &Caller) -> (Value, Value) {
+    let t = human_delivered_task(f, p, "Owner: deliver on the host").await;
+    let policy = policy_of(f, p).await;
+    let attempt = f.claim(owner, p, &t, policy).await;
+    (t, attempt)
+}
+
+fn reviewer_of(c: &Caller) -> Value {
+    json!({"principal_id":c.principal,"session_id":c.session})
+}
+
+fn precondition_codes(preview: &Value) -> Vec<String> {
+    preview["data"]["unmet_preconditions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|u| u["code"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+async fn designation_preview(f: &Fixture, c: &Caller, p: &str, review: &Value) -> Value {
+    let path = format!(
+        "/api/v1/projects/{p}/preconditions/{}",
+        review["id"].as_str().unwrap()
+    );
+    let (status, preview) = f.call(c, "GET", &path, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    preview
+}
+
+#[tokio::test]
+async fn a_named_session_alone_claims_and_decides_a_human_delivered_review() {
+    let f = Fixture::new().await;
+    let p = f
+        .project("designated-session", "https://example.test/designated.git")
+        .await;
+    sqlx::query("UPDATE credentials SET class='supervised' WHERE id=?")
+        .bind(&f.c.credential)
+        .execute(&f.state.pool)
+        .await
+        .unwrap();
+    let stranger = seed(&f.state, false, "workflow-stranger").await;
+    let (t, attempt) = delivered_attempt(&f, &p, &f.a).await;
+    let (status, submitted) =
+        submit_naming(&f, &f.a, &p, (&t, &attempt), Some(reviewer_of(&f.b))).await;
+    assert_eq!(status, StatusCode::OK, "{submitted}");
+    let submitted = &submitted["data"];
+    let stored: (Option<String>, Option<String>) = sqlx::query_as("SELECT designated_reviewer_id,designated_reviewer_session_id FROM submissions WHERE task_id=?")
+        .bind(t["id"].as_str().unwrap()).fetch_one(&f.state.pool).await.unwrap();
+    assert_eq!(
+        stored,
+        (Some(f.b.principal.clone()), Some(f.b.session.clone()))
+    );
+    assert_eq!(
+        submitted["submission"]["designated_reviewer"],
+        reviewer_of(&f.b),
+        "{submitted}"
+    );
+    let review = activity(submitted, "agent_review");
+    assert_eq!(review["designated_reviewer"]["available"], true, "{review}");
+
+    // Every other caller is refused: another agent, the supervisor, a human.
+    for other in [&stranger, &f.c, &f.admin] {
+        let (status, refused) = f.claim_activity(other, &p, review, 1, 0).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+        assert_eq!(refused["error"]["code"], "designated_reviewer_required");
+        let preview = designation_preview(&f, other, &p, review).await;
+        assert!(precondition_codes(&preview).contains(&"designated_reviewer_required".to_owned()));
+    }
+    for other in [&stranger, &f.c] {
+        let offered = next_action(&f, other, &p, "reviewer").await;
+        assert!(offered["action"].is_null(), "{offered}");
+        assert_eq!(offered["skipped"]["designated_reviewer_required"], 1);
+    }
+    f.ack(&f.b, &p, 1).await;
+    let preview = designation_preview(&f, &f.b, &p, review).await;
+    assert_eq!(preview["data"]["eligible_to_claim"], true, "{preview}");
+    let offered = next_action(&f, &f.b, &p, "reviewer").await;
+    assert_eq!(offered["action"]["kind"], "claim_review", "{offered}");
+
+    // The named session claims; nobody else may decide in its place.
+    let (status, claimed) = f.claim_activity(&f.b, &p, review, 1, 0).await;
+    assert_eq!(status, StatusCode::OK, "{claimed}");
+    let generation = &claimed["data"]["attempt"]["generation"];
+    for other in [&stranger, &f.c, &f.admin] {
+        let (status, refused) = decide_review(&f, other, &p, (review, generation), None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+        assert_eq!(refused["error"]["code"], "designated_reviewer_required");
+    }
+    let (status, done) = decide_review(&f, &f.b, &p, (review, generation), None).await;
+    assert_eq!(status, StatusCode::OK, "{done}");
+    assert_eq!(done["data"]["work_status"], "done", "{done}");
+}
+
+#[tokio::test]
+async fn a_named_principal_lets_any_non_contributing_session_of_it_claim() {
+    let f = Fixture::new().await;
+    let p = f
+        .project(
+            "designated-principal",
+            "https://example.test/designated-principal.git",
+        )
+        .await;
+    let (t, attempt) = delivered_attempt(&f, &p, &f.a).await;
+    let by_principal = json!({"principal_id":f.b.principal});
+    let (status, submitted) =
+        submit_naming(&f, &f.a, &p, (&t, &attempt), Some(by_principal.clone())).await;
+    assert_eq!(status, StatusCode::OK, "{submitted}");
+    let review = activity(&submitted["data"], "agent_review").clone();
+    assert_eq!(review["designated_reviewer"]["principal_id"], f.b.principal);
+    assert!(review["designated_reviewer"]["session_id"].is_null());
+    let later = Caller {
+        session: Uuid::new_v4().to_string(),
+        proof: secret(),
+        ..f.b.clone()
+    };
+    let (status, registered) = register_session(&f, &later, json!({"session_id":later.session,"workstation_id":"later","harness":"later","capabilities":[]})).await;
+    assert_eq!(status, StatusCode::OK, "{registered}");
+    let (status, refused) = f.claim_activity(&f.c, &p, &review, 1, 0).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+    let (status, claimed) = f.claim_activity(&later, &p, &review, 1, 0).await;
+    assert_eq!(status, StatusCode::OK, "{claimed}");
+}
+
+#[tokio::test]
+async fn naming_the_submitters_principal_leaves_review_to_a_later_subagent() {
+    let f = Fixture::new().await;
+    let p = subagent_review_project(&f, "designated-subagent").await;
+    let (t, attempt) = delivered_attempt(&f, &p, &f.a).await;
+    let (status, submitted) = submit_naming(
+        &f,
+        &f.a,
+        &p,
+        (&t, &attempt),
+        Some(json!({"principal_id":f.a.principal})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{submitted}");
+    let review = activity(&submitted["data"], "agent_review").clone();
+    let (reviewer, _) = register_child(&f, &f.a, &p, "review-subagent").await;
+    let (status, refused) = f.claim_activity(&f.a, &p, &review, 2, 0).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["error"]["code"], "reviewer_not_independent");
+    let (status, refused) = f.claim_activity(&f.b, &p, &review, 2, 0).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+    let (status, claimed) = f.claim_activity(&reviewer, &p, &review, 2, 0).await;
+    assert_eq!(status, StatusCode::OK, "{claimed}");
+}
+
+#[tokio::test]
+async fn unbindable_reviewer_designations_are_refused_and_create_nothing() {
+    let f = Fixture::new().await;
+    let mut cases: Vec<(&str, String, bool, Value, &str)> = Vec::new();
+    // (name, project, human-delivered, reviewer, error code)
+    let plain = f
+        .project("ref-plain", "https://example.test/ref-plain.git")
+        .await;
+    cases.push((
+        "not human-delivered",
+        plain,
+        false,
+        reviewer_of(&f.b),
+        "designated_reviewer_not_allowed",
+    ));
+    for mode in ["none", "human"] {
+        let p = f
+            .project(
+                &format!("ref-{mode}"),
+                &format!("https://example.test/ref-{mode}.git"),
+            )
+            .await;
+        if mode == "none" {
+            f.policy_none(&p).await;
+        } else {
+            f.review_policy(&p, mode).await;
+        }
+        cases.push((
+            "review mode without an agent review",
+            p,
+            true,
+            reviewer_of(&f.b),
+            "designated_reviewer_not_allowed",
+        ));
+    }
+    let open = f
+        .project("ref-open", "https://example.test/ref-open.git")
+        .await;
+    let closed = Caller {
+        session: Uuid::new_v4().to_string(),
+        proof: secret(),
+        ..f.b.clone()
+    };
+    let (status, registered) = register_session(&f, &closed, json!({"session_id":closed.session,"workstation_id":"closed","harness":"closed","capabilities":[]})).await;
+    assert_eq!(status, StatusCode::OK, "{registered}");
+    sqlx::query("UPDATE agent_sessions SET closed_at=? WHERE id=?")
+        .bind(f.state.now())
+        .bind(&closed.session)
+        .execute(&f.state.pool)
+        .await
+        .unwrap();
+    let human = f.admin.principal.clone();
+    cases.push((
+        "unknown principal",
+        open.clone(),
+        true,
+        json!({"principal_id":"no-such-principal"}),
+        "designated_reviewer_invalid",
+    ));
+    cases.push((
+        "human principal",
+        open.clone(),
+        true,
+        json!({"principal_id":human}),
+        "designated_reviewer_invalid",
+    ));
+    cases.push((
+        "closed session",
+        open.clone(),
+        true,
+        reviewer_of(&closed),
+        "designated_reviewer_invalid",
+    ));
+    cases.push((
+        "session of another principal",
+        open.clone(),
+        true,
+        json!({"principal_id":f.b.principal,"session_id":f.c.session}),
+        "designated_reviewer_invalid",
+    ));
+    cases.push((
+        "unknown session",
+        open.clone(),
+        true,
+        json!({"principal_id":f.b.principal,"session_id":"no-such-session"}),
+        "designated_reviewer_invalid",
+    ));
+    cases.push((
+        "submitter's own session",
+        open.clone(),
+        true,
+        reviewer_of(&f.a),
+        "reviewer_not_independent",
+    ));
+    cases.push((
+        "submitter's principal without a session",
+        open,
+        true,
+        json!({"principal_id":f.a.principal}),
+        "designated_reviewer_cannot_claim",
+    ));
+    for (name, p, delivered, reviewer, code) in cases {
+        let t = if delivered {
+            human_delivered_task(&f, &p, name).await
+        } else {
+            f.task(&p, "general", name).await
+        };
+        let policy = policy_of(&f, &p).await;
+        let attempt = f.claim(&f.a, &p, &t, policy).await;
+        let (status, refused) = submit_naming(&f, &f.a, &p, (&t, &attempt), Some(reviewer)).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{name}: {refused}");
+        assert_eq!(refused["error"]["code"], code, "{name}: {refused}");
+        let created: i64 = sqlx::query_scalar("SELECT (SELECT count(*) FROM submissions WHERE task_id=?1)+(SELECT count(*) FROM workflow_subjects WHERE task_id=?1)+(SELECT count(*) FROM workflow_activities WHERE subject_task_id=?1)")
+            .bind(t["id"].as_str().unwrap()).fetch_one(&f.state.pool).await.unwrap();
+        assert_eq!(created, 0, "{name}");
+        // The attempt is still live, so an ordinary submission still works.
+        let (status, ok) = submit_naming(&f, &f.a, &p, (&t, &attempt), None).await;
+        assert_eq!(status, StatusCode::OK, "{name}: {ok}");
+    }
+}
+
+#[tokio::test]
+async fn a_closed_designated_session_needs_a_human_reopen_and_replacements_keep_the_designation() {
+    let f = Fixture::new().await;
+    let p = f
+        .project(
+            "designated-close",
+            "https://example.test/designated-close.git",
+        )
+        .await;
+    sqlx::query("UPDATE credentials SET class='supervised' WHERE id=?")
+        .bind(&f.c.credential)
+        .execute(&f.state.pool)
+        .await
+        .unwrap();
+    let (t, attempt) = delivered_attempt(&f, &p, &f.a).await;
+    let (status, submitted) =
+        submit_naming(&f, &f.a, &p, (&t, &attempt), Some(reviewer_of(&f.b))).await;
+    assert_eq!(status, StatusCode::OK, "{submitted}");
+    let review = activity(&submitted["data"], "agent_review").clone();
+
+    // A policy change replaces the queued review on the same submission.
+    let (status, result) = f.call(&f.admin, "PATCH", &format!("/api/v1/projects/{p}/policy"), json!({"expected_revision":1,"review_mode":"either","recovery_mode":"agent","lease_seconds":600,"rules":"","agent_rule_editing":false,"automatic_integration":true})).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    let (_, workflow) = f
+        .call(
+            &f.admin,
+            "GET",
+            &format!(
+                "/api/v1/projects/{p}/tasks/{}/workflow",
+                t["id"].as_str().unwrap()
+            ),
+            Value::Null,
+        )
+        .await;
+    let replacement = activity(&workflow["data"], "either_review").clone();
+    assert_ne!(replacement["id"], review["id"]);
+    assert_eq!(
+        replacement["designated_reviewer"]["session_id"], f.b.session,
+        "{replacement}"
+    );
+    let (status, refused) = f.claim_activity(&f.admin, &p, &replacement, 1, 0).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+    assert_eq!(refused["error"]["code"], "designated_reviewer_required");
+    let preview = designation_preview(&f, &f.admin, &p, &replacement).await;
+    assert!(!precondition_codes(&preview).contains(&"designated_reviewer_unavailable".to_owned()));
+
+    // The named session closes: the activity is unavailable and only a human clears it.
+    sqlx::query("UPDATE agent_sessions SET closed_at=? WHERE id=?")
+        .bind(f.state.now())
+        .bind(&f.b.session)
+        .execute(&f.state.pool)
+        .await
+        .unwrap();
+    let preview = designation_preview(&f, &f.admin, &p, &replacement).await;
+    let unavailable = preview["data"]["unmet_preconditions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|u| u["code"] == "designated_reviewer_unavailable")
+        .unwrap_or_else(|| panic!("{preview}"));
+    assert_eq!(unavailable["required_actor"], "human");
+    let offered = next_action(&f, &f.c, &p, "reviewer").await;
+    assert!(offered["action"].is_null(), "{offered}");
+    assert_eq!(offered["human_queue"], 1, "{offered}");
+
+    // After a human reopen, a resubmission without a reviewer is an ordinary review.
+    let (status, reopened) = f.call(&f.admin, "POST", &format!("/api/v1/projects/{p}/tasks/{}/workflow/reopen", t["id"].as_str().unwrap()), json!({"submission_id":replacement["submission_id"],"reason":"designated reviewer session closed"})).await;
+    assert_eq!(status, StatusCode::OK, "{reopened}");
+    let current: Value = f
+        .call(
+            &f.admin,
+            "GET",
+            &format!("/api/v1/projects/{p}/tasks/{}", t["id"].as_str().unwrap()),
+            Value::Null,
+        )
+        .await
+        .1["data"]
+        .clone();
+    let policy = policy_of(&f, &p).await;
+    let attempt = f.claim(&f.a, &p, &current, policy).await;
+    let body = json!({"generation":attempt["generation"],"task_revision":current["revision"],"project_policy_revision":policy,"workflow_policy_revision":0,"kind":"general","summary":"delivered again","acceptance_evidence":[{"criterion":"required behavior verified","evidence":"verified in workflow test"}],"handoff":"review exact evidence","repository":null,"base_revision":null,"candidate_revision":null,"candidate_tree":null});
+    let (status, again) = f
+        .call(
+            &f.a,
+            "POST",
+            &format!(
+                "/api/v1/projects/{p}/attempts/{}/submissions",
+                attempt["id"].as_str().unwrap()
+            ),
+            body,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{again}");
+    assert!(
+        again["data"]["submission"]["designated_reviewer"].is_null(),
+        "{again}"
+    );
+    let ordinary = activity(&again["data"], "either_review").clone();
+    assert!(ordinary["designated_reviewer"].is_null(), "{ordinary}");
+    let offered = next_action(&f, &f.c, &p, "reviewer").await;
+    assert_eq!(offered["action"]["kind"], "claim_review", "{offered}");
+}

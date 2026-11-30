@@ -3,7 +3,7 @@ use crate::{auth::Auth, error::AppError, mutation::Mutation, response, state::Ap
 use axum::{
     Json, Router,
     extract::{Path, State, rejection::JsonRejection},
-    http::HeaderMap,
+    http::{HeaderMap, StatusCode},
     routing::{get, post},
 };
 use coordinator_core::{
@@ -583,14 +583,29 @@ async fn submit(
         mutation.now,
     )
     .await?;
-    sqlx::query("INSERT INTO submissions(id,project_id,task_id,attempt_id,kind,task_revision,project_policy_revision,workflow_policy_revision,summary,acceptance_evidence_json,handoff,canonical_repository_key,repository_url,target_branch,base_revision,candidate_revision,candidate_tree,candidate_ref,created_by,contributor_session_id,created_at,task_digest,ac_amendment_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+    let review_mode =
+        crate::reverts::review_mode_floor(&mut mutation.tx, &subject.task_id, &subject.review_mode)
+            .await?;
+    if let Some(reviewer) = input.reviewer.as_ref() {
+        validate_designated_reviewer(
+            &mut mutation.tx,
+            &project,
+            &subject.task_id,
+            &review_mode,
+            reviewer,
+            (&mutation.actor.id, &owner_session),
+        )
+        .await?;
+    }
+    sqlx::query("INSERT INTO submissions(id,project_id,task_id,attempt_id,kind,task_revision,project_policy_revision,workflow_policy_revision,summary,acceptance_evidence_json,handoff,canonical_repository_key,repository_url,target_branch,base_revision,candidate_revision,candidate_tree,candidate_ref,created_by,contributor_session_id,created_at,task_digest,ac_amendment_json,designated_reviewer_id,designated_reviewer_session_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
         .bind(&submission).bind(&project).bind(&subject.task_id).bind(&attempt).bind(&input.kind)
         .bind(input.task_revision).bind(input.project_policy_revision).bind(roster_revision)
         .bind(&input.summary).bind(serde_json::to_string(&input.acceptance_evidence)?).bind(&input.handoff)
         .bind(&canonical).bind(if input.kind=="code" {Some(repository.as_str())} else {None})
         .bind(if input.kind=="code" {Some(target.as_str())} else {None})
         .bind(&input.base_revision).bind(&input.candidate_revision).bind(&input.candidate_tree).bind(&input.candidate_ref)
-        .bind(&mutation.actor.id).bind(&owner_session).bind(mutation.now).bind(&task_digest).bind(&amendment).execute(&mut *mutation.tx).await?;
+        .bind(&mutation.actor.id).bind(&owner_session).bind(mutation.now).bind(&task_digest).bind(&amendment)
+        .bind(input.reviewer.as_ref().map(|r| r.principal_id.as_str())).bind(input.reviewer.as_ref().and_then(|r| r.session_id.as_deref())).execute(&mut *mutation.tx).await?;
     let lessons = crate::knowledge::insert_submission_lessons(
         &mut mutation.tx,
         &mutation.actor,
@@ -633,9 +648,6 @@ async fn submit(
         .execute(&mut *mutation.tx)
         .await?;
 
-    let review_mode =
-        crate::reverts::review_mode_floor(&mut mutation.tx, &subject.task_id, &subject.review_mode)
-            .await?;
     let need_agent = matches!(review_mode.as_str(), "agent" | "both");
     let need_human = matches!(review_mode.as_str(), "human" | "both");
     let need_either = review_mode == "either";
@@ -721,6 +733,114 @@ async fn submit(
     ))
 }
 
+/// Accepts a submission's named reviewer only where it can bind: the subject
+/// is human-delivered, the review mode queues an agent or either review, the
+/// principal is an agent, a named session is an open session of it, and the
+/// review can be claimed without breaking independence. The submitter has
+/// already been recorded as a contributor of `task`.
+async fn validate_designated_reviewer(
+    c: &mut SqliteConnection,
+    project: &str,
+    task: &str,
+    review_mode: &str,
+    reviewer: &coordinator_core::DesignatedReviewerInput,
+    submitter: (&str, &str),
+) -> Result<(), AppError> {
+    let refuse = |message: &str| AppError::conflict("designated_reviewer_invalid", message);
+    for (value, name) in [
+        (
+            Some(reviewer.principal_id.as_str()),
+            "reviewer.principal_id",
+        ),
+        (reviewer.session_id.as_deref(), "reviewer.session_id"),
+    ] {
+        if value.is_some_and(|v| v.is_empty() || v.len() > 128) {
+            return Err(AppError::bad_request(&format!(
+                "{name} must have 1 to 128 characters."
+            )));
+        }
+    }
+    let human_delivered: bool = sqlx::query_scalar("SELECT human_delivered FROM tasks WHERE id=?")
+        .bind(task)
+        .fetch_one(&mut *c)
+        .await?;
+    if !human_delivered {
+        return Err(AppError::conflict(
+            "designated_reviewer_not_allowed",
+            "Only a human-delivered task's submission may name its reviewer.",
+        ));
+    }
+    if !matches!(review_mode, "agent" | "both" | "either") {
+        return Err(AppError::conflict(
+            "designated_reviewer_not_allowed",
+            "This project's review mode queues no agent or either review for a reviewer to be named on.",
+        ));
+    }
+    let principal = sqlx::query("SELECT kind,disabled_at FROM principals WHERE id=?")
+        .bind(&reviewer.principal_id)
+        .fetch_optional(&mut *c)
+        .await?;
+    if !principal.is_some_and(|row| {
+        row.get::<String, _>("kind") == "agent"
+            && row.get::<Option<i64>, _>("disabled_at").is_none()
+    }) {
+        return Err(refuse(
+            "The named reviewer is not an enabled agent principal.",
+        ));
+    }
+    let subagent_reviews: bool =
+        sqlx::query_scalar("SELECT allow_subagent_reviews FROM projects WHERE id=?")
+            .bind(project)
+            .fetch_one(&mut *c)
+            .await?;
+    let Some(session) = reviewer.session_id.as_deref() else {
+        if reviewer.principal_id == submitter.0 {
+            if !subagent_reviews {
+                return Err(AppError::conflict(
+                    "designated_reviewer_cannot_claim",
+                    "The submitter's own principal can review only through a separate subagent session, which needs allow_subagent_reviews.",
+                ));
+            }
+        } else if !subagent_reviews {
+            let contributed: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM task_contributors WHERE task_id=? AND principal_id=?",
+            )
+            .bind(task)
+            .bind(&reviewer.principal_id)
+            .fetch_one(&mut *c)
+            .await?;
+            if contributed > 0 {
+                return Err(AppError::conflict(
+                    "reviewer_not_independent",
+                    "A recorded contributor cannot review this task.",
+                ));
+            }
+        }
+        return Ok(());
+    };
+    let open: Option<bool> = sqlx::query_scalar(
+        "SELECT closed_at IS NULL FROM agent_sessions WHERE id=? AND principal_id=?",
+    )
+    .bind(session)
+    .bind(&reviewer.principal_id)
+    .fetch_optional(&mut *c)
+    .await?;
+    if open != Some(true) {
+        return Err(refuse(
+            "The named session is not an open session of the named reviewer.",
+        ));
+    }
+    if session == submitter.1
+        || contributed(c, project, task, &reviewer.principal_id, session).await?
+    {
+        return Err(AppError::conflict(
+            "reviewer_not_independent",
+            "A recorded contributor cannot review this task, so the named session could never claim its review.",
+        ));
+    }
+    Ok(())
+}
+
 async fn submission_value(c: &mut SqliteConnection, id: &str) -> Result<Value, AppError> {
     let row = sqlx::query("SELECT * FROM submissions WHERE id=?")
         .bind(id)
@@ -761,6 +881,7 @@ async fn submission_value(c: &mut SqliteConnection, id: &str) -> Result<Value, A
         "candidate_revision":row.get::<Option<String>,_>("candidate_revision"),
         "candidate_tree":row.get::<Option<String>,_>("candidate_tree"),
         "ac_amendment":row.get::<Option<String>,_>("ac_amendment_json").map(|j| serde_json::from_str::<Value>(&j)).transpose()?,
+        "designated_reviewer":row.get::<Option<String>,_>("designated_reviewer_id").map(|principal_id| json!({"principal_id":principal_id,"session_id":row.get::<Option<String>,_>("designated_reviewer_session_id")})),
         "created_by":row.get::<String,_>("created_by"),
         "created_at":timestamp(row.get("created_at")),
         "superseded_at":row.get::<Option<i64>,_>("superseded_at").map(timestamp)
@@ -823,6 +944,14 @@ async fn activity_value(
             .unwrap_or(Value::Null);
         json!({"code":code,"detail":row.get::<Option<String>,_>("cancel_detail"),"context":context,"canceled_at":row.get::<Option<i64>,_>("canceled_at").map(timestamp)})
     });
+    let designated_reviewer = match activity_designation(c, &row).await? {
+        Some((designation, available)) => {
+            let mut value = designation.value();
+            value["available"] = json!(available);
+            value
+        }
+        None => Value::Null,
+    };
     let persisted = row.get::<String, _>("state");
     let derived = if persisted == "active"
         && attempt
@@ -837,8 +966,38 @@ async fn activity_value(
         json!({"id":row.get::<String,_>("id"),"kind":row.get::<String,_>("kind"),"slot":row.get::<i64,_>("slot"),
         "activity_task_id":row.get::<String,_>("activity_task_id"),"subject_task_id":row.get::<String,_>("subject_task_id"),
         "submission_id":row.get::<String,_>("submission_id"),"status":derived,
-        "current_attempt":attempt,"review":review,"authorization":authorization,"intent":intent,"result":result,"publication_reconciliation":reconciliation,"hold":hold,"cancel_reason":cancel_reason}),
+        "current_attempt":attempt,"review":review,"designated_reviewer":designated_reviewer,"authorization":authorization,"intent":intent,"result":result,"publication_reconciliation":reconciliation,"hold":hold,"cancel_reason":cancel_reason}),
     )
+}
+
+/// The designation restricting a review activity, with whether anyone can
+/// still act as that reviewer; `None` for other activities and for reviews
+/// whose submission names no reviewer.
+async fn activity_designation(
+    c: &mut SqliteConnection,
+    row: &sqlx::sqlite::SqliteRow,
+) -> Result<Option<(Designation, bool)>, AppError> {
+    if !matches!(
+        row.get::<String, _>("kind").as_str(),
+        "agent_review" | "either_review"
+    ) {
+        return Ok(None);
+    }
+    let named = sqlx::query(
+        "SELECT designated_reviewer_id,designated_reviewer_session_id FROM submissions WHERE id=?",
+    )
+    .bind(row.get::<String, _>("submission_id"))
+    .fetch_one(&mut *c)
+    .await?;
+    let Some(principal_id) = named.get::<Option<String>, _>("designated_reviewer_id") else {
+        return Ok(None);
+    };
+    let designation = Designation {
+        principal_id,
+        session_id: named.get("designated_reviewer_session_id"),
+    };
+    let available = !designation.unavailable(c).await?;
+    Ok(Some((designation, available)))
 }
 
 /// Precondition codes that only a human can clear.
@@ -846,6 +1005,7 @@ const HUMAN_PRECONDITIONS: &[&str] = &[
     "human_recovery_required",
     "human_reviewer_required",
     "human_delivery_required",
+    "designated_reviewer_unavailable",
     "integration_authorization_required",
     "revise_limit_reached",
 ];
@@ -940,6 +1100,22 @@ pub(crate) async fn activity_preconditions(
             .flatten();
     if let Some(reason) = blocked_reason {
         add("activity_blocked", &reason);
+    }
+    if let Some(designation) = ctx.review_designation() {
+        if !designation.admits(actor) {
+            add(
+                "designated_reviewer_required",
+                "The submission names its reviewer; only that reviewer may claim and decide this review.",
+            );
+        }
+        if !matches!(ctx.state.as_str(), "completed" | "canceled")
+            && designation.unavailable(c).await?
+        {
+            add(
+                "designated_reviewer_unavailable",
+                "The designated reviewer's session is closed. A human must reopen the submission, without a reviewer or naming another.",
+            );
+        }
     }
     let mut independent_tasks = None;
     if actor.kind == "agent" {
@@ -1740,6 +1916,75 @@ struct ActivityContext {
     roster_revision: i64,
     /// Who integrates this project: `agent` (LLM path) or `integrator`.
     integration_owner: String,
+    /// The reviewer the submission names, if it names one.
+    designated: Option<Designation>,
+}
+
+/// The reviewer a human-delivered task's submission names: one principal and,
+/// optionally, one session of it.
+struct Designation {
+    principal_id: String,
+    session_id: Option<String>,
+}
+
+impl Designation {
+    /// True when `actor` is the named principal (and the named session, if any).
+    fn admits(&self, actor: &crate::auth::Actor) -> bool {
+        actor.kind == "agent"
+            && actor.id == self.principal_id
+            && self
+                .session_id
+                .as_deref()
+                .is_none_or(|named| actor.session_id.as_deref() == Some(named))
+    }
+
+    /// True when nobody can act as the designated reviewer any more: its
+    /// principal is disabled or the named session is closed.
+    async fn unavailable(&self, c: &mut SqliteConnection) -> Result<bool, AppError> {
+        let disabled: Option<bool> =
+            sqlx::query_scalar("SELECT disabled_at IS NOT NULL FROM principals WHERE id=?")
+                .bind(&self.principal_id)
+                .fetch_optional(&mut *c)
+                .await?;
+        if disabled != Some(false) {
+            return Ok(true);
+        }
+        let Some(session) = self.session_id.as_deref() else {
+            return Ok(false);
+        };
+        let closed: Option<bool> =
+            sqlx::query_scalar("SELECT closed_at IS NOT NULL FROM agent_sessions WHERE id=?")
+                .bind(session)
+                .fetch_optional(&mut *c)
+                .await?;
+        Ok(closed != Some(false))
+    }
+
+    fn value(&self) -> Value {
+        json!({"principal_id":self.principal_id,"session_id":self.session_id})
+    }
+}
+
+impl ActivityContext {
+    /// The designation that restricts who may claim and decide this activity:
+    /// only agent and either reviews are restricted.
+    fn review_designation(&self) -> Option<&Designation> {
+        self.designated
+            .as_ref()
+            .filter(|_| matches!(self.kind.as_str(), "agent_review" | "either_review"))
+    }
+
+    /// Refuses every caller but the designated reviewer (403).
+    fn ensure_designated_reviewer(&self, actor: &crate::auth::Actor) -> Result<(), AppError> {
+        match self.review_designation() {
+            Some(designation) if !designation.admits(actor) => Err(AppError::new(
+                StatusCode::FORBIDDEN,
+                "designated_reviewer_required",
+                "The submission names its reviewer; only that reviewer may claim and decide this review.",
+            )),
+            _ => Ok(()),
+        }
+    }
 }
 
 impl ActivityContext {
@@ -1774,7 +2019,7 @@ async fn activity_context(
     project: &str,
     id: &str,
 ) -> Result<ActivityContext, AppError> {
-    let r=sqlx::query("SELECT wa.id,wa.kind,wa.subject_task_id,wa.submission_id,wa.activity_task_id,wa.state,ws.current_submission_id,ws.phase,s.superseded_at,s.task_revision,s.project_policy_revision,s.workflow_policy_revision,s.canonical_repository_key,s.target_branch,s.task_digest,p.policy_revision,p.review_mode,p.automatic_integration,p.recovery_mode,p.lease_seconds,p.max_attempt_seconds,p.integration_owner,wp.revision AS current_workflow_revision,st.title,st.description,st.acceptance_json,st.kind AS subject_kind, \
+    let r=sqlx::query("SELECT wa.id,wa.kind,wa.subject_task_id,wa.submission_id,wa.activity_task_id,wa.state,ws.current_submission_id,ws.phase,s.superseded_at,s.task_revision,s.project_policy_revision,s.workflow_policy_revision,s.canonical_repository_key,s.target_branch,s.task_digest,s.designated_reviewer_id,s.designated_reviewer_session_id,p.policy_revision,p.review_mode,p.automatic_integration,p.recovery_mode,p.lease_seconds,p.max_attempt_seconds,p.integration_owner,wp.revision AS current_workflow_revision,st.title,st.description,st.acceptance_json,st.kind AS subject_kind, \
         CASE WHEN s.kind='code' THEN COALESCE((SELECT COALESCE(pi.roster_revision,s.workflow_policy_revision) FROM publication_intents pi WHERE pi.activity_id=wa.id),wp.revision,s.workflow_policy_revision) ELSE 0 END AS roster_revision \
         FROM workflow_activities wa JOIN workflow_subjects ws ON ws.task_id=wa.subject_task_id JOIN submissions s ON s.id=wa.submission_id JOIN projects p ON p.id=wa.project_id JOIN tasks st ON st.id=wa.subject_task_id LEFT JOIN workflow_policies wp ON wp.project_id=wa.project_id WHERE wa.project_id=? AND wa.id=?")
         .bind(project).bind(id).fetch_optional(&mut *c).await?.ok_or_else(AppError::not_found)?;
@@ -1801,6 +2046,12 @@ async fn activity_context(
         current_digest: crate::autonomy::row_digest(&r, "subject_kind")?,
         roster_revision: r.get("roster_revision"),
         integration_owner: r.get("integration_owner"),
+        designated: r
+            .get::<Option<String>, _>("designated_reviewer_id")
+            .map(|principal_id| Designation {
+                principal_id,
+                session_id: r.get("designated_reviewer_session_id"),
+            }),
     })
 }
 
@@ -1996,6 +2247,7 @@ async fn claim_activity(
         value["replayed"] = json!(true);
         return Ok(response(value));
     }
+    ctx.ensure_designated_reviewer(&m.actor)?;
     ensure_current(&ctx)?;
     if input.expected_submission_id != ctx.submission
         || input.expected_project_policy_revision != ctx.project_policy_revision
@@ -2533,6 +2785,7 @@ async fn review(
         return Ok(response(v));
     }
     let raw = activity_context(&mut m.tx, &project, &id).await?;
+    raw.ensure_designated_reviewer(&m.actor)?;
     let ctx = owned_activity(&mut m, &project, &id, input.generation, &raw.kind).await?;
     ensure_activity_decisions(&mut m, &project, &ctx).await?;
     if !["agent_review", "human_review", "either_review"].contains(&ctx.kind.as_str())

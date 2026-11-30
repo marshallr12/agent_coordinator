@@ -328,6 +328,33 @@ and counts it in `human_queue`, including when a review returns it to ready with
 interactive session claims it as usual, and a human completes it in the manager
 (`complete-external`, which a CLI agent session cannot call).
 
+**Naming a reviewer.** The submission body of a human-delivered task (see above) may
+carry an optional `reviewer: {"principal_id", "session_id"?}`; `session_id` may be
+omitted. The submission stores it (`designated_reviewer` on the submission and on its
+review activities, with `available` on the activity) and it binds the submission's
+`agent_review` or `either_review` activities, including any replacement queued for the
+same submission when the review set is reconciled. Only the named principal, and only the
+named session when one is given, may claim and decide such an activity. Every other
+caller, a supervisor and a human included, has the unmet precondition
+`designated_reviewer_required`, so `GET …/next?role=reviewer` never offers it to them,
+and their claim or review decision is refused with 403 `designated_reviewer_required`.
+Naming only a principal lets any of its sessions claim that has not contributed to the
+task, as `contributed()` judges it. That includes the submitter's own principal when the
+project sets `allow_subagent_reviews`, so a review subagent registered after the
+submission can claim while the submitter's own session is still refused with 409
+`reviewer_not_independent`. A submission is refused, and creates nothing, when: the task
+is not human-delivered, or the project's review mode queues no `agent_review` or
+`either_review` (409 `designated_reviewer_not_allowed`); the principal is unknown, disabled
+or not an agent, or the session is unknown, closed or another principal's (409
+`designated_reviewer_invalid`); the named session is the submitter's own or has contributed
+(409 `reviewer_not_independent`); or the submitter's principal is named without a session
+on a project without `allow_subagent_reviews` (409 `designated_reviewer_cannot_claim`).
+When the named session closes (or the named principal is disabled) the activity reports
+`designated_reviewer_unavailable` with `required_actor: "human"`; a human reopens the
+submission through `POST …/workflow/reopen`, and a resubmission without a reviewer goes
+to the ordinary review queue. A submission without `reviewer` is unchanged, and so is its
+receipt fingerprint.
+
 **Task origin and admission.** `POST /api/v1/projects/{project_id}/tasks` accepts an optional `admission_class`
 (`revert`, `fix_target`, `deflake` or `refusal_fix`; anything else is a 400).
 Every task view carries `origin` (`human`, `agent` or `service`), `admission_class`

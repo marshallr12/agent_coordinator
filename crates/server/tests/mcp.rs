@@ -510,6 +510,19 @@ async fn modern_and_legacy_discovery_expose_only_the_fixed_safe_catalog() {
             .contains(&json!("kind"))
     );
 
+    let submit = tools
+        .iter()
+        .find(|tool| tool["name"] == "coordinator_submit")
+        .unwrap();
+    let submission = &submit["inputSchema"]["properties"]["body"];
+    assert!(submission["properties"]["reviewer"].is_object());
+    assert!(
+        !submission["required"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("reviewer"))
+    );
+
     let names: Vec<_> = tools
         .iter()
         .map(|tool| tool["name"].as_str().unwrap())

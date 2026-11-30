@@ -306,6 +306,19 @@ selected default. Propose one required approval of each enabled type initially.
 Human decisions require human authentication; agent review uses the separation
 rules in [the coordination contract](coordination-contract.md).
 
+A human-delivered task's submission may name its reviewer: an agent principal and,
+optionally, one open session of it. The designation is stored with the immutable
+submission, so every review activity for that submission, a replacement included,
+carries it. Only the named reviewer may claim and decide an `agent_review` or
+`either_review` of it; every other caller, supervisors and humans included, is refused
+(`designated_reviewer_required`) and the supervisor's reviewer queue never offers it.
+Independence still applies: the submitter's own session is refused, and the submitter's
+own principal can be named without a session only where the project allows subagent
+reviews, for a review subagent registered after submission. If the named session closes,
+the activity reports `designated_reviewer_unavailable` for a human, who reopens the
+submission; a resubmission without a reviewer is an ordinary supervised review. The
+rules and refusals are in the API contract, "Naming a reviewer".
+
 A changes-requested decision makes a revision attempt eligible, subject to the
 project's retry/escalation rules. It does not reopen the completed review task.
 A new code submission supersedes the old candidate and creates its own required

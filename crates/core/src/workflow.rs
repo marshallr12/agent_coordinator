@@ -147,6 +147,18 @@ pub struct AcAmendmentInput {
     pub rationale: String,
 }
 
+/// The reviewer a human-delivered task's submission names: an agent principal,
+/// and optionally one open session of it. Only that principal (or session)
+/// may then claim and decide the submission's agent review.
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct DesignatedReviewerInput {
+    pub principal_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+}
+
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -173,6 +185,9 @@ pub struct SubmissionInput {
     pub candidate_ref: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ac_amendment: Option<AcAmendmentInput>,
+    /// Names the reviewer of a human-delivered task's agent review.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewer: Option<DesignatedReviewerInput>,
 }
 
 #[cfg(test)]
@@ -189,6 +204,27 @@ mod compatibility_tests {
             "base_revision":null,"candidate_revision":null,"candidate_tree":null});
         let request: SubmissionInput = serde_json::from_value(old.clone()).unwrap();
         assert_eq!(serde_json::to_value(request).unwrap(), old);
+    }
+
+    #[test]
+    fn a_submission_without_a_reviewer_keeps_its_fingerprint_and_a_named_one_round_trips() {
+        let mut plain = json!({"generation":1,"task_revision":1,"project_policy_revision":1,
+            "workflow_policy_revision":0,"kind":"general","summary":"Result",
+            "acceptance_evidence":[],"handoff":"Next steps","repository":null,
+            "base_revision":null,"candidate_revision":null,"candidate_tree":null});
+        let request: SubmissionInput = serde_json::from_value(plain.clone()).unwrap();
+        assert!(request.reviewer.is_none());
+        assert!(
+            !serde_json::to_string(&request)
+                .unwrap()
+                .contains("reviewer")
+        );
+        plain["reviewer"] = json!({"principal_id":"p"});
+        let named: SubmissionInput = serde_json::from_value(plain.clone()).unwrap();
+        assert_eq!(serde_json::to_value(named).unwrap(), plain);
+        plain["reviewer"] = json!({"principal_id":"p","session_id":"s"});
+        let named: SubmissionInput = serde_json::from_value(plain.clone()).unwrap();
+        assert_eq!(serde_json::to_value(named).unwrap(), plain);
     }
 }
 
