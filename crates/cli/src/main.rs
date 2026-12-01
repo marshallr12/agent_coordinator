@@ -1,5 +1,6 @@
 mod adopt;
 mod artifact_transfer;
+mod autonomy_window;
 mod candidate_checkpoint;
 mod config;
 mod file_lock;
@@ -190,6 +191,8 @@ enum Command {
         #[command(subcommand)]
         command: integrator_reports::IntegratorReportsCommand,
     },
+    /// Read the project's autonomy metrics for the exact window [start, end) (--json exports the complete reply).
+    AutonomyWindow(autonomy_window::AutonomyWindowArgs),
     /// Revise (reopen) a task's current submission with a reason code and evidence.
     Revise(lifecycle::ReviseArgs),
     /// Clear a task's blocker with a rationale (agents: needs recovery_mode=agent).
@@ -919,6 +922,7 @@ fn print_human(command: &Command, value: &Value) {
         Command::IntegratorReports {
             command: integrator_reports::IntegratorReportsCommand::Show(_),
         } => integrator_reports::print_detail(value),
+        Command::AutonomyWindow(_) => autonomy_window::print_summary(value),
         Command::Adopt(_) => adopt::print_report(value),
         Command::Connect(_) => print_connection(value),
         Command::Claim(_) => print_claim(value),
@@ -1304,6 +1308,7 @@ async fn run(cli: &Cli) -> std::result::Result<Value, Failure> {
         Command::IntegratorReports { command } => {
             integrator_reports::run(cli, &context, command).await
         }
+        Command::AutonomyWindow(args) => autonomy_window::run(cli, &context, args).await,
         Command::Revise(args) => lifecycle::revise(cli, &context, args).await,
         Command::Unblock(args) => lifecycle::unblock(cli, &context, args).await,
         Command::Cancel(args) => lifecycle::cancel(cli, &context, args).await,

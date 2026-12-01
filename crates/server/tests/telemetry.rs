@@ -1188,13 +1188,17 @@ async fn a_window_needs_both_bounds_and_must_be_closed_and_bounded() {
         assert_eq!(status, StatusCode::BAD_REQUEST, "{query}: {value}");
         assert_eq!(value["error"]["code"], code, "{query}: {value}");
     }
-    // The bounds are inclusive: a window of one instant, and one of exactly 92 days, are fine.
+    // An empty window (end == start) and one of exactly 92 days are fine.
     for (start, end) in [(DAY_1, DAY_1), (DAY_1, DAY_1 + 92 * DAY_MS)] {
         let (status, value) = f
             .get(&f.other, &format!("{base}?start_ms={start}&end_ms={end}"))
             .await;
         assert_eq!(status, StatusCode::OK, "{value}");
-        assert_eq!(value["data"]["window"]["bounds"], "both inclusive");
+        assert_eq!(
+            value["data"]["window"]["bounds"],
+            "start inclusive, end exclusive"
+        );
+        assert_eq!(value["data"]["schema"], "autonomy-window-v2");
         assert_eq!(value["data"]["window"]["start_ms"], start);
         assert_eq!(value["data"]["window"]["end_ms"], end);
     }
@@ -1210,18 +1214,44 @@ async fn a_window_needs_both_bounds_and_must_be_closed_and_bounded() {
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
 }
 
+/// What one window counts of the records `a_window_includes_its_start_and_excludes_its_end` seeds.
+struct Counted {
+    completed: i64,
+    events: i64,
+    parks: i64,
+    reports: i64,
+    stalls: i64,
+}
+
+fn counted(value: &Value) -> Counted {
+    let data = &value["data"];
+    Counted {
+        completed: data["value"]["completed"]["count"].as_i64().unwrap(),
+        events: data["attention_events"]["interventions"]["events"]
+            .as_i64()
+            .unwrap(),
+        parks: data["episodes"]["parks"]["count"].as_i64().unwrap(),
+        reports: data["integrator_signals"]["human_required_reports"]
+            .as_i64()
+            .unwrap(),
+        stalls: data["episodes"]["stalls"]["started_in_window"]
+            .as_i64()
+            .unwrap(),
+    }
+}
+
 #[tokio::test]
-async fn a_window_includes_both_bounds_and_does_not_depend_on_the_query_time() {
+async fn a_window_includes_its_start_and_excludes_its_end_and_does_not_depend_on_the_query_time() {
     let f = Fixture::new().await;
     let p = f.project("telemetry-window-fixture").await;
-    let tasks = [
-        f.task(&p, "Just before").await,
-        f.task(&p, "At start").await,
-        f.task(&p, "At end").await,
-        f.task(&p, "Just after").await,
-    ];
+    // One record of every kind at each of these instants, around the bounds 1000, 5000 and 9000.
+    let times = [999, 1000, 4999, 5000, 8999, 9000];
+    let mut tasks = Vec::new();
+    for at in times {
+        tasks.push(f.task(&p, &format!("Stamped at {at}")).await);
+    }
     let mut r = Records::new(&f, &p).await;
-    for (n, (task, at)) in tasks.iter().zip([999, 1000, 5000, 5001]).enumerate() {
+    for (n, (task, at)) in tasks.iter().zip(times).enumerate() {
         shape(
             &f,
             task,
@@ -1233,20 +1263,20 @@ async fn a_window_includes_both_bounds_and_does_not_depend_on_the_query_time() {
         let submission = format!("sub-{n}");
         r.submission(&submission, task, 10, false).await;
         r.finished(task, &submission, at).await;
+        r.event("task.edited", task, &f.admin.principal, None, at)
+            .await;
+        r.park(&submission, task, at).await;
+        r.report(&format!("report-{n}"), None, true, at).await;
+        // The third failed attempt ends at `at`, which starts a stall episode.
+        for (generation, ms) in [(1, at - 20), (2, at - 10), (3, at)] {
+            r.attempt(task, generation, "expired", ms, true).await;
+        }
     }
-    r.event("task.edited", &tasks[0], &f.admin.principal, None, 999)
-        .await;
-    r.event("task.edited", &tasks[1], &f.admin.principal, None, 1000)
-        .await;
-    r.event("task.edited", &tasks[2], &f.admin.principal, None, 5000)
-        .await;
-    r.event("task.edited", &tasks[3], &f.admin.principal, None, 5001)
-        .await;
     drop(r);
-    let url = window_url(&p, 1000, 5000);
+    let window = |start, end| window_url(&p, start, end);
 
     f.clock.0.store(DAY_1 + HOUR_MS, Ordering::SeqCst);
-    let (status, first) = f.get(&f.other, &url).await;
+    let (status, first) = f.get(&f.other, &window(1000, 5000)).await;
     assert_eq!(status, StatusCode::OK, "{first}");
     let data = &first["data"];
     assert_eq!(data["value"]["completed"]["count"], 2, "{data}");
@@ -1256,10 +1286,48 @@ async fn a_window_includes_both_bounds_and_does_not_depend_on_the_query_time() {
     assert_eq!(data["attention_events"]["by_class"]["human_session"], 2);
     assert_eq!(data["attention_events"]["interventions"]["events"], 2);
 
+    // A record stamped at start_ms counts and one stamped at end_ms does not, in every section.
+    let all = |c: &Counted| [c.completed, c.events, c.parks, c.reports, c.stalls];
+    for ((start, end), expected) in [
+        ((1000, 5000), 2), // 1000 and 4999
+        ((5000, 9000), 2), // 5000 and 8999
+        ((1000, 9000), 4),
+        ((999, 1000), 1),  // only 999
+        ((1000, 1001), 1), // only 1000
+        ((4999, 5000), 1), // only 4999
+        ((5000, 5001), 1), // only 5000
+        ((9000, 9000), 0), // end == start is empty, though a record sits at 9000
+        ((5000, 5000), 0),
+    ] {
+        let (status, value) = f.get(&f.other, &window(start, end)).await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        let c = counted(&value);
+        assert_eq!(all(&c), [expected; 5], "[{start}, {end}): {value}");
+        assert_eq!(
+            value["data"]["window"]["bounds"],
+            "start inclusive, end exclusive"
+        );
+    }
+
+    // Adjacent windows [a,b) and [b,c) sum to [a,c).
+    let (_, left) = f.get(&f.other, &window(1000, 5000)).await;
+    let (_, right) = f.get(&f.other, &window(5000, 9000)).await;
+    let (_, whole) = f.get(&f.other, &window(1000, 9000)).await;
+    let (l, r, w) = (counted(&left), counted(&right), counted(&whole));
+    for ((l, r), w) in all(&l).into_iter().zip(all(&r)).zip(all(&w)) {
+        assert_eq!(l + r, w);
+    }
+    let lower_bound = |v: &Value| v["data"]["hri"]["lower_bound"].as_i64().unwrap();
+    assert_eq!(
+        lower_bound(&left) + lower_bound(&right),
+        lower_bound(&whole)
+    );
+    assert_eq!(lower_bound(&whole), 16);
+
     // Asking again days later, after unrelated activity, reproduces every windowed section.
     f.clock.0.store(DAY_1 + 3 * HOUR_MS, Ordering::SeqCst);
     let late = f.task(&p, "Created after the window").await;
-    let (_, second) = f.get(&f.other, &url).await;
+    let (_, second) = f.get(&f.other, &window(1000, 5000)).await;
     let (mut a, mut b) = (first["data"].clone(), second["data"].clone());
     assert_ne!(a["current_state"]["as_of"], b["current_state"]["as_of"]);
     a.as_object_mut().unwrap().remove("current_state");
@@ -1540,4 +1608,115 @@ async fn value_and_direct_push_coverage_state_their_denominators() {
         Value::Null
     );
     assert_eq!(empty["data"]["direct_push"]["status"], "complete");
+}
+
+/// Sets when `task` last became ready, `ms` after [`DAY_1`] (none: never opened).
+async fn opened(f: &Fixture, task: &str, ms: Option<i64>) {
+    sqlx::query("UPDATE tasks SET opened_at=? WHERE id=?")
+        .bind(ms.map(|ms| DAY_1 + ms))
+        .bind(task)
+        .execute(&f.state.pool)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn latency_is_reported_from_ready_creation_and_first_claim() {
+    let f = Fixture::new().await;
+    let p = f.project("telemetry-window-latency").await;
+    let planned = f.task(&p, "Created planned, opened later").await;
+    let open = f.task(&p, "Created open").await;
+    let unopened = f.task(&p, "Completion without opened_at").await;
+    let external = f.task(&p, "Completed externally, never claimed").await;
+    let mut r = Records::new(&f, &p).await;
+    // (task, origin, created, opened_at, first work attempt, done)
+    for (n, (task, origin, created, opened_at, claim, done)) in [
+        (&planned, "human", 0, Some(2000), Some(2500), Some(5000)),
+        (&open, "human", 1000, Some(1000), Some(1500), Some(4000)),
+        (&unopened, "agent", 500, None, Some(3000), Some(6000)),
+        (&external, "human", 2000, Some(2000), None, None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        shape(&f, task, "general", origin, created).await;
+        opened(&f, task, opened_at).await;
+        if let Some(claim) = claim {
+            r.attempt(task, 1, "submitted", claim + 10, true).await;
+        }
+        if let Some(done) = done {
+            let submission = format!("sub-{n}");
+            r.submission(&submission, task, 10, false).await;
+            r.finished(task, &submission, done).await;
+        }
+    }
+    r.event(
+        "task.completed_externally",
+        &external,
+        &f.admin.principal,
+        None,
+        7000,
+    )
+    .await;
+    // A work attempt created at the window's end is not a claim inside it.
+    r.attempt(&external, 2, "active", 9010, false).await;
+    drop(r);
+    f.clock.0.store(DAY_1 + HOUR_MS, Ordering::SeqCst);
+
+    let (status, value) = f.get(&f.other, &window_url(&p, 1000, 9000)).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    let data = &value["data"];
+    assert_eq!(data["schema"], "autonomy-window-v2");
+    assert_eq!(data["window"]["bounds"], "start inclusive, end exclusive");
+    assert_eq!(data["value"]["completed"]["count"], 4, "{data}");
+    let latency = &data["value"]["latency"];
+    assert_eq!(latency["judged"], "ready_to_done");
+    // The legacy fields stay created->Done: 3, 5, 5 and 5.5 seconds.
+    assert_eq!(latency["all"]["count"], 4);
+    assert_eq!(latency["all"]["median_seconds"], 5.0);
+    assert_eq!(latency["all"]["p90_seconds"], 5.5);
+    assert_eq!(latency["human_origin"]["count"], 3);
+    assert!(latency["basis"].as_str().unwrap().contains("created_at"));
+
+    let figures = |block: &Value, who: &str| {
+        let l = &block[who];
+        (
+            l["count"].as_i64().unwrap(),
+            l["median_seconds"].as_f64(),
+            l["p90_seconds"].as_f64(),
+            l["max_seconds"].as_f64(),
+        )
+    };
+    // Ready->Done: planned 3 s (created->Done 5 s), open 3 s (equal), external 5 s; the
+    // completion with no opened_at is left out and counted apart, never back-filled.
+    let ready = &latency["ready_to_done"];
+    assert_eq!(figures(ready, "all"), (3, Some(3.0), Some(5.0), Some(5.0)));
+    assert_eq!(
+        figures(ready, "human_origin"),
+        (3, Some(3.0), Some(5.0), Some(5.0))
+    );
+    assert_eq!(ready["without_opened_at"], 1);
+    assert!(ready["basis"].as_str().unwrap().contains("opened_at"));
+    // Created->Done is every completion, so it is longer than ready->Done for the planned task.
+    let created = &latency["created_to_done"];
+    assert_eq!(
+        figures(created, "all"),
+        (4, Some(5.0), Some(5.5), Some(5.5))
+    );
+    assert_eq!(
+        figures(created, "human_origin"),
+        (3, Some(5.0), Some(5.0), Some(5.0))
+    );
+    assert!(created.get("without_opened_at").is_none());
+    // First claim->Done: 2.5, 2.5 and 3 s; the external completion has no claim before the end.
+    let claimed = &latency["first_claim_to_done"];
+    assert_eq!(
+        figures(claimed, "all"),
+        (3, Some(2.5), Some(3.0), Some(3.0))
+    );
+    assert_eq!(
+        figures(claimed, "human_origin"),
+        (2, Some(2.5), Some(2.5), Some(2.5))
+    );
+    assert_eq!(claimed["without_claim"], 1);
 }

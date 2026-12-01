@@ -1477,6 +1477,25 @@ the complete report. An unknown ID, or another project's report, is a
 `not_found` error. `--json` prints the complete service response; see the
 [API contract](api-contract.md#deterministic-integrator-p4-additive) for its shape.
 
+`agent-coordinator autonomy-window --start TIME --end TIME` reads the bound
+project's exact-window autonomy metrics (`GET .../telemetry/autonomy/window`; any
+authenticated reader may use it). Each `TIME` is an RFC 3339 time or epoch
+milliseconds. The window is the half-open interval `[start, end)`: a record
+stamped exactly at `--start` counts and one stamped exactly at `--end` does not,
+so adjacent windows add up. The window must be closed (`--end` not in the future)
+and at most 92 days wide; the service refuses others. An unparseable time is
+rejected before any request is made. The command prints the schema, the bounds,
+the completions and, for ready-to-Done, created-to-Done and first-claim-to-Done
+latency, the count, median and p90 for all tasks and for human-origin ones, with
+the completions each left out (`without_opened_at`, `without_claim`). With
+`--json` it prints the complete reply, which is the export to keep; see the
+[API contract](api-contract.md) for its sections.
+
+```sh
+agent-coordinator autonomy-window --start 2026-11-01T00:00:00Z --end 1794096000000
+agent-coordinator --json autonomy-window --start 2026-11-01T00:00:00Z --end 2026-11-08T00:00:00Z
+```
+
 ## Operator and objective commands
 
 The native client authenticates as an agent; administrative human actions use the

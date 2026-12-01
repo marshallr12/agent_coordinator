@@ -5,8 +5,8 @@
 //! human-required. This read answers for a fixed interval whose two bounds the
 //! caller names, so an audit can reproduce a figure whenever it asks. Every
 //! windowed figure is computed from records stamped inside `[start_ms,
-//! end_ms]` (both bounds included) and from records stamped no later than
-//! `end_ms`; nothing windowed reads the clock. The one exception is the
+//! end_ms)` (start included, end excluded, so adjacent windows add up) and from
+//! records stamped before `end_ms`; nothing windowed reads the clock. The one exception is the
 //! `current_state` section, which says so.
 //!
 //! The reply keeps its sources apart instead of folding them into one number:
@@ -68,6 +68,7 @@ pub(crate) struct WindowQuery {
 }
 
 /// The validated bounds: `0 <= start <= end <= now`, at most 92 days apart.
+/// The window is `[start, end)`, so `end == start` is an empty window.
 fn bounds(query: &WindowQuery, now: i64) -> Result<(i64, i64), AppError> {
     let (Some(start), Some(end)) = (query.start_ms, query.end_ms) else {
         return Err(AppError::bad_request(
@@ -113,6 +114,37 @@ fn latency(latencies: &mut [i64]) -> Value {
     })
 }
 
+/// Latencies (milliseconds) of one basis, over all counted completions and
+/// over those of human-origin tasks.
+#[derive(Default)]
+struct Latencies {
+    all: Vec<i64>,
+    human: Vec<i64>,
+}
+
+impl Latencies {
+    fn add(&mut self, ms: i64, human_origin: bool) {
+        self.all.push(ms);
+        if human_origin {
+            self.human.push(ms);
+        }
+    }
+
+    /// `{basis, all, human_origin}`, plus the count of completions this basis
+    /// could not measure when `left_out` names it.
+    fn block(mut self, basis: &str, left_out: impl Into<Option<(&'static str, i64)>>) -> Value {
+        let mut block = json!({
+            "basis": basis,
+            "all": latency(&mut self.all),
+            "human_origin": latency(&mut self.human),
+        });
+        if let Some((name, count)) = left_out.into() {
+            block[name] = json!(count);
+        }
+        block
+    }
+}
+
 /// One completed task in the window.
 struct Completion {
     origin: String,
@@ -120,6 +152,11 @@ struct Completion {
     canary: bool,
     external: bool,
     created_at: i64,
+    /// When the task last became ready (`tasks.opened_at`); none for a task
+    /// that was never opened or predates the column.
+    opened_at: Option<i64>,
+    /// The first work attempt created before the window's end.
+    first_claim: Option<i64>,
     at: i64,
     day: String,
     integrator_push: bool,
@@ -138,21 +175,24 @@ async fn completions(
     let rows = sqlx::query(
         "SELECT t.origin,t.kind,t.created_at,(t.budget_exempt IS NOT NULL) AS canary,0 AS external,w.updated_at AS at,\
          EXISTS(SELECT 1 FROM integrator_results r JOIN integrator_observations o ON o.result_id=r.id \
-           WHERE r.submission_id=w.current_submission_id AND o.observed_at<=?3 \
+           WHERE r.submission_id=w.current_submission_id AND o.observed_at<?3 \
            AND o.disposition IN ('published','published_after_reopen')) AS push,\
          EXISTS(SELECT 1 FROM integrator_results r JOIN integrator_observations o ON o.result_id=r.id \
-           WHERE r.submission_id=w.current_submission_id AND o.observed_at<=?3 \
+           WHERE r.submission_id=w.current_submission_id AND o.observed_at<?3 \
            AND o.disposition='already_contained') AS contained,\
          EXISTS(SELECT 1 FROM integration_results i WHERE i.submission_id=w.current_submission_id \
-           AND i.created_at<=?3 AND i.publication_state='published') AS agent \
+           AND i.created_at<?3 AND i.publication_state='published') AS agent,\
+         t.opened_at AS opened_at,\
+         (SELECT min(a.created_at) FROM attempts a WHERE a.task_id=t.id AND a.mode='work' AND a.created_at<?3) AS first_claim \
          FROM workflow_subjects w JOIN tasks t ON t.id=w.task_id \
-         WHERE w.project_id=?1 AND w.phase='done' AND w.updated_at BETWEEN ?2 AND ?3 \
+         WHERE w.project_id=?1 AND w.phase='done' AND w.updated_at>=?2 AND w.updated_at<?3 \
          UNION ALL \
-         SELECT t.origin,t.kind,t.created_at,(t.budget_exempt IS NOT NULL),1,e.created_at,0,0,0 \
+         SELECT t.origin,t.kind,t.created_at,(t.budget_exempt IS NOT NULL),1,e.created_at,0,0,0,t.opened_at,\
+         (SELECT min(a.created_at) FROM attempts a WHERE a.task_id=t.id AND a.mode='work' AND a.created_at<?3) \
          FROM events e JOIN tasks t ON t.id=e.record_id AND t.project_id=e.project_id \
-         WHERE e.project_id=?1 AND e.kind='task.completed_externally' AND e.created_at BETWEEN ?2 AND ?3 \
+         WHERE e.project_id=?1 AND e.kind='task.completed_externally' AND e.created_at>=?2 AND e.created_at<?3 \
          AND NOT EXISTS(SELECT 1 FROM workflow_subjects w WHERE w.task_id=t.id AND w.phase='done' \
-           AND w.updated_at BETWEEN ?2 AND ?3) \
+           AND w.updated_at>=?2 AND w.updated_at<?3) \
          ORDER BY 6",
     )
     .bind(p)
@@ -170,6 +210,8 @@ async fn completions(
                 canary: r.get::<i64, _>("canary") == 1,
                 external: r.get::<i64, _>("external") == 1,
                 created_at: r.get("created_at"),
+                opened_at: r.get("opened_at"),
+                first_claim: r.get("first_claim"),
                 at,
                 day: timestamp(at)[..10].to_owned(),
                 integrator_push: r.get::<i64, _>("push") == 1,
@@ -190,6 +232,10 @@ fn value_and_push(done: &[Completion], width_ms: i64) -> (Value, Value, usize) {
         .collect();
     let mut by_day: BTreeMap<&str, i64> = BTreeMap::new();
     let (mut all, mut human) = (Vec::new(), Vec::new());
+    let mut ready = Latencies::default();
+    let mut created = Latencies::default();
+    let mut claimed = Latencies::default();
+    let (mut without_opened_at, mut without_claim) = (0_i64, 0_i64);
     let mut external = 0_i64;
     for d in &counted {
         *by_origin.entry(d.origin.as_str()).or_default() += 1;
@@ -199,6 +245,16 @@ fn value_and_push(done: &[Completion], width_ms: i64) -> (Value, Value, usize) {
         all.push(ms);
         if d.origin == "human" {
             human.push(ms);
+        }
+        let human_origin = d.origin == "human";
+        created.add(ms, human_origin);
+        match d.opened_at {
+            Some(opened) => ready.add((d.at - opened).max(0), human_origin),
+            None => without_opened_at += 1,
+        }
+        match d.first_claim {
+            Some(claim) => claimed.add((d.at - claim).max(0), human_origin),
+            None => without_claim += 1,
         }
     }
     let human_count = human.len();
@@ -220,6 +276,16 @@ fn value_and_push(done: &[Completion], width_ms: i64) -> (Value, Value, usize) {
             "basis": "task created_at to completion; nearest-rank percentiles",
             "all": latency(&mut all),
             "human_origin": latency(&mut human),
+            "judged": "ready_to_done",
+            "ready_to_done": ready.block(
+                "task opened_at (when it last became ready) to completion; a task with no opened_at is left out, never back-filled with created_at",
+                ("without_opened_at", without_opened_at),
+            ),
+            "created_to_done": created.block("task created_at to completion", None),
+            "first_claim_to_done": claimed.block(
+                "the task's first work attempt created before the window's end to completion; a completion with no such attempt (for example one a human completed externally) is left out",
+                ("without_claim", without_claim),
+            ),
         },
     });
 
@@ -293,7 +359,7 @@ async fn events(
         canary_records!(),
         ") AS canary,count(*) AS n,count(DISTINCT e.record_id) AS records \
          FROM events e JOIN principals pr ON pr.id=e.actor_id \
-         WHERE e.project_id=?1 AND e.created_at BETWEEN ?2 AND ?3 \
+         WHERE e.project_id=?1 AND e.created_at>=?2 AND e.created_at<?3 \
          GROUP BY e.kind,class,canary ORDER BY e.kind,class,canary"
     );
     let rows = sqlx::query(sql)
@@ -331,7 +397,7 @@ struct Stall {
 ///
 /// An episode starts when the third consecutive attempt ends without a
 /// submission, grows with each further such attempt, and ends when an attempt
-/// submits. Attempts that ended after `end` count as still running.
+/// submits. Attempts that ended at or after `end` count as still running.
 async fn stalls(
     c: &mut SqliteConnection,
     p: &str,
@@ -340,7 +406,7 @@ async fn stalls(
     let rows = sqlx::query(
         "SELECT a.task_id,t.title,(t.budget_exempt IS NOT NULL) AS canary,a.state,a.created_at,a.ended_at \
          FROM attempts a JOIN tasks t ON t.id=a.task_id \
-         WHERE a.project_id=?1 AND a.created_at<=?2 ORDER BY a.task_id,a.generation",
+         WHERE a.project_id=?1 AND a.created_at<?2 ORDER BY a.task_id,a.generation",
     )
     .bind(p)
     .bind(end)
@@ -363,7 +429,7 @@ async fn stalls(
         }
         let failed = FAILED_STATES.contains(&state.as_str());
         match ended {
-            Some(at) if at <= end && failed => {
+            Some(at) if at < end && failed => {
                 run += 1;
                 if run == STALL_ATTEMPTS {
                     open = Some(found.len());
@@ -383,7 +449,7 @@ async fn stalls(
                     found[i].next_attempt_at = None;
                 }
             }
-            Some(at) if at <= end && state == "submitted" => {
+            Some(at) if at < end && state == "submitted" => {
                 if let Some(i) = open.take() {
                     found[i].resolved_at = Some(at);
                 }
@@ -420,7 +486,7 @@ async fn parks(
     let rows = sqlx::query(
         "SELECT v.submission_id,v.task_id,t.title,v.reason_code,v.revised_at,(t.budget_exempt IS NOT NULL) AS canary \
          FROM integrator_revises v JOIN tasks t ON t.id=v.task_id \
-         WHERE t.project_id=?1 AND v.park_reason IS NOT NULL AND v.revised_at BETWEEN ?2 AND ?3 \
+         WHERE t.project_id=?1 AND v.park_reason IS NOT NULL AND v.revised_at>=?2 AND v.revised_at<?3 \
          ORDER BY v.revised_at,v.submission_id",
     )
     .bind(p)
@@ -457,7 +523,7 @@ async fn human_reports(
         "SELECT COALESCE(sum(r.task_id IS NULL OR t.budget_exempt IS NULL),0) AS counted,\
          COALESCE(sum(t.budget_exempt IS NOT NULL),0) AS canary \
          FROM integrator_reports r LEFT JOIN tasks t ON t.id=r.task_id \
-         WHERE r.project_id=?1 AND r.requires_human=1 AND r.created_at BETWEEN ?2 AND ?3 \
+         WHERE r.project_id=?1 AND r.requires_human=1 AND r.created_at>=?2 AND r.created_at<?3 \
          AND r.id NOT IN (SELECT value FROM json_each(?4))",
     )
     .bind(p)
@@ -470,10 +536,11 @@ async fn human_reports(
 }
 
 /// `GET …/telemetry/autonomy/window?start_ms=&end_ms=`: autonomy metrics for
-/// the closed interval `[start_ms, end_ms]`, both bounds included, at most 92
-/// days wide and already past (`end_ms` after the service's clock is refused
-/// with `window_not_closed`). The windowed sections depend only on the window
-/// and the records stamped no later than `end_ms`, so the same query returns
+/// the half-open interval `[start_ms, end_ms)` (start included, end excluded),
+/// at most 92 days wide and already past (`end_ms` after the service's clock is
+/// refused with `window_not_closed`; `end_ms == start_ms` is an empty window).
+/// The windowed sections depend only on the window and the records stamped
+/// before `end_ms`, so the same query returns
 /// the same figures whenever it is asked; `current_state` alone is read now
 /// and says so. See the API contract for the sections.
 pub(crate) async fn read_window(
@@ -522,7 +589,7 @@ pub(crate) async fn read_window(
     let (canary_parks, counted_parks): (Vec<_>, Vec<_>) =
         parked.into_iter().partition(|(_, canary)| *canary);
     let (all_stalls, attempt_gaps) = stalls(&mut c, &p, end).await?;
-    let started = |s: &&Stall| (start..=end).contains(&s.started_at);
+    let started = |s: &&Stall| (start..end).contains(&s.started_at);
     let counted_stalls: Vec<&Stall> = all_stalls.iter().filter(|s| !s.canary).collect();
     let started_stalls: Vec<&Stall> = counted_stalls.iter().copied().filter(started).collect();
     let carried_in = counted_stalls
@@ -595,11 +662,11 @@ pub(crate) async fn read_window(
 
     Ok(response(json!({
         "project_id": p,
-        "schema": "autonomy-window-v1",
+        "schema": "autonomy-window-v2",
         "window": {
             "start_ms": start, "end_ms": end,
             "start": timestamp(start), "end": timestamp(end),
-            "bounds": "both inclusive",
+            "bounds": "start inclusive, end exclusive",
             "width_ms": end - start,
         },
         "value": value,

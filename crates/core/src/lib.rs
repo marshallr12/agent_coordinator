@@ -311,6 +311,20 @@ pub fn timestamp(ms: i64) -> String {
         .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
+/// Milliseconds since the epoch of `text`: an RFC 3339 time (`2026-11-01T00:00:00Z`,
+/// any offset) or a bare integer of epoch milliseconds. The inverse of [`timestamp`]
+/// for the times it writes; none for anything else, including a time that does
+/// not fit in milliseconds.
+pub fn parse_timestamp(text: &str) -> Option<i64> {
+    let text = text.trim();
+    if !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()) {
+        return text.parse().ok();
+    }
+    chrono::DateTime::parse_from_rfc3339(text)
+        .ok()
+        .map(|time| time.timestamp_millis())
+}
+
 /// Stable harness registration; resume proof is supplied only in an HTTP header.
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 #[derive(Deserialize, Serialize)]
@@ -351,4 +365,24 @@ pub struct TaskCancelInput {
     pub reason: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replacement_task_id: Option<String>,
+}
+
+#[cfg(test)]
+mod timestamp_tests {
+    use super::{parse_timestamp, timestamp};
+
+    #[test]
+    fn parses_what_timestamp_writes_and_epoch_milliseconds() {
+        for ms in [0, 1, 1_793_491_200_123] {
+            assert_eq!(parse_timestamp(&timestamp(ms)), Some(ms));
+            assert_eq!(parse_timestamp(&ms.to_string()), Some(ms));
+        }
+        assert_eq!(
+            parse_timestamp("2026-11-01T00:00:00Z"),
+            Some(1_793_491_200_000)
+        );
+        for bad in ["", "now", "-1", "1.5", "2026-11-01", "2026-11-01 00:00:00"] {
+            assert_eq!(parse_timestamp(bad), None, "{bad}");
+        }
+    }
 }

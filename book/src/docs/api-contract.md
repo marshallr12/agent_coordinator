@@ -1152,23 +1152,38 @@ only what hosts report, per project, attributed to the reporting principal and
   they are not part of `human_required`; the digest reports the current ones.
   Reads accept any authenticated reader.
 - `GET /autonomy/window?start_ms=&end_ms=` returns exact fixed-window autonomy
-  metrics for the interval `[start_ms, end_ms]` in milliseconds since the
-  epoch. Both parameters are required and **both bounds are included**: a record
-  stamped exactly at either bound counts. The window is at most 92 days wide and
-  must be closed; an `end_ms` after the service's clock is refused with
-  `400 window_not_closed`, and a missing, reversed or too wide window with
+  metrics for the half-open interval `[start_ms, end_ms)` in milliseconds since
+  the epoch. Both parameters are required. **The start is included and the end is
+  excluded**: a record stamped exactly at `start_ms` counts and one stamped
+  exactly at `end_ms` does not, so adjacent windows `[a, b)` and `[b, c)` sum to
+  `[a, c)`, and `end_ms == start_ms` is an empty window. The window is at most 92
+  days wide and must be closed; an `end_ms` after the service's clock is refused
+  with `400 window_not_closed`, and a missing, reversed or too wide window with
   `400 invalid_request`. Every section except `current_state` is computed only
-  from the window and from records stamped no later than `end_ms`, so the same
+  from the window and from records stamped before `end_ms`, so the same
   query returns the same figures whenever it is asked (a retained audit fixture
   reproduces); it never reads the clock. The rolling `GET /autonomy` read is
-  unchanged. The reply (`schema: "autonomy-window-v1"`) keeps its sources apart:
+  unchanged. The reply (`schema: "autonomy-window-v2"`, with
+  `window.bounds` `"start inclusive, end exclusive"`) keeps its sources apart:
   - `value`: tasks that reached done in the window (`workflow_subjects.updated_at`
     where the phase is done, plus `task.completed_externally` events for tasks
     not already counted), as `completed` (`count`, `by_origin` human, agent and
     service, `completed_externally`, `by_day`); `human_origin` (`count`,
-    `per_day` over the exact window width); and `latency` (task `created_at` to
-    completion; `count`, `median_seconds`, `p90_seconds`, `max_seconds`, nearest
-    rank) for all tasks and for human-origin ones.
+    `per_day` over the exact window width); and `latency` (`count`,
+    `median_seconds`, `p90_seconds`, `max_seconds`, nearest rank). `latency.basis`,
+    `all` and `human_origin` keep their v1 meaning, task `created_at` to
+    completion, for all tasks and for human-origin ones. `latency.judged` is
+    `"ready_to_done"`, the figure to judge by, and three blocks, each
+    `{basis, all, human_origin}` of the same figures, report the completions
+    counted in `completed`: `ready_to_done` (the task's `opened_at`, when it last
+    became ready, to completion; completions with no `opened_at` are left out,
+    never back-filled with `created_at`, and counted in `without_opened_at`),
+    `created_to_done` (the same figures as `all` and `human_origin`) and
+    `first_claim_to_done` (the task's first work attempt created before
+    `end_ms` to completion; completions with no such attempt, such as those a
+    human completed externally, are left out and counted in `without_claim`). A
+    task created planned and opened later has a shorter ready-to-Done than
+    created-to-Done; a task created open has equal ones.
   - `direct_push`: coverage over an explicit denominator, the non-canary code
     tasks completed in the window (general tasks and external completions are
     reported separately as not applicable). Each of `integrator_direct_push`
@@ -1194,7 +1209,7 @@ only what hosts report, per project, attributed to the reporting principal and
     or more consecutive attempts of a task that ended without a submission,
     one episode however many nightly digest readings saw it. An episode starts
     when the third attempt ends and ends when an attempt submits; attempts that
-    ended after `end_ms` count as running. `started_in_window` counts them,
+    ended at or after `end_ms` count as running. `started_in_window` counts them,
     `items` lists up to 100 (`truncated` says more exist), `carried_in` counts
     those that started earlier and had no submitting attempt before the window
     (a task canceled meanwhile is still counted), and `attempts_without_end_time`

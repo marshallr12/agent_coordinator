@@ -359,11 +359,14 @@ defined by [PLAN.md](../PLAN.md); this document records current behavior.
   `GET .../telemetry/autonomy` counts finished tasks, human-required
   interventions, review outcomes and parked tasks from the service's own
   records, and `GET .../telemetry/autonomy/window` answers the same question for
-  an exact `[start_ms, end_ms]` window (both bounds included, independent of query
-  time) with interactive versus supervised and integrator events, reserved canary
+  an exact `[start_ms, end_ms)` window (start included, end excluded, independent
+  of query time; schema `autonomy-window-v2`) with interactive versus supervised and integrator events, reserved canary
   exclusions, historical stall and park episodes, human-origin throughput and
-  latency, direct-push coverage with its denominator, and a human-required total
-  withheld whenever a source is unavailable. The console's per-project
+  latency (created, ready and first-claim to Done, judged by ready to Done),
+  direct-push coverage with its denominator, and a human-required total
+  withheld whenever a source is unavailable. `agent-coordinator autonomy-window
+  --start T --end T` prints that read's summary, and with `--json` the complete
+  reply as an export. The console's per-project
   **Autonomy** view (opened from the project settings or the summary on each
   project card) shows the rolling figures with the digest, and links every figure
   to the record it comes from; it does not yet show the exact-window read.
