@@ -4,7 +4,7 @@ Written 2026-09-25 by the planning session (Claude Opus 5.5, lead) at the end of
 multi-agent planning discussion. **Read this file first**; it is self-contained enough to start
 execution, and links everything else.
 
-## Current resume point — production and both hosts on `6f22005`, schema 51 (`adopt` deployed); rollout task `40f6fb6c` submitted (2026-12-01 22:10 UTC)
+## Current resume point — production and both hosts on `6f22005`, schema 51 (`adopt` deployed); rollout task `40f6fb6c` in revision (only the dashboard demo open; 2026-12-01 22:14 UTC)
 
 The 2026-11-16 to 2026-11-20 updates (P6 second NO-GO, the rollouts of `4705310`, `818a7b1`,
 `f590db8` and `c05a052`, the roster change, the canary, 502 and transport-reset investigations)
@@ -15,13 +15,14 @@ on 2026-11-21. This section keeps only what a new session needs.
   oracle-1's integrators run **`6f22005`** (rollout task `40f6fb6c`, production upgraded
   2026-12-01 20:55–21:12 UTC, hosts 21:56 UTC; release run `46481457073`, full acceptance).
   **Schema 51: migration `0051_designated_reviewer.sql`** (50 → 51). Main commits after
-  `6f22005` (e.g. `81bf914`) are **not deployed**. Host sources:
+  `6f22005` are **not deployed**, including `3744182` and `a54785b` (server/CLI/web, migration
+  `0052_client_build`), which landed before the deploy. Host sources:
   mxmini `/home/marshall/src/worktrees/ac-40f6fb6c-rollout` (`target/host-1.98.1/release`),
   oracle-1 `/home/ubuntu/src/worktrees/agentc-rollout-6f22005` (`target/release`). Agent pins
   Claude 2.1.333 on mxmini, 2.1.332 on oracle-1 (each host's owner-installed version) / Codex
   0.172.0 (they move with the owner's installed versions at each host-setup; do not put old
   pins back). mxmini has
-  Rust 1.100.0 as the agents' default (owner: keep); oracle-1 has 1.98.1. mxmini quiet hours
+  Rust 1.100.1 as the agents' default (owner: keep); oracle-1 has 1.98.1. mxmini quiet hours
   22:00–07:00 local, marker `quiet-hours`; oracle-1 has no marker.
 - **Rollback for `6f22005`:** production
   `/var/lib/agent-coordinator-deployments/claude-40f6fb6c-6f22005-20261201-r2/rollback`; each
@@ -61,6 +62,14 @@ on 2026-11-21. This section keeps only what a new session needs.
   (attempt `fd41cfd9`) and released it blocked with a handoff naming the GitHub WIP refs under
   `refs/agent-coordinator/candidates/wip/6c72f392…/` up to `cb1418ab` and the unchecked Azure VM
   checkout; its branch was not touched. The sithbit owner must unblock it.
+  **Review (22:11 UTC, subagent `rollout-reviewer-40f6fb6c`, the submission's named reviewer):
+  changes requested.** Criteria 1–3, 5 and 6 met; criterion 4's dashboard half not shown. The
+  owner chose to leave the task in revision; the owner's choices are recorded in attempt
+  `95569116`'s outcome. **To finish:** in a signed-in browser open
+  `https://agents.sithbit.com/#/new-project?name=adopt-check-40f6fb6c&repository_url=…&target_branch=main`,
+  confirm the prefilled dialog, close it without creating, and resubmit; or the owner amends
+  criterion 4. Artifact `fdcb5979`'s `target_note` wrongly says main had no later
+  server/CLI/web change; corrected in that outcome.
 - **Review of this session's submissions:** oracle-1's contained reviewer claims within seconds
   and cannot read production, hosts or local evidence. For rollout tasks a review subagent with
   its own identity and CLI session is started before the submission so that it claims first
