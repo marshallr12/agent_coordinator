@@ -4,7 +4,7 @@ Written 2026-09-25 by the planning session (Claude Opus 5.5, lead) at the end of
 multi-agent planning discussion. **Read this file first**; it is self-contained enough to start
 execution, and links everything else.
 
-## Current resume point — production and both hosts on `9a324c5`, schema 50; all three window-3 enablers deployed; rollout task `84d981cf` Done (2026-11-23 15:32 UTC)
+## Current resume point — production and both hosts on `6f22005`, schema 51 (`adopt` deployed); rollout task `40f6fb6c` submitted (2026-12-01 22:10 UTC)
 
 The 2026-11-16 to 2026-11-20 updates (P6 second NO-GO, the rollouts of `4705310`, `818a7b1`,
 `f590db8` and `c05a052`, the roster change, the canary, 502 and transport-reset investigations)
@@ -12,35 +12,55 @@ were moved verbatim to `docs/archive/HANDOFF-autonomy-resume-points-2026-11-16-t
 on 2026-11-21. This section keeps only what a new session needs.
 
 - **What runs:** production (`https://agents.sithbit.com`), both hosts' CLI/supervisor/push and
-  oracle-1's integrators run **`9a324c5`** (rollout task `84d981cf`, upgraded 2026-11-23
-  15:04–15:21 UTC; release run `45118026796`, full acceptance). Schema 50 (migrations `0048`,
-  `0049`, `0050`). Agent pins Claude 2.1.330 / Codex 0.171.0 (they move
-  with the owner's installed versions at each host-setup; do not put old pins back). mxmini has
+  oracle-1's integrators run **`6f22005`** (rollout task `40f6fb6c`, production upgraded
+  2026-12-01 20:55–21:12 UTC, hosts 21:56 UTC; release run `46481457073`, full acceptance).
+  **Schema 51: migration `0051_designated_reviewer.sql`** (50 → 51). Main commits after
+  `6f22005` (e.g. `81bf914`) are **not deployed**. Host sources:
+  mxmini `/home/marshall/src/worktrees/ac-40f6fb6c-rollout` (`target/host-1.98.1/release`),
+  oracle-1 `/home/ubuntu/src/worktrees/agentc-rollout-6f22005` (`target/release`). Agent pins
+  Claude 2.1.333 on mxmini, 2.1.332 on oracle-1 (each host's owner-installed version) / Codex
+  0.172.0 (they move with the owner's installed versions at each host-setup; do not put old
+  pins back). mxmini has
   Rust 1.100.0 as the agents' default (owner: keep); oracle-1 has 1.98.1. mxmini quiet hours
   22:00–07:00 local, marker `quiet-hours`; oracle-1 has no marker.
-- **Rollback for `9a324c5`:** production
-  `/var/lib/agent-coordinator-deployments/claude-84d981cf-9a324c5-20261123/rollback`; each host
-  `/opt/agentc/rollback-cli-9a324c5-20261123` and `/opt/agentc/rollback-host-9a324c5-20261123`.
-  **Binaries alone are not a rollback:** the old server refuses a database holding `0048`–`0050`,
-  so it is the preserved pre-upgrade snapshot (schema 47, in the production rollback directory)
-  restored together with the old binaries, losing everything recorded after 15:04 UTC on
-  2026-11-23. The `c05a052` rollback directories are still on the hosts.
+- **Rollback for `6f22005`:** production
+  `/var/lib/agent-coordinator-deployments/claude-40f6fb6c-6f22005-20261201-r2/rollback`; each
+  host `/opt/agentc/rollback-cli-6f22005-20261201` and `/opt/agentc/rollback-host-6f22005-20261201`.
+  **Binaries alone are not a rollback:** the old server refuses a database holding `0051`, so it
+  is the preserved pre-upgrade snapshot (schema 50, in the production rollback directory)
+  restored together with the old (`9a324c5`) binaries, losing everything recorded after
+  20:55 UTC on 2026-12-01. The `9a324c5` and `c05a052` rollback directories are still on the
+  hosts (`…-9a324c5-20261123`, production `claude-84d981cf-9a324c5-20261123/rollback`).
   On oracle-1 the real pre-rollout CLI is in the `rollback-cli-…` directory; `rollback-host-…`
   holds the release-bundle CLI that `rollout.py` installed just before the native build.
-- **How a rollout is done** (five done this way): human-delivered task; owner or agent (on the
+- **How a rollout is done** (six done this way): human-delivered task; owner or agent (on the
   owner's instruction) dispatches the release run; drain marker `deploy-drain-<task>` on both
   hosts; `start-rollout.sh` (runs `rollout.py` as a production job; the repository's
   `scripts/drain_check.py` runs unmodified), then `oracle-upgrade.sh` and `mxmini-upgrade.sh`
-  with sudo; unmodified containment suite (expected oracle-1 113 PASS / 0 FAIL / 1 SKIP, mxmini
-  104 / 0 / 2); clear the markers; publish evidence; submit; subagent review. Scripts:
+  with sudo; unmodified containment suite (expected oracle-1 128 PASS / 0 FAIL / 1 SKIP, mxmini
+  119 / 0 / 2 since `1c14945`'s 15 lock-directory checks); clear the markers; publish evidence; submit; subagent review. Scripts:
   render with `~/.local/state/agent-coordinator-evidence/rollout-main-prep/render.py`; the last
-  set is `~/.local/state/agent-coordinator-evidence/rollout-9a324c5/`. **Never create
+  set is `~/.local/state/agent-coordinator-evidence/rollout-6f22005/`. **Never create
   `ROLLOUT-STARTED` by hand** (`rollout.py` creates it exclusively and exits if it exists), and
   bound any wait on the job by its process as well as its report. `agentc-push` is a binary of
   the `agentc-integrator` package. mxmini's kill switch is absent inside its 22:00–07:00 claim
   window and `quiet-hours` outside it; the cron job leaves any other marker alone. oracle-1 builds natively
   (aarch64, `APPARMOR_BWRAP=1 UPDATE_TIMER=0`), mxmini in `target/host-1.98.1/release`. The
-  drain check refuses while any other task holds a current attempt.
+  drain check refuses while any other task holds a current attempt **in any project**, even an
+  expired one (40f6fb6c's first start, job `bd5a4566`, was refused by sithbit's expired attempt
+  `6c72f392` on `667ad41e`; nothing was replaced). A retry needs a new `deployment_id` and stage
+  (the remote start marker is exclusive): `rollout.py` used `…-20261201-r2`.
+- **40f6fb6c rollout (2026-12-01):** evidence `~/.local/state/agent-coordinator-evidence/rollout-6f22005/`
+  (`completed-deployment-evidence.json`, built by `build_evidence.py`). Markers set 20:55:04Z,
+  cleared 21:57:02Z (mxmini back to `quiet-hours`, oracle-1 absent); reservation `4060d070`
+  released; containment suites pass (no earlier check missing, `containment-diff.txt`).
+  **Not shown:** the dashboard's prefilled Create project dialog (`#/new-project?…`), because
+  neither connected Chrome was signed in and the owner chose to skip; the served `app.js`
+  equals `6f22005`'s. `adopt --help` and `adopt --dry-run` were shown on mxmini.
+  **sithbit recovery, at the owner's choice:** this session recovery-claimed `667ad41e`
+  (attempt `fd41cfd9`) and released it blocked with a handoff naming the GitHub WIP refs under
+  `refs/agent-coordinator/candidates/wip/6c72f392…/` up to `cb1418ab` and the unchecked Azure VM
+  checkout; its branch was not touched. The sithbit owner must unblock it.
 - **Review of this session's submissions:** oracle-1's contained reviewer claims within seconds
   and cannot read production, hosts or local evidence. For rollout tasks a review subagent with
   its own identity and CLI session is started before the submission so that it claims first
@@ -70,7 +90,9 @@ on 2026-11-21. This section keeps only what a new session needs.
   `~/.local/state/agent-coordinator-evidence/resume-20261121/` (`oracle-journal-read.out`,
   `oracle-journal-control.out`).
 - **Open, the owner's:**
-  - MINIAIR's CLI must move to `c05a052` (else `client_upgrade_required`).
+  - MINIAIR's CLI must be rebuilt at `6f22005` (else `client_upgrade_required`).
+  - sithbit `667ad41e`: blocked after this session's recovery inspection (above); unblock and
+    resume or restart it from the WIP refs.
   - Ruleset bypass from `180fab91`: add the integrator GitHub App to the bypass list (mode
     Always) if exempt subjects should land while a required check is red. Not done.
   - `e6685dbf` (P6 third window): **open since 2026-11-30 15:13:29 UTC (window 3 running to
