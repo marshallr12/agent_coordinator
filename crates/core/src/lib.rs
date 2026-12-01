@@ -1,5 +1,7 @@
 //! Vendor-neutral request types shared by the coordination server and clients.
 use serde::{Deserialize, Serialize};
+pub mod client_build;
+pub use client_build::{CLIENT_BUILD_HEADER, ClientBuild};
 pub mod history;
 pub use history::*;
 pub mod objectives;

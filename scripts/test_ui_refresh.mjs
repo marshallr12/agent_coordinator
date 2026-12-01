@@ -153,7 +153,7 @@ async function route(request, response) {
     if (rest === '/telemetry/canaries') return json(response, canaries);
     if (rest === '/digest') return json(response, digest);
     // generated_at moves 3 s per request, as a live server's does, so unchanged refreshes must still patch nothing.
-    if (rest === '/sessions') return json(response, { items: sessions, truncated: false, generated_at: new Date(Date.parse('2026-10-13T11:45:00Z') + 3000 * sessionRequests++).toISOString() });
+    if (rest === '/sessions') return json(response, { items: sessions, truncated: false, integrator: { last_seen_at: '2026-10-13T11:44:00Z', build: { component: 'agentc-integrator', version: '0.1.2', commit: '0123456789abcdef0123456789abcdef01234567', repository: 'https://example.test/r.git', dirty: false, target: 'linux-x86_64' } }, supervisor_hosts: [{ host: 'host-a', reported_at: '2026-10-13T11:43:00Z', build: null }], generated_at: new Date(Date.parse('2026-10-13T11:45:00Z') + 3000 * sessionRequests++).toISOString() });
     if (rest === '/knowledge') return json(response, { items: lessons, next_cursor: null });
     if (rest === '/decisions') return json(response, { items: decisions, next_cursor: null });
     if (rest === '/artifacts') return json(response, { items: artifacts, next_cursor: null });

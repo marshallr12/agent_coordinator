@@ -482,6 +482,7 @@ dependencies = [
 name = "coordinator-client"
 version = "0.1.2"
 dependencies = [
+ "coordinator-core",
  "reqwest",
  "serde",
  "serde_json",

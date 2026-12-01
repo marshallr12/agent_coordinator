@@ -437,6 +437,7 @@ impl SpecArgs {
 }
 
 fn main() -> ExitCode {
+    coordinator_client::set_default_component(coordinator_client::COMPONENT_SUPERVISOR);
     #[cfg(windows)]
     if let Some(code) = publication_askpass() {
         return code;

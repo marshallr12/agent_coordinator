@@ -71,6 +71,7 @@ enum Commands {
 
 /// Entry point: Git's askpass helper when invoked by Git, else the CLI.
 fn main() -> ExitCode {
+    coordinator_client::set_default_component(coordinator_client::COMPONENT_INTEGRATOR);
     if let Some((config, prompt)) = askpass::invoked_prompt() {
         return askpass_main(config, &prompt);
     }

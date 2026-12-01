@@ -6,6 +6,7 @@ pub mod auth;
 pub mod autonomy;
 mod autonomy_window;
 pub mod backup;
+mod client_build;
 pub mod context_rerank;
 pub mod coordination;
 pub mod credential_attributes;

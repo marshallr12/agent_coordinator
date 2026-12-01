@@ -297,13 +297,31 @@ async fn send(
     path: &str,
     body: Value,
 ) -> (StatusCode, Value) {
+    send_with(app, c, method, path, body, None, &[]).await
+}
+
+/// Sends one request with an explicit idempotency key (a fresh one when
+/// `None`) and extra headers.
+async fn send_with(
+    app: Router,
+    c: Option<&Caller>,
+    method: &str,
+    path: &str,
+    body: Value,
+    key: Option<&str>,
+    extra: &[(&str, &str)],
+) -> (StatusCode, Value) {
+    let fresh = Uuid::new_v4().to_string();
     let mut r = Request::builder()
         .method(method)
         .uri(path)
         .header("content-type", "application/json")
-        .header("idempotency-key", Uuid::new_v4().to_string());
+        .header("idempotency-key", key.unwrap_or(&fresh));
     if let Some(c) = c {
         r = authenticate(r, c);
+    }
+    for (name, value) in extra {
+        r = r.header(*name, *value);
     }
     let response = app
         .oneshot(r.body(request_body(body)).unwrap())
@@ -670,4 +688,270 @@ async fn seed_bound_sessions(f: &Fixture, p: &str, count: i64) {
         &[],
     )
     .await;
+}
+
+const COMMIT_A: &str = "0123456789abcdef0123456789abcdef01234567";
+const COMMIT_B: &str = "fedcba9876543210fedcba9876543210fedcba98";
+const BUILD_HEADER: &str = "x-coordinator-client-build";
+
+/// A well-formed build header value.
+fn build_value(component: &str, commit: &str, dirty: bool) -> String {
+    format!(
+        "{component}/0.1.2 commit={commit} repository=https://example.test/r.git dirty={dirty} target=linux-x86_64"
+    )
+}
+
+/// Registers a new session of `c`'s credential as the session endpoint is
+/// called by the CLI: bearer plus proof, no session id. Returns the response
+/// and the new session's caller.
+async fn register(
+    f: &Fixture,
+    c: &Caller,
+    key: Option<&str>,
+    build: Option<&str>,
+    session: Option<&Caller>,
+) -> (StatusCode, Value, Caller) {
+    let fresh = session.cloned().unwrap_or_else(|| Caller {
+        session: Uuid::new_v4().to_string(),
+        proof: secret(),
+        ..c.clone()
+    });
+    let body = json!({"session_id":fresh.session,"workstation_id":"ws-build","harness":"test","capabilities":["git"]});
+    let mut headers = vec![
+        ("authorization", format!("Bearer {}", c.token)),
+        ("x-coordinator-session-proof", fresh.proof.clone()),
+    ];
+    if let Some(build) = build {
+        headers.push((BUILD_HEADER, build.to_owned()));
+    }
+    let extra: Vec<(&str, &str)> = headers.iter().map(|(n, v)| (*n, v.as_str())).collect();
+    let (s, v) = send_with(
+        f.app.clone(),
+        None,
+        "POST",
+        "/api/v1/sessions",
+        body,
+        key,
+        &extra,
+    )
+    .await;
+    (s, v, fresh)
+}
+
+/// The listed `client_build` of `session` in project `p`.
+async fn listed_build(f: &Fixture, p: &str, session: &str) -> Value {
+    let (s, v) = f.list(&f.admin, p, "").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    item(&v, session)["client_build"].clone()
+}
+
+/// A session registered with the header lists its build; a later
+/// session-authenticated mutation with another build updates it without a
+/// `session_conflict`; a missing or malformed header succeeds and changes
+/// nothing; replaying a key with a different header is not a conflict.
+#[tokio::test]
+async fn a_sessions_client_build_is_recorded_updated_and_never_required() {
+    let f = Fixture::new().await;
+    let p = f.project("client-build").await;
+    let owner = f.agent("builder").await;
+
+    // Registered without a header: listed as null.
+    let (s, v, bare) = register(&f, &owner, None, None, None).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["data"]["client_build"], Value::Null);
+    f.ack(&bare, &p).await;
+    assert_eq!(listed_build(&f, &p, &bare.session).await, Value::Null);
+
+    // Registered with a well-formed header.
+    let first = build_value("agent-coordinator", COMMIT_A, false);
+    let (s, v, c) = register(&f, &owner, Some("register-key"), Some(&first), None).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["data"]["client_build"]["commit"], COMMIT_A);
+    f.ack(&c, &p).await;
+    let build = listed_build(&f, &p, &c.session).await;
+    assert_eq!(build["component"], "agent-coordinator");
+    assert_eq!(build["version"], "0.1.2");
+    assert_eq!(build["commit"], COMMIT_A);
+    assert_eq!(build["repository"], "https://example.test/r.git");
+    assert_eq!(build["dirty"], false);
+    assert_eq!(build["target"], "linux-x86_64");
+    let registered_at = build["reported_at"].as_str().unwrap().to_owned();
+    assert!(!registered_at.is_empty());
+
+    // A replay of the same key with a different header is the same operation.
+    let other = build_value("agent-coordinator", COMMIT_B, true);
+    let (s, replay, _) = register(&f, &owner, Some("register-key"), Some(&other), Some(&c)).await;
+    assert_eq!(s, StatusCode::OK, "{replay}");
+    assert_eq!(replay["data"], v["data"]);
+    assert_eq!(listed_build(&f, &p, &c.session).await["commit"], COMMIT_A);
+
+    // A later session-authenticated mutation reporting another build updates it.
+    f.exec(
+        "UPDATE agent_sessions SET client_build_at=1 WHERE id=?",
+        &[&c.session],
+        &[],
+    )
+    .await;
+    let body = json!({"project_id":p,"policy_revision":1,"instruction_version":coordinator_core::INSTRUCTION_VERSION,"sections":[coordinator_core::REQUIRED_SECTION]});
+    let path = format!("/api/v1/sessions/{}/instruction-acknowledgments", c.session);
+    let (s, v) = send_with(
+        f.app.clone(),
+        Some(&c),
+        "POST",
+        &path,
+        body.clone(),
+        None,
+        &[(BUILD_HEADER, other.as_str())],
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let updated = listed_build(&f, &p, &c.session).await;
+    assert_eq!(updated["commit"], COMMIT_B);
+    assert_eq!(updated["dirty"], true);
+    assert_eq!(
+        updated["reported_at"], build["reported_at"],
+        "the clock is fixed"
+    );
+    assert_ne!(updated["reported_at"], coordinator_core::timestamp(1));
+
+    // Re-registering the same session with the newer build also updates it
+    // and is not a session_conflict; an unchanged build keeps its time.
+    let (s, v, _) = register(&f, &owner, None, Some(&first), Some(&c)).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(listed_build(&f, &p, &c.session).await["commit"], COMMIT_A);
+    let stamped = listed_build(&f, &p, &c.session).await["reported_at"].clone();
+    f.exec(
+        "UPDATE agent_sessions SET client_build_at=2 WHERE id=?",
+        &[&c.session],
+        &[],
+    )
+    .await;
+    let (s, _, _) = register(&f, &owner, None, Some(&first), Some(&c)).await;
+    assert_eq!(s, StatusCode::OK);
+    let (_, v) = f.list(&f.admin, &p, "").await;
+    assert_ne!(item(&v, &c.session)["client_build"]["reported_at"], stamped);
+    assert_eq!(
+        item(&v, &c.session)["client_build"]["reported_at"],
+        coordinator_core::timestamp(2),
+        "an unchanged build is not rewritten"
+    );
+
+    // Missing and malformed headers succeed and leave the build unchanged.
+    let too_long = format!("{}{}", first, " ".repeat(600));
+    let malformed = [
+        "garbage".to_owned(),
+        first.replace("commit=0123", "commit=zzzz"),
+        format!("{first} extra=1"),
+        too_long,
+        String::new(),
+    ];
+    for bad in &malformed {
+        let (s, v) = send_with(
+            f.app.clone(),
+            Some(&c),
+            "POST",
+            &path,
+            body.clone(),
+            None,
+            &[(BUILD_HEADER, bad.as_str())],
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{bad:?}: {v}");
+        assert_eq!(listed_build(&f, &p, &c.session).await["commit"], COMMIT_A);
+    }
+    let (s, _) = send_with(f.app.clone(), Some(&c), "POST", &path, body, None, &[]).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(listed_build(&f, &p, &c.session).await["commit"], COMMIT_A);
+    // A malformed header at registration stores nothing.
+    let (s, v, junk) = register(&f, &owner, None, Some("not a build"), None).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["data"]["client_build"], Value::Null);
+    f.ack(&junk, &p).await;
+    assert_eq!(listed_build(&f, &p, &junk.session).await, Value::Null);
+
+    // The session's own read serves it too.
+    let own = format!("/api/v1/sessions/{}", c.session);
+    let (s, v) = f.call(&c, "GET", &own, Value::Null).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["data"]["client_build"]["commit"], COMMIT_A);
+}
+
+/// A non-shadow integrator queue read records the integrator's build and a
+/// shadow read records nothing; the sessions read serves it.
+#[tokio::test]
+async fn the_integrator_queue_heartbeat_records_the_integrator_build() {
+    let f = Fixture::new().await;
+    let p = f.project("integrator-build").await;
+    f.exec(
+        "UPDATE projects SET integration_owner='integrator' WHERE id=?",
+        &[&p],
+        &[],
+    )
+    .await;
+    let integrator = f.agent("integrator-build").await;
+    f.exec(
+        "UPDATE credentials SET class='integrator' WHERE id=?",
+        &[&integrator.credential],
+        &[],
+    )
+    .await;
+    let (_, v) = f.list(&f.admin, &p, "").await;
+    assert_eq!(
+        v["data"]["integrator"],
+        json!({"last_seen_at":null,"build":null})
+    );
+    assert_eq!(v["data"]["supervisor_hosts"], json!([]));
+
+    let queue = format!("/api/v1/projects/{p}/integrator/queue");
+    let shadow = format!("{queue}?shadow=true");
+    let value = build_value("agentc-integrator", COMMIT_A, false);
+    let read = |path: String, header: Option<String>| {
+        let (f, integrator) = (&f, integrator.clone());
+        async move {
+            let extra: Vec<(&str, &str)> =
+                header.iter().map(|h| (BUILD_HEADER, h.as_str())).collect();
+            let (s, v) = send_with(
+                f.app.clone(),
+                Some(&integrator),
+                "GET",
+                &path,
+                Value::Null,
+                None,
+                &extra,
+            )
+            .await;
+            assert_eq!(s, StatusCode::OK, "{v}");
+        }
+    };
+    read(shadow.clone(), Some(value.clone())).await;
+    let (_, v) = f.list(&f.admin, &p, "").await;
+    assert_eq!(
+        v["data"]["integrator"],
+        json!({"last_seen_at":null,"build":null})
+    );
+
+    read(queue.clone(), Some(value)).await;
+    let (_, v) = f.list(&f.admin, &p, "").await;
+    let seen = &v["data"]["integrator"];
+    assert_eq!(seen["last_seen_at"], coordinator_core::timestamp(f.now()));
+    assert_eq!(seen["build"]["component"], "agentc-integrator");
+    assert_eq!(seen["build"]["commit"], COMMIT_A);
+    assert_eq!(seen["build"]["dirty"], false);
+
+    // A later heartbeat without a header, or with a bad one, keeps the build
+    // and still counts as a heartbeat.
+    for header in [None, Some("bogus".to_owned())] {
+        read(queue.clone(), header).await;
+        let (_, v) = f.list(&f.admin, &p, "").await;
+        assert_eq!(v["data"]["integrator"]["build"]["commit"], COMMIT_A);
+    }
+    // A new build replaces it.
+    read(
+        queue,
+        Some(build_value("agentc-integrator", COMMIT_B, true)),
+    )
+    .await;
+    let (_, v) = f.list(&f.admin, &p, "").await;
+    assert_eq!(v["data"]["integrator"]["build"]["commit"], COMMIT_B);
+    assert_eq!(v["data"]["integrator"]["build"]["dirty"], true);
 }

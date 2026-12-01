@@ -749,10 +749,11 @@ async fn report_caps(
     }
     require_reporter(&m.actor)?;
     require_project(&mut m.tx, &p).await?;
-    sqlx::query("INSERT INTO host_caps(project_id,host,impl_daily_micros,rev_daily_micros,reported_by,reported_at) VALUES(?,?,?,?,?,?) ON CONFLICT(project_id,host) DO UPDATE SET impl_daily_micros=excluded.impl_daily_micros,rev_daily_micros=excluded.rev_daily_micros,reported_by=excluded.reported_by,reported_at=excluded.reported_at")
+    sqlx::query("INSERT INTO host_caps(project_id,host,impl_daily_micros,rev_daily_micros,reported_by,reported_at,supervisor_build_json) VALUES(?,?,?,?,?,?,?) ON CONFLICT(project_id,host) DO UPDATE SET impl_daily_micros=excluded.impl_daily_micros,rev_daily_micros=excluded.rev_daily_micros,reported_by=excluded.reported_by,reported_at=excluded.reported_at,supervisor_build_json=COALESCE(excluded.supervisor_build_json,supervisor_build_json)")
         .bind(&p).bind(&report.host)
         .bind(micros(report.impl_daily_usd)).bind(micros(report.rev_daily_usd))
         .bind(&m.actor.id).bind(m.now)
+        .bind(crate::client_build::from_headers(&headers))
         .execute(&mut *m.tx).await?;
     let value = json!({"project_id": p, "host": report.host,
                        "impl_daily_usd": report.impl_daily_usd, "rev_daily_usd": report.rev_daily_usd});

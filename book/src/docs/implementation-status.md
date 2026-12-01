@@ -356,6 +356,11 @@ defined by [PLAN.md](../PLAN.md); this document records current behavior.
   instead of retried); `agentc-supervisor report-costs` and
   `e2e-canary.py --backfill` import existing files once. The supervisor also
   reports its per-role daily spend caps (`POST .../telemetry/caps`), and
+  `agent-coordinator`, `agentc-supervisor` and `agentc-integrator` report their
+  build commit in an `X-Coordinator-Client-Build` header that the service records
+  per session, for the integrator heartbeat and per supervisor host, and the
+  connected-sessions page shows (`client_build`, `integrator`, `supervisor_hosts`;
+  see the [API contract](api-contract.md#reported-client-builds)), and
   `GET .../telemetry/autonomy` counts finished tasks, human-required
   interventions, review outcomes and parked tasks from the service's own
   records, and `GET .../telemetry/autonomy/window` answers the same question for

@@ -3,6 +3,7 @@ use axum::{
     body::Body,
     http::{Request, StatusCode},
 };
+use coordinator_core::timestamp;
 use coordinator_server::{
     auth::{digest, secret},
     router,
@@ -1013,6 +1014,73 @@ async fn host_caps_are_reported_replaced_and_read_back() {
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
+/// A supervisor host's caps report records the build it names, a later
+/// report without a valid header keeps it, and the project's sessions read
+/// serves it per host (null for a host that never reported one).
+#[tokio::test]
+async fn a_caps_report_records_the_supervisor_build_per_host() {
+    let f = Fixture::new().await;
+    let p = f.project("telemetry-build").await;
+    let path = format!("/api/v1/projects/{p}/telemetry/caps");
+    let commit = "0123456789abcdef0123456789abcdef01234567";
+    let newer = "fedcba9876543210fedcba9876543210fedcba98";
+    let header = |commit: &str| {
+        format!(
+            "agentc-supervisor/0.1.2 commit={commit} repository=https://example.test/r.git dirty=true target=linux-aarch64"
+        )
+    };
+    let report = |host: &'static str, key: &'static str, build: Option<String>| {
+        let (f, path) = (&f, path.clone());
+        async move {
+            let extra: Vec<(&str, &str)> = build
+                .iter()
+                .map(|b| ("x-coordinator-client-build", b.as_str()))
+                .collect();
+            let body = json!({"host":host,"impl_daily_usd":1.0,"rev_daily_usd":1.0});
+            let (status, value) =
+                call_with(f.app.clone(), &f.host, "POST", &path, key, body, &extra).await;
+            assert_eq!(status, StatusCode::OK, "{value}");
+        }
+    };
+    let read = || async {
+        let (status, value) = f
+            .get(&f.admin, &format!("/api/v1/projects/{p}/sessions"))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        value["data"]["supervisor_hosts"].clone()
+    };
+    assert_eq!(read().await, json!([]));
+
+    report("h1", "k1", Some(header(commit))).await;
+    report("h2", "k2", None).await;
+    report("h3", "k3", Some("agentc-supervisor/0.1.2 nonsense".into())).await;
+    let seen = read().await;
+    let seen = seen.as_array().unwrap();
+    assert_eq!(seen.len(), 3, "{seen:?}");
+    assert_eq!(seen[0]["host"], "h1");
+    assert_eq!(seen[0]["reported_at"], timestamp(DAY_1));
+    assert_eq!(seen[0]["build"]["component"], "agentc-supervisor");
+    assert_eq!(seen[0]["build"]["commit"], commit);
+    assert_eq!(seen[0]["build"]["dirty"], true);
+    assert_eq!(seen[0]["build"]["target"], "linux-aarch64");
+    assert_eq!(seen[1]["build"], Value::Null);
+    assert_eq!(seen[2]["build"], Value::Null);
+
+    // A later report without a valid header keeps the recorded build; a new
+    // build replaces it.
+    f.clock.0.store(DAY_1 + 1_000, Ordering::SeqCst);
+    report("h1", "k4", None).await;
+    let seen = read().await;
+    assert_eq!(seen[0]["build"]["commit"], commit);
+    assert_eq!(seen[0]["reported_at"], timestamp(DAY_1 + 1_000));
+    report("h1", "k5", Some(header(newer))).await;
+    assert_eq!(read().await[0]["build"]["commit"], newer);
+
+    // The same key replays with a different header without a conflict.
+    report("h1", "k5", Some(header(commit))).await;
+    assert_eq!(read().await[0]["build"]["commit"], newer);
+}
+
 async fn seed(state: &AppState, human: bool, name: &str) -> Caller {
     let caller = Caller {
         token: secret(),
@@ -1071,6 +1139,19 @@ async fn call(
     key: &str,
     body: Value,
 ) -> (StatusCode, Value) {
+    call_with(app, caller, method, path, key, body, &[]).await
+}
+
+/// As [`call`], with extra request headers.
+async fn call_with(
+    app: Router,
+    caller: &Caller,
+    method: &str,
+    path: &str,
+    key: &str,
+    body: Value,
+    extra: &[(&str, &str)],
+) -> (StatusCode, Value) {
     let mut request = Request::builder()
         .method(method)
         .uri(path)
@@ -1089,6 +1170,9 @@ async fn call(
             .header("authorization", format!("Bearer {}", caller.token))
             .header("x-coordinator-session", &caller.session)
             .header("x-coordinator-session-proof", &caller.proof);
+    }
+    for (name, value) in extra {
+        request = request.header(*name, *value);
     }
     let response = app
         .oneshot(request.body(Body::from(body.to_string())).unwrap())

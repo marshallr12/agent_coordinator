@@ -815,6 +815,7 @@ impl Failure {
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    coordinator_client::set_default_component(coordinator_client::COMPONENT_CLI);
     let cli = Cli::parse();
     let compact = cli.json;
     match run(&cli).await {

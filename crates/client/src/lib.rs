@@ -7,7 +7,13 @@
 use std::fmt;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::Duration;
+
+use coordinator_core::client_build::{CLIENT_BUILD_HEADER, ClientBuild};
+pub use coordinator_core::client_build::{
+    COMPONENT_CLI, COMPONENT_INTEGRATOR, COMPONENT_SUPERVISOR,
+};
 
 use reqwest::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, HeaderMap, HeaderValue};
 use reqwest::{Method, StatusCode, Url};
@@ -19,6 +25,19 @@ const SESSION_HEADER: &str = "x-coordinator-session";
 const SESSION_PROOF_HEADER: &str = "x-coordinator-session-proof";
 const IDEMPOTENCY_HEADER: &str = "idempotency-key";
 pub const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+
+static DEFAULT_COMPONENT: OnceLock<&'static str> = OnceLock::new();
+
+/// Names the component every client built afterwards in this process reports
+/// in `X-Coordinator-Client-Build`. Each binary's `main` calls this once;
+/// without it clients report `agent-coordinator`. A later call is ignored.
+pub fn set_default_component(component: &'static str) {
+    let _ = DEFAULT_COMPONENT.set(component);
+}
+
+fn build_header(component: &str) -> Option<HeaderValue> {
+    HeaderValue::from_str(&ClientBuild::current(component).header_value()?).ok()
+}
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "UPPERCASE")]
@@ -241,6 +260,9 @@ pub struct CoordinatorClient {
     origin: Url,
     token: Option<String>,
     http: reqwest::Client,
+    /// The `X-Coordinator-Client-Build` value; absent only when this build's
+    /// identity cannot be rendered in the header grammar.
+    build: Option<HeaderValue>,
 }
 
 impl CoordinatorClient {
@@ -259,7 +281,14 @@ impl CoordinatorClient {
             origin,
             token: Some(token),
             http,
+            build: build_header(DEFAULT_COMPONENT.get().copied().unwrap_or(COMPONENT_CLI)),
         })
+    }
+
+    /// Reports this client's build as `component` instead of the process default.
+    pub fn with_component(mut self, component: &str) -> Self {
+        self.build = build_header(component);
+        self
     }
 
     pub fn unauthenticated(
@@ -272,6 +301,7 @@ impl CoordinatorClient {
             origin,
             token: None,
             http,
+            build: build_header(DEFAULT_COMPONENT.get().copied().unwrap_or(COMPONENT_CLI)),
         })
     }
 
@@ -551,6 +581,9 @@ impl CoordinatorClient {
         include_session_id: bool,
     ) -> Result<HeaderMap, ClientError> {
         let mut headers = HeaderMap::new();
+        if let Some(build) = &self.build {
+            headers.insert(CLIENT_BUILD_HEADER, build.clone());
+        }
         if let Some(token) = &self.token {
             let bearer = HeaderValue::from_str(&format!("Bearer {token}"))
                 .map_err(|_| ClientError::InvalidHeader("authorization"))?;
@@ -901,6 +934,60 @@ mod tests {
         source_task.await.unwrap();
         destination_task.await.unwrap();
         assert!(!reached_destination.load(Ordering::SeqCst));
+    }
+
+    /// Serves one request, answering with a coordinator-style empty reply, and
+    /// returns the raw request head it received.
+    async fn request_head(client: impl FnOnce(String) -> CoordinatorClient) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut input = [0_u8; 4096];
+            let read = stream.read(&mut input).await.unwrap();
+            let body = r#"{"data":{},"request_id":"r","server_time":"2026-09-09T00:00:00Z"}"#;
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(reply.as_bytes()).await.unwrap();
+            String::from_utf8_lossy(&input[..read]).into_owned()
+        });
+        let client = client(format!("http://{address}"));
+        client.get("/api/v1/info", None).await.unwrap();
+        server.await.unwrap()
+    }
+
+    fn build_line(head: &str) -> String {
+        head.lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(": ")?;
+                name.eq_ignore_ascii_case("x-coordinator-client-build")
+                    .then(|| value.to_owned())
+            })
+            .unwrap_or_else(|| panic!("no client build header in {head:?}"))
+    }
+
+    #[tokio::test]
+    async fn every_request_names_its_component_and_embedded_build() {
+        for component in [COMPONENT_CLI, COMPONENT_SUPERVISOR, COMPONENT_INTEGRATOR] {
+            let head = request_head(|origin| {
+                CoordinatorClient::new(&origin, "test-secret", true)
+                    .unwrap()
+                    .with_component(component)
+            })
+            .await;
+            let line = build_line(&head);
+            let parsed = ClientBuild::parse(&line).expect("well-formed header");
+            assert_eq!(parsed, ClientBuild::current(component), "{line}");
+            assert!(line.starts_with(&format!("{component}/")), "{line}");
+        }
+        // An unauthenticated client reports one too, and the default is the CLI.
+        let head =
+            request_head(|origin| CoordinatorClient::unauthenticated(&origin, true).unwrap()).await;
+        let parsed = ClientBuild::parse(&build_line(&head)).unwrap();
+        assert_eq!(parsed.component, COMPONENT_CLI);
+        assert_eq!(parsed.version, env!("CARGO_PKG_VERSION"));
     }
 
     #[tokio::test]

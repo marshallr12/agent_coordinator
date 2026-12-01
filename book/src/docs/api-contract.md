@@ -164,6 +164,31 @@ Items are ordered by `last_activity_at` (newest first), then session ID, and
 capped at 500 with `truncated: true` when more match. Session proofs and token
 verifiers are never returned.
 
+#### Reported client builds
+
+Every `CoordinatorClient` request carries `X-Coordinator-Client-Build:
+<component>/<version> commit=<40-hex|unknown> repository=<url> dirty=<true|false>
+target=<os>-<arch>`, built from the executable's embedded build identity.
+`component` is `agent-coordinator`, `agentc-supervisor` or `agentc-integrator`.
+It is a header, not a request field, so older services ignore it. The service
+parses it strictly (at most 512 bytes, that exact grammar with single spaces);
+a missing or malformed header stores nothing, never refuses a request, and is
+never part of a mutation fingerprint or the `session_conflict` check, so a retry
+with an upgraded client replays normally. It is recorded only inside existing
+writes: `POST /api/v1/sessions` (both the new and the resumed branch), any
+session-authenticated mutation (updated only when the build changed), the
+non-shadow `GET .../integrator/queue` heartbeat (a `?shadow=true` read records
+nothing) and `POST .../telemetry/caps`.
+
+Each item of the sessions list, and `GET /api/v1/sessions/{id}`, carries
+`client_build` — `{component, version, commit, repository, dirty, target,
+reported_at}` (`reported_at` is when that build was first recorded for the
+session) — or `null` when none was reported. The list adds top-level
+`integrator` (`{last_seen_at, build}`, both `null` until the integrator has
+heartbeat and reported) and `supervisor_hosts` (`[{host, reported_at, build}]`
+ordered by host, `build` `null` when the host reported none). A build is what
+the client says about itself; it is not authenticated.
+
 ```json
 {"project_id": "…", "active_within_hours": 24, "generated_at": "…",
  "truncated": false,

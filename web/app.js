@@ -3666,6 +3666,7 @@
     fillSessionFilter('harness', 'All harnesses', items.map(session => session.harness));
     const host = $('agent-sessions-host').value, harness = $('agent-sessions-harness').value, activity = SESSION_ACTIVITY[$('agent-sessions-activity').value];
     const shown = items.filter(session => (!host || text(session.workstation_id) === host) && (!harness || text(session.harness) === harness) && (!activity || activity(session)));
+    renderComponentBuilds(page);
     reconcile($('agent-sessions-list'), shown.map(session => { const age = sessionAges(session, now); return { key: session.session_id, sig: sig(session, age), build: () => agentSessionCard(session, age) }; }));
     setText($('agent-sessions-count'), `Showing ${shown.length} of ${items.length} loaded session${items.length === 1 ? '' : 's'}`); show($('agent-sessions-count'), items.length > 0);
     const note = page.truncated ? `Showing the ${items.length} most recently active sessions; narrow the window to see fewer.` : '';
@@ -3673,6 +3674,34 @@
     else if (!shown.length) setState($('agent-sessions-state'), ['No loaded sessions match these filters.', note].filter(Boolean).join(' '));
     else if (note) setState($('agent-sessions-state'), note);
     else show($('agent-sessions-state'), false);
+  }
+  // A reported client build: component, version and short commit with a dirty marker; the full commit,
+  // repository, target and report time are in the title. A commit the build could not name reads "unknown commit".
+  function clientBuildEl(build) {
+    const commit = text(build.commit), named = /^[0-9a-f]{40}$/.test(commit);
+    const node = el('span', 'client-build', `${text(build.component)} ${text(build.version)} @ ${named ? commit.slice(0, 12) : 'unknown commit'}`);
+    node.title = [`Commit ${named ? commit : 'unknown'}`, `Repository ${text(build.repository)}`, `Target ${text(build.target)}`, build.reported_at ? `Reported ${text(build.reported_at)}` : ''].filter(Boolean).join('\n');
+    if (build.dirty) { node.append(' '); add(node, el('span', 'status-badge report-needs-human client-build-dirty', 'dirty')); }
+    return node;
+  }
+  // The "Client build" fact of a session card: its reported build, or a note that it reported none.
+  const clientBuildFact = session => session.client_build ? clientBuildEl(session.client_build) : 'Not reported';
+  // The integrator and supervisor-host lines above the cards: each one's reported build and when it was last
+  // seen. Rebuilt only when their data changed, so an unchanged refresh touches nothing.
+  function renderComponentBuilds(page) {
+    const section = $('agent-sessions-builds'), list = $('agent-sessions-builds-list');
+    const integrator = page.integrator && (page.integrator.last_seen_at || page.integrator.build) ? page.integrator : null, hosts = page.supervisor_hosts || [];
+    const key = sig(integrator, hosts);
+    show(section, Boolean(integrator) || hosts.length > 0);
+    if (list.dataset.sig === key) return;
+    list.dataset.sig = key; clear(list);
+    const line = (label, build, when, whenLabel) => {
+      const item = add(list, el('li', 'component-build'));
+      add(item, el('strong', '', `${label}: `)); add(item, build ? clientBuildEl(build) : el('span', 'muted', 'No build reported'));
+      if (when) add(item, timeEl(when, 'muted', ` · ${whenLabel} `));
+    };
+    if (integrator) line('Integrator', integrator.build, integrator.last_seen_at, 'last seen');
+    hosts.forEach(host => line(`Supervisor ${text(host.host)}`, host.build, host.reported_at, 'reported'));
   }
   // A span of milliseconds as "N min", "N h" or "N d".
   function spanText(ms) {
@@ -3696,7 +3725,7 @@
     add(header, el('h2', '', session.principal?.name || session.principal?.id || 'Agent'));
     add(header, el('span', `status-badge ${held.length ? 'report-open' : 'report-resolved'}`, held.length ? `Holds ${held.length} attempt${held.length === 1 ? '' : 's'}` : 'Idle'));
     const ageNote = age.activity ? ` (${age.activity})` : '';
-    add(card, factList([['Agent', agentKind(session)], ['Workstation', session.workstation_id], ['Session', session.session_id], ['Started', timeEl(session.started_at)], ['Last activity', session.last_activity_at ? timeEl(session.last_activity_at, '', '', ageNote) : '']]));
+    add(card, factList([['Agent', agentKind(session)], ['Workstation', session.workstation_id], ['Session', session.session_id], ['Started', timeEl(session.started_at)], ['Last activity', session.last_activity_at ? timeEl(session.last_activity_at, '', '', ageNote) : ''], ['Client build', clientBuildFact(session)]]));
     if (age.quiet) add(card, el('p', 'muted agent-session-quiet', `No recorded activity for ${age.quiet}`));
     add(card, heldAttemptList(held, age.heartbeats));
     return card;

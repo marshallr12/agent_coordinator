@@ -667,6 +667,15 @@ async fn either_review_migration_preserves_old_reviews_and_foreign_key_enforceme
             "INSERT INTO main.credentials SELECT id,principal_id,token_hash,created_at,
                 revoked_at,expires_at,name,issued_by FROM original.credentials"
                 .to_owned()
+        } else if table == "agent_sessions" {
+            // Later migrations add the reported client build the old schema lacks.
+            "INSERT INTO main.agent_sessions(id,principal_id,credential_id,workstation_id,
+                proof_hash,closed_at,created_at,capabilities,harness,subagent_identity_id,
+                parent_session_id)
+                SELECT id,principal_id,credential_id,workstation_id,proof_hash,closed_at,
+                created_at,capabilities,harness,subagent_identity_id,parent_session_id
+                FROM original.agent_sessions"
+                .to_owned()
         } else if table == "principals" {
             // Later migrations add the account email columns the old schema lacks.
             "INSERT INTO main.principals(id,name,kind,role,password_hash,disabled_at,

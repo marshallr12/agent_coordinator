@@ -40,6 +40,14 @@ impl Mutation {
         require_write_access(&actor, operation)?;
         require_class_scope(&actor, operation)?;
         let authority_epoch = authority(&mut tx, operation, clock.incident_active).await?;
+        // The reported client build is telemetry only: it never enters the
+        // fingerprint below and never refuses a request.
+        if let (Some(session_id), Some(build)) = (
+            &actor.session_id,
+            crate::client_build::from_headers(headers),
+        ) {
+            crate::client_build::record_session(&mut tx, session_id, &build, now).await?;
+        }
         // Session identity and proof verifier are included to reject key reuse across harnesses.
         let proof = headers
             .get("X-Coordinator-Session-Proof")

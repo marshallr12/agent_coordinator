@@ -59,7 +59,8 @@ bound AS (
 )
 SELECT s.id, s.principal_id, p.name AS principal_name, p.kind AS principal_kind,
   s.harness, s.workstation_id, s.capabilities, s.credential_id, s.created_at,
-  s.parent_session_id, sub.name AS subagent_name, b.at AS last_activity_at
+  s.parent_session_id, sub.name AS subagent_name, b.at AS last_activity_at,
+  s.client_build_json, s.client_build_at
 FROM bound b
 JOIN agent_sessions s ON s.id=b.id
 JOIN credentials c ON c.id=s.credential_id
@@ -204,6 +205,10 @@ fn session_value(row: &SqliteRow, held: Vec<Value>) -> Result<Value, AppError> {
         "workstation_id": row.get::<String, _>("workstation_id"),
         "capabilities": serde_json::from_str::<Value>(row.get("capabilities"))?,
         "subagent": subagent_value(row),
+        "client_build": crate::client_build::served(
+            row.get("client_build_json"),
+            row.get::<Option<i64>, _>("client_build_at").map(timestamp),
+        ),
         "credential_id": row.get::<String, _>("credential_id"),
         "started_at": timestamp(row.get("created_at")),
         "last_activity_at": timestamp(row.get("last_activity_at")),
@@ -227,6 +232,38 @@ async fn session_items(
         .collect()
 }
 
+/// The integrator's last heartbeat and reported build for project `p`.
+async fn integrator_value(c: &mut SqliteConnection, p: &str) -> Result<Value, AppError> {
+    let row =
+        sqlx::query("SELECT integrator_last_seen, integrator_build_json FROM projects WHERE id=?")
+            .bind(p)
+            .fetch_one(&mut *c)
+            .await?;
+    Ok(json!({
+        "last_seen_at": row.get::<Option<i64>, _>("integrator_last_seen").map(timestamp),
+        "build": crate::client_build::served(row.get("integrator_build_json"), None),
+    }))
+}
+
+/// The supervisor hosts that reported caps for project `p`, with the build
+/// each reported (null when none did), ordered by host.
+async fn supervisor_hosts(c: &mut SqliteConnection, p: &str) -> Result<Vec<Value>, AppError> {
+    let rows = sqlx::query("SELECT host, reported_at, supervisor_build_json FROM host_caps WHERE project_id=? ORDER BY host LIMIT 200")
+        .bind(p)
+        .fetch_all(&mut *c)
+        .await?;
+    Ok(rows
+        .iter()
+        .map(|row| {
+            json!({
+                "host": row.get::<String, _>("host"),
+                "reported_at": timestamp(row.get("reported_at")),
+                "build": crate::client_build::served(row.get("supervisor_build_json"), None),
+            })
+        })
+        .collect())
+}
+
 /// `GET /api/v1/projects/{p}/sessions?active_within_hours=24`: the open
 /// agent sessions bound to the project, most recently active first, for any
 /// authenticated reader (including read-only credentials and browsers).
@@ -244,9 +281,12 @@ async fn list_sessions(
     let truncated = rows.len() > MAX_ITEMS;
     rows.truncate(MAX_ITEMS);
     let items = session_items(&mut c, &p, now, &rows).await?;
+    let integrator = integrator_value(&mut c, &p).await?;
+    let supervisor_hosts = supervisor_hosts(&mut c, &p).await?;
     Ok(response(json!({
         "project_id": p, "active_within_hours": hours, "generated_at": timestamp(now),
         "items": items, "truncated": truncated,
+        "integrator": integrator, "supervisor_hosts": supervisor_hosts,
     })))
 }
 

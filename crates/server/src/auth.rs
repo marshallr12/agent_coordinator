@@ -899,11 +899,33 @@ async fn create_session(
                 "This session is closed. Create a new session identity and proof.",
             ));
         }
+        if let Some(build) = crate::client_build::from_headers(&headers) {
+            crate::client_build::record_session(
+                &mut mutation.tx,
+                &input.session_id,
+                &build,
+                mutation.now,
+            )
+            .await?;
+        }
+        let existing = sqlx::query("SELECT * FROM agent_sessions WHERE id=?")
+            .bind(&input.session_id)
+            .fetch_one(&mut *mutation.tx)
+            .await?;
         session_json(&mut mutation.tx, &existing).await?
     } else {
         sqlx::query("INSERT INTO agent_sessions(id,principal_id,credential_id,workstation_id,proof_hash,created_at,capabilities,harness,subagent_identity_id,parent_session_id) VALUES(?,?,?,?,?,?,?,?,?,?)")
             .bind(&input.session_id).bind(&mutation.actor.id).bind(&mutation.actor.credential_id).bind(&input.workstation_id).bind(&proof_hash).bind(mutation.now)
             .bind(serde_json::to_string(&input.capabilities)?).bind(&input.harness).bind(&subagent_identity).bind(input.subagent.as_ref().map(|s| &s.parent_session_id)).execute(&mut *mutation.tx).await?;
+        if let Some(build) = crate::client_build::from_headers(&headers) {
+            crate::client_build::record_session(
+                &mut mutation.tx,
+                &input.session_id,
+                &build,
+                mutation.now,
+            )
+            .await?;
+        }
         let row = sqlx::query("SELECT * FROM agent_sessions WHERE id=?")
             .bind(&input.session_id)
             .fetch_one(&mut *mutation.tx)
@@ -995,7 +1017,8 @@ async fn session_json(
         json!({"id":row.get::<String,_>("id"),"session_id":row.get::<String,_>("id"),"principal_id":row.get::<String,_>("principal_id"),
         "credential_id":row.get::<String,_>("credential_id"),"workstation_id":row.get::<String,_>("workstation_id"),"subagent_identity_id":identity,"subagent":subagent,
         "harness":row.get::<String,_>("harness"),"capabilities":serde_json::from_str::<Value>(&row.get::<String,_>("capabilities"))?,
-        "created_at":timestamp(row.get("created_at")),"closed_at":row.get::<Option<i64>,_>("closed_at").map(timestamp)}),
+        "created_at":timestamp(row.get("created_at")),"closed_at":row.get::<Option<i64>,_>("closed_at").map(timestamp),
+        "client_build":crate::client_build::served(row.get("client_build_json"), row.get::<Option<i64>,_>("client_build_at").map(timestamp))}),
     )
 }
 pub(crate) fn timestamp(ms: i64) -> String {

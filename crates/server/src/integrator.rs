@@ -174,10 +174,17 @@ fn queue_item(row: &SqliteRow, results: Vec<Value>) -> Value {
     })
 }
 
-/// Records the integrator heartbeat on the project.
-async fn heartbeat(c: &mut SqliteConnection, p: &str, now: i64) -> Result<(), AppError> {
-    sqlx::query("UPDATE projects SET integrator_last_seen=? WHERE id=?")
+/// Records the integrator heartbeat on the project, and the build it
+/// reported, if any, otherwise leaving the recorded build unchanged.
+async fn heartbeat(
+    c: &mut SqliteConnection,
+    p: &str,
+    now: i64,
+    build: Option<String>,
+) -> Result<(), AppError> {
+    sqlx::query("UPDATE projects SET integrator_last_seen=?, integrator_build_json=COALESCE(?, integrator_build_json) WHERE id=?")
         .bind(now)
+        .bind(build)
         .bind(p)
         .execute(&mut *c)
         .await?;
@@ -270,6 +277,7 @@ async fn queue(
     auth: Auth,
     Path(p): Path<String>,
     Query(options): Query<QueueOptions>,
+    headers: HeaderMap,
 ) -> Reply {
     require_integrator(&auth.actor)?;
     let mut c = s.pool.acquire().await?;
@@ -283,7 +291,13 @@ async fn queue(
         }
     } else {
         require_integrator_project(&mut c, &p).await?;
-        heartbeat(&mut c, &p, s.now()).await?;
+        heartbeat(
+            &mut c,
+            &p,
+            s.now(),
+            crate::client_build::from_headers(&headers),
+        )
+        .await?;
     }
     let (items, skipped) = eligible_items(&mut c, &p).await?;
     let items = with_reverted(&mut c, &p, items).await?;
