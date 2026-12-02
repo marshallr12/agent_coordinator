@@ -577,3 +577,10 @@ time[datetime]:focus-visible::after { content: attr(datetime); position: absolut
 .evidence-packet-card .inline-alert { margin: 8px 0 0; }
 .evidence-packet-card ul { margin: 8px 0 0; padding-left: 20px; font-size: 13px; }
 @media (max-width: 620px) { .views-bar { align-items: stretch; } .views-bar .select-label { flex: 1 1 100%; min-width: 0; } .views-bar .select-label select { width: 100%; } .views-bar .button { flex: 1 1 auto; } }
+
+.drain-category { margin: 12px 0 0; }
+.drain-category-head, .drain-row-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.drain-category h3 { margin: 0; font-size: 14px; }
+.drain-category p { margin: 2px 0 0; font-size: 13px; }
+.drain-rows { list-style: none; margin: 6px 0 0; padding: 0; display: grid; gap: 6px; }
+.drain-row { padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; font-size: 13px; overflow-wrap: anywhere; }

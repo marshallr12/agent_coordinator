@@ -459,7 +459,7 @@
     state.credentials = []; state.credentialsLoaded = false; state.operators = []; state.restoreItems = []; state.archivedLoaded = false; state.archivedProjectId = ''; state.archivedTasks = []; state.archivedProjects = []; state.archivedProjectsLoaded = false; clear($('archived-projects-list')); state.detailKey = ''; clear($('archived-list')); state.resources = []; state.resourcesLoaded = false; state.resourceCursor = null; state.resourcePagesExtended = false; $('resources-search').value = ''; $('resources-sort').value = 'key'; $('resources-free').checked = false; clear($('resources-list')); clear($('resources-note')); clear($('job-evidence-content')); clear($('workflow-content')); resetTaskPages(); state.projectId = ''; state.selectedTaskId = ''; state.currentView = 'overview';
     if (!preservePending) clearPersistedMutation();
     clearCredentialDownload();
-    setText($('issued-token'), ''); show($('token-reveal'), false); setText($('issue-feedback'), ''); show($('issue-feedback'), false); clear($('credentials-list')); clear($('operators-list')); clear($('restore-status')); clear($('clock-status')); clear($('restore-requirements')); clear($('task-operator-actions')); show($('credentials-list'), false);
+    setText($('issued-token'), ''); show($('token-reveal'), false); setText($('issue-feedback'), ''); show($('issue-feedback'), false); clear($('credentials-list')); clear($('operators-list')); clear($('restore-status')); clear($('clock-status')); clear($('drain-status')); clear($('restore-requirements')); clear($('task-operator-actions')); show($('credentials-list'), false);
     stopPolling();
     show($('dashboard-view'), false); show($('loading-view'), false); show($('login-view'), true);
     $('login-form')?.reset(); showPasskeyLogin(); $('username')?.focus();
@@ -504,7 +504,7 @@
   function enterTopLevel(view) {
     showView(view);
     if (view === 'tasks' && state.projectId) loadTasks();
-    if (view === 'admin') { loadCredentials(); loadOperators(); loadRestore(); loadClock(); }
+    if (view === 'admin') { loadCredentials(); loadOperators(); loadRestore(); loadClock(); loadDrain(); }
     if (view === 'resources') loadResources();
     if (view === 'shared') { fillSharedProject(); loadShared(); }
   }
@@ -4702,6 +4702,60 @@
     } catch (error) { if (sequence === clockSequence && currentActor === actorId()) setGlobalAlert(errorMessage(error)); }
   }
   $('refresh-clock').addEventListener('click', () => loadClock());
+
+  // ---- Deploy drain -------------------------------------------------------------------------
+  // What a production deploy drain would refuse on, read-only and advisory: scripts/drain_check.py stays
+  // the gate. A failed read replaces the verdict with the error, so a stale "drained" is never shown.
+  const DRAIN_LABELS = { attempts: ['attempt', 'task'], jobs: ['job', 'attempt'], reservations: ['reservation', 'attempt'], held_integrations: ['hold', 'activity'], active_integrations: ['activity', 'subject_task'], recovery_required: ['activity', 'subject_task'], publication_intents: ['activity', 'submission'] };
+  // An age from the service clock, at the minute resolution of the other ages on the page.
+  const drainAge = (seconds) => typeof seconds !== 'number' ? '' : seconds < 60 ? 'under a minute' : spanText(seconds * 1000);
+  // The text of one row: ids, state, project, who holds it and how long ago it started.
+  function drainRowParts(category, row) {
+    const labels = DRAIN_LABELS[category.name] || Object.keys(row.ids || {});
+    const holder = row.holder ? `${row.holder.principal_name} on ${row.holder.workstation_id || 'an unknown workstation'} (session ${row.holder.session_id})` : 'no recorded holder';
+    return { ids: labels.map((label) => `${label} ${text(row.ids?.[label])}`).join(' · '), state: text(row.state), project: `project ${text(row.project_id)}`, holder: `Holder: ${holder}`, age: row.started_at ? `Started ${formatInstant(row.started_at)} (${drainAge(row.age_seconds)} ago)` : 'Start time unknown' };
+  }
+  function drainRow(category, row) {
+    const parts = drainRowParts(category, row), item = el('li', 'drain-row'); item.dataset.rowId = text(row.id);
+    const head = add(item, el('div', 'drain-row-head'));
+    add(head, el('strong', '', parts.ids)); add(head, el('span', `status-badge ${category.parked ? 'report-resolved' : 'report-open'}`, parts.state));
+    add(item, el('div', 'muted', `${parts.project} · ${parts.holder}`)); add(item, el('div', 'muted', parts.age));
+    return item;
+  }
+  function drainCategory(category) {
+    const section = el('section', 'drain-category'); section.dataset.category = category.name;
+    const head = add(section, el('div', 'drain-category-head'));
+    add(head, el('h3', '', `${category.name.replace(/_/g, ' ')}: ${category.count}`));
+    if (category.parked) add(head, el('span', 'status-badge report-resolved', 'parked, does not block'));
+    add(section, el('p', 'muted', category.description));
+    if (category.rows.length) { const list = add(section, el('ul', 'drain-rows')); category.rows.forEach((row) => add(list, drainRow(category, row))); }
+    return section;
+  }
+  let drainSequence = 0;
+  async function loadDrain() {
+    if (state.actor?.role !== 'admin') return;
+    const currentActor = actorId(), sequence = ++drainSequence, target = $('drain-status');
+    try {
+      const data = (await request('/api/v1/admin/drain-status')).data;
+      if (sequence !== drainSequence || currentActor !== actorId()) return;
+      const parkedNote = data.parked_count ? ` ${data.parked_count} parked row${data.parked_count === 1 ? ' does' : 's do'} not block.` : '';
+      const summary = data.drained
+        ? `Drained: nothing would block a deploy.${parkedNote}`
+        : `Not drained: ${data.blocking_count} blocking row${data.blocking_count === 1 ? '' : 's'}.${parkedNote}`;
+      const read = `Read ${formatInstant(data.generated_at, 'clock')} from one snapshot. Advisory: scripts/drain_check.py remains the deploy gate.`;
+      const items = [
+        { key: 'summary', sig: sig(data.drained, summary), build: () => el('p', `inline-alert ${data.drained ? 'success' : 'warning'}`, summary) },
+        { key: 'read', sig: sig(read), build: () => el('p', 'muted', read) },
+        ...data.categories.map((category) => ({ key: `category-${category.name}`, sig: sig(category.name, category.count, category.parked, category.rows.map((row) => drainRowParts(category, row))), build: () => drainCategory(category) }))
+      ];
+      reconcile(target, items);
+    } catch (error) {
+      if (sequence !== drainSequence || currentActor !== actorId()) return;
+      const message = `Deploy drain status could not be read: ${errorMessage(error)}`;
+      reconcile(target, [{ key: 'error', sig: sig(message), build: () => { const alert = el('p', 'inline-alert error', message); alert.setAttribute('role', 'alert'); return alert; } }]);
+    }
+  }
+  $('refresh-drain').addEventListener('click', () => loadDrain());
 
   let restoreSequence = 0;
   async function loadRestore(cursor = null) {

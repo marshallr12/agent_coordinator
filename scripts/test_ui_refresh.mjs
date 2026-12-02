@@ -62,6 +62,7 @@ const credentials = [
 const operators = [{ id: 'op-1', name: 'operator-one', role: 'admin', enabled: true, revision: 1 }, { id: 'op-2', name: 'operator-two', role: 'operator', enabled: true, revision: 1 }];
 const browserSessions = [{ id: 'bs-1', current: true, created_at: '2026-10-10T00:00:00Z', expires_at: '2026-10-20T00:00:00Z' }, { id: 'bs-2', created_at: '2026-10-11T00:00:00Z', expires_at: '2026-10-21T00:00:00Z' }, { id: 'bs-3', created_at: '2026-10-12T00:00:00Z', expires_at: '2026-10-22T00:00:00Z' }];
 const clock = { clock_state: { status: 'ready' } };
+let drainReads = 0;
 const restore = {
   service_state: { coordination_state: 'restore_reconciliation', restore_id: 'restore-1' },
   restore: { inspected: 0, required_inspections: 2, old_installation_fenced: false, post_snapshot_gap_reconciled: false },
@@ -163,6 +164,8 @@ async function route(request, response) {
   if (path === '/api/v1/admin/credentials') return json(response, { items: credentials });
   if (path === '/api/v1/admin/operators') return json(response, { items: operators, next_cursor: null });
   if (path === '/api/v1/admin/clock') return json(response, clock);
+  // generated_at and the age move on every read, as a live server's do.
+  if (path === '/api/v1/admin/drain-status') { drainReads += 1; return json(response, { generated_at: `2026-10-13T11:44:${String(drainReads % 60).padStart(2, '0')}.000Z`, drained: false, blocking_count: 1, parked_count: 0, categories: [{ name: 'jobs', description: 'an unreconciled job', parked: false, count: 1, rows: [{ category: 'jobs', id: 'job-1', ids: { job: 'job-1', attempt: 'attempt-1' }, state: 'running', project_id: 'p1', holder: null, started_at: '2026-10-13T08:00:00.000Z', age_seconds: 13000 + drainReads }] }] }); }
   if (path === '/api/v1/admin/restore') return json(response, restore);
   if (path === '/api/v1/resources') return json(response, { items: resources, next_cursor: null });
   if (path === '/api/v1/browser-sessions') return json(response, { items: browserSessions, next_cursor: null });
@@ -563,9 +566,9 @@ async function main() {
 
     // ---- 12. Access & credentials -----------------------------------------------------------------
     await goTo('.nav-item[data-view=admin]', 'admin');
-    await waitPage("document.querySelectorAll('#credentials-list .credential-row').length === 3 && document.querySelector('#restore-requirements .shared-card') && document.querySelector('#operators-list .credential-row') && document.querySelector('#clock-status p')", 'admin data');
+    await waitPage("document.querySelectorAll('#credentials-list .credential-row').length === 3 && document.querySelector('#restore-requirements .shared-card') && document.querySelector('#operators-list .credential-row') && document.querySelector('#clock-status p') && document.querySelector('#drain-status .drain-row')", 'admin data');
     await quiet('admin credentials poll', 'admin', pollTick('GET /api/v1/admin/credentials'));
-    for (const [button, needle] of [['#refresh-credentials', 'admin/credentials'], ['#refresh-operators', 'admin/operators'], ['#refresh-clock', 'admin/clock'], ['#refresh-restore', 'admin/restore']]) {
+    for (const [button, needle] of [['#refresh-credentials', 'admin/credentials'], ['#refresh-operators', 'admin/operators'], ['#refresh-clock', 'admin/clock'], ['#refresh-drain', 'admin/drain-status'], ['#refresh-restore', 'admin/restore']]) {
       await quiet(`admin ${button}`, 'admin', clickAndWait(button, needle));
     }
     await onlyChanged('credentials one changed', '#credentials-list .credential-row', () => { credentials[1] = { ...credentials[1], revoked_at: '2026-10-13T00:00:00Z' }; }, pollTick('GET /api/v1/admin/credentials'), 1);
