@@ -1,0 +1,280 @@
+{
+ "description": "Shared cases for scripts/drain_check.py (deploy/agentc/drain-check-test.py) and GET /api/v1/admin/drain-status (crates/server/tests/drain_status.rs). Each case inserts its rows raw, with foreign keys off, after the base rows, and the deploy's own ids are passed as the script's flags and the endpoint's query parameters. expect lists the primary id of each blocking and parked row per category, in report order, and the drained verdict.",
+ "own": {"task": "own-task", "attempt": "own-attempt", "job": "own-job", "reservation": "own-res"},
+ "base": [
+  {"table": "attempts", "values": {"id": "a-old", "project_id": "p", "task_id": "t-old", "owner_id": "o", "session_id": "s", "generation": 1, "state": "submitted", "mode": "work", "expires_at": 1, "last_heartbeat_at": 1, "last_progress_at": 1, "created_at": 1}},
+  {"table": "reservations", "values": {"id": "r-old", "project_id": "p", "attempt_id": "a-old", "generation": 1, "state": "released", "created_by": "o", "created_at": 1}}
+ ],
+ "cases": [
+  {
+   "name": "empty database is drained",
+   "rows": [],
+   "expect": {"drained": true, "blocking": {}, "parked": {}}
+  },
+  {
+   "name": "reconciled registered job without pid does not block",
+   "rows": [
+    {"table": "jobs", "values": {"id": "j-never", "producer_id": "prod-j-never", "project_id": "p", "task_id": "t-old", "attempt_id": "a-old", "generation": 1, "runner_instance_id": "r", "workstation_id": "w", "label": "l", "source_revision": "x", "source_tree": "y", "reservation_id": "r-old", "state": "registered", "pid": null, "last_sequence": 0, "reconciled_at": 5, "created_at": 1}}
+   ],
+   "expect": {"drained": true, "blocking": {}, "parked": {}}
+  },
+  {
+   "name": "reconciled job keeps a non-terminal state without blocking",
+   "rows": [
+    {"table": "jobs", "values": {"id": "j-run", "producer_id": "prod-j-run", "project_id": "p", "task_id": "t-old", "attempt_id": "a-old", "generation": 1, "runner_instance_id": "r", "workstation_id": "w", "label": "l", "source_revision": "x", "source_tree": "y", "reservation_id": "r-old", "state": "running", "pid": 7, "last_sequence": 3, "reconciled_at": 5, "created_at": 1}},
+    {"table": "jobs", "values": {"id": "j-unk", "producer_id": "prod-j-unk", "project_id": "p", "task_id": "t-old", "attempt_id": "a-old", "generation": 1, "runner_instance_id": "r", "workstation_id": "w", "label": "l", "source_revision": "x", "source_tree": "y", "reservation_id": "r-old", "state": "unknown", "pid": null, "last_sequence": 0, "reconciled_at": 5, "created_at": 1}}
+   ],
+   "expect": {"drained": true, "blocking": {}, "parked": {}}
+  },
+  {
+   "name": "terminal jobs do not block",
+   "rows": [
+    {"table": "jobs", "values": {"id": "j-succeeded", "producer_id": "prod-j-succeeded", "project_id": "p", "task_id": "t-old", "attempt_id": "a-old", "generation": 1, "runner_instance_id": "r", "workstation_id": "w", "label": "l", "source_revision": "x", "source_tree": "y", "reservation_id": "r-old", "state": "succeeded", "pid": null, "last_sequence": 0, "reconciled_at": null, "created_at": 1}},
+    {"table": "jobs", "values": {"id": "j-failed", "producer_id": "prod-j-failed", "project_id": "p", "task_id": "t-old", "attempt_id": "a-old", "generation": 1, "runner_instance_id": "r", "workstation_id": "w", "label": "l", "source_revision": "x", "source_tree": "y", "reservation_id": "r-old", "state": "failed", "pid": null, "last_sequence": 0, "reconciled_at": null, "created_at": 1}},
+    {"table": "jobs", "values": {"id": "j-not_started", "producer_id": "prod-j-not_started", "project_id": "p", "task_id": "t-old", "attempt_id": "a-old", "generation": 1, "runner_instance_id": "r", "workstation_id": "w", "label": "l", "source_revision": "x", "source_tree": "y", "reservation_id": "r-old", "state": "not_started", "pid": null, "last_sequence": 0, "reconciled_at": null, "created_at": 1}}
+   ],
+   "expect": {"drained": true, "blocking": {}, "parked": {}}
+  },
+  {
+   "name": "unreconciled registered job blocks",
+   "rows": [
+    {"table": "jobs", "values": {"id": "j-registered", "producer_id": "prod-j-registered", "project_id": "p", "task_id": "t-old", "attempt_id": "a-old", "generation": 1, "runner_instance_id": "r", "workstation_id": "w", "label": "l", "source_revision": "x", "source_tree": "y", "reservation_id": "r-old", "state": "registered", "pid": null, "last_sequence": 0, "reconciled_at": null, "created_at": 1}}
+   ],
+   "expect": {"drained": false, "blocking": {"jobs": ["j-registered"]}, "parked": {}}
+  },
+  {
+   "name": "unreconciled running job blocks",
+   "rows": [
+    {"table": "jobs", "values": {"id": "j-running", "producer_id": "prod-j-running", "project_id": "p", "task_id": "t-old", "attempt_id": "a-old", "generation": 1, "runner_instance_id": "r", "workstation_id": "w", "label": "l", "source_revision": "x", "source_tree": "y", "reservation_id": "r-old", "state": "running", "pid": 9, "last_sequence": 2, "reconciled_at": null, "created_at": 1}}
+   ],
+   "expect": {"drained": false, "blocking": {"jobs": ["j-running"]}, "parked": {}}
+  },
+  {
+   "name": "unreconciled unknown job blocks",
+   "rows": [
+    {"table": "jobs", "values": {"id": "j-unknown", "producer_id": "prod-j-unknown", "project_id": "p", "task_id": "t-old", "attempt_id": "a-old", "generation": 1, "runner_instance_id": "r", "workstation_id": "w", "label": "l", "source_revision": "x", "source_tree": "y", "reservation_id": "r-old", "state": "unknown", "pid": null, "last_sequence": 0, "reconciled_at": null, "created_at": 1}}
+   ],
+   "expect": {"drained": false, "blocking": {"jobs": ["j-unknown"]}, "parked": {}}
+  },
+  {
+   "name": "own job does not block",
+   "rows": [
+    {"table": "jobs", "values": {"id": "own-job", "producer_id": "prod-own-job", "project_id": "p", "task_id": "t-old", "attempt_id": "a-old", "generation": 1, "runner_instance_id": "r", "workstation_id": "w", "label": "l", "source_revision": "x", "source_tree": "y", "reservation_id": "r-old", "state": "running", "pid": 1, "last_sequence": 1, "reconciled_at": null, "created_at": 1}}
+   ],
+   "expect": {"drained": true, "blocking": {}, "parked": {}}
+  },
+  {
+   "name": "own task and attempt do not block",
+   "rows": [
+    {"table": "attempts", "values": {"id": "own-attempt", "project_id": "p", "task_id": "own-task", "owner_id": "o", "session_id": "s", "generation": 1, "state": "active", "mode": "work", "expires_at": 1, "last_heartbeat_at": 1, "last_progress_at": 1, "created_at": 1}},
+    {"table": "tasks", "values": {"id": "own-task", "project_id": "p", "title": "SECRET-TASK-TEXT", "description": "SECRET-TASK-TEXT", "acceptance_json": "[]", "kind": "code", "priority": 1, "lifecycle": "open", "created_at": 1, "ready_since": 1, "current_attempt_id": "own-attempt"}}
+   ],
+   "expect": {"drained": true, "blocking": {}, "parked": {}}
+  },
+  {
+   "name": "another task's current attempt blocks but own does not",
+   "rows": [
+    {"table": "attempts", "values": {"id": "own-attempt", "project_id": "p", "task_id": "own-task", "owner_id": "o", "session_id": "s", "generation": 1, "state": "active", "mode": "work", "expires_at": 1, "last_heartbeat_at": 1, "last_progress_at": 1, "created_at": 1}},
+    {"table": "tasks", "values": {"id": "own-task", "project_id": "p", "title": "SECRET-TASK-TEXT", "description": "SECRET-TASK-TEXT", "acceptance_json": "[]", "kind": "code", "priority": 1, "lifecycle": "open", "created_at": 1, "ready_since": 1, "current_attempt_id": "own-attempt"}},
+    {"table": "attempts", "values": {"id": "a-other", "project_id": "p", "task_id": "t-other", "owner_id": "o", "session_id": "s", "generation": 1, "state": "active", "mode": "work", "expires_at": 1, "last_heartbeat_at": 1, "last_progress_at": 1, "created_at": 1}},
+    {"table": "tasks", "values": {"id": "t-other", "project_id": "p", "title": "SECRET-TASK-TEXT", "description": "SECRET-TASK-TEXT", "acceptance_json": "[]", "kind": "code", "priority": 1, "lifecycle": "open", "created_at": 1, "ready_since": 1, "current_attempt_id": "a-other"}}
+   ],
+   "expect": {"drained": false, "blocking": {"attempts": ["a-other"]}, "parked": {}}
+  },
+  {
+   "name": "current attempt blocks in state released",
+   "rows": [
+    {"table": "attempts", "values": {"id": "a-cur", "project_id": "p", "task_id": "t-cur", "owner_id": "o", "session_id": "s", "generation": 1, "state": "released", "mode": "work", "expires_at": 1, "last_heartbeat_at": 1, "last_progress_at": 1, "created_at": 1}},
+    {"table": "tasks", "values": {"id": "t-cur", "project_id": "p", "title": "SECRET-TASK-TEXT", "description": "SECRET-TASK-TEXT", "acceptance_json": "[]", "kind": "code", "priority": 1, "lifecycle": "open", "created_at": 1, "ready_since": 1, "current_attempt_id": "a-cur"}}
+   ],
+   "expect": {"drained": false, "blocking": {"attempts": ["a-cur"]}, "parked": {}}
+  },
+  {
+   "name": "current attempt blocks in state blocked",
+   "rows": [
+    {"table": "attempts", "values": {"id": "a-cur", "project_id": "p", "task_id": "t-cur", "owner_id": "o", "session_id": "s", "generation": 1, "state": "blocked", "mode": "work", "expires_at": 1, "last_heartbeat_at": 1, "last_progress_at": 1, "created_at": 1}},
+    {"table": "tasks", "values": {"id": "t-cur", "project_id": "p", "title": "SECRET-TASK-TEXT", "description": "SECRET-TASK-TEXT", "acceptance_json": "[]", "kind": "code", "priority": 1, "lifecycle": "open", "created_at": 1, "ready_since": 1, "current_attempt_id": "a-cur"}}
+   ],
+   "expect": {"drained": false, "blocking": {"attempts": ["a-cur"]}, "parked": {}}
+  },
+  {
+   "name": "current attempt blocks in state expired",
+   "rows": [
+    {"table": "attempts", "values": {"id": "a-cur", "project_id": "p", "task_id": "t-cur", "owner_id": "o", "session_id": "s", "generation": 1, "state": "expired", "mode": "work", "expires_at": 1, "last_heartbeat_at": 1, "last_progress_at": 1, "created_at": 1}},
+    {"table": "tasks", "values": {"id": "t-cur", "project_id": "p", "title": "SECRET-TASK-TEXT", "description": "SECRET-TASK-TEXT", "acceptance_json": "[]", "kind": "code", "priority": 1, "lifecycle": "open", "created_at": 1, "ready_since": 1, "current_attempt_id": "a-cur"}}
+   ],
+   "expect": {"drained": false, "blocking": {"attempts": ["a-cur"]}, "parked": {}}
+  },
+  {
+   "name": "current attempt blocks in state canceled",
+   "rows": [
+    {"table": "attempts", "values": {"id": "a-cur", "project_id": "p", "task_id": "t-cur", "owner_id": "o", "session_id": "s", "generation": 1, "state": "canceled", "mode": "work", "expires_at": 1, "last_heartbeat_at": 1, "last_progress_at": 1, "created_at": 1}},
+    {"table": "tasks", "values": {"id": "t-cur", "project_id": "p", "title": "SECRET-TASK-TEXT", "description": "SECRET-TASK-TEXT", "acceptance_json": "[]", "kind": "code", "priority": 1, "lifecycle": "open", "created_at": 1, "ready_since": 1, "current_attempt_id": "a-cur"}}
+   ],
+   "expect": {"drained": false, "blocking": {"attempts": ["a-cur"]}, "parked": {}}
+  },
+  {
+   "name": "current attempt blocks in state submitted",
+   "rows": [
+    {"table": "attempts", "values": {"id": "a-cur", "project_id": "p", "task_id": "t-cur", "owner_id": "o", "session_id": "s", "generation": 1, "state": "submitted", "mode": "work", "expires_at": 1, "last_heartbeat_at": 1, "last_progress_at": 1, "created_at": 1}},
+    {"table": "tasks", "values": {"id": "t-cur", "project_id": "p", "title": "SECRET-TASK-TEXT", "description": "SECRET-TASK-TEXT", "acceptance_json": "[]", "kind": "code", "priority": 1, "lifecycle": "open", "created_at": 1, "ready_since": 1, "current_attempt_id": "a-cur"}}
+   ],
+   "expect": {"drained": false, "blocking": {"attempts": ["a-cur"]}, "parked": {}}
+  },
+  {
+   "name": "current attempt blocks in state active",
+   "rows": [
+    {"table": "attempts", "values": {"id": "a-cur", "project_id": "p", "task_id": "t-cur", "owner_id": "o", "session_id": "s", "generation": 1, "state": "active", "mode": "work", "expires_at": 1, "last_heartbeat_at": 1, "last_progress_at": 1, "created_at": 1}},
+    {"table": "tasks", "values": {"id": "t-cur", "project_id": "p", "title": "SECRET-TASK-TEXT", "description": "SECRET-TASK-TEXT", "acceptance_json": "[]", "kind": "code", "priority": 1, "lifecycle": "open", "created_at": 1, "ready_since": 1, "current_attempt_id": "a-cur"}}
+   ],
+   "expect": {"drained": false, "blocking": {"attempts": ["a-cur"]}, "parked": {}}
+  },
+  {
+   "name": "current attempt row is missing",
+   "rows": [
+    {"table": "tasks", "values": {"id": "t-gone", "project_id": "p", "title": "SECRET-TASK-TEXT", "description": "SECRET-TASK-TEXT", "acceptance_json": "[]", "kind": "code", "priority": 1, "lifecycle": "open", "created_at": 1, "ready_since": 1, "current_attempt_id": "a-gone"}}
+   ],
+   "expect": {"drained": false, "blocking": {"attempts": ["a-gone"]}, "parked": {}}
+  },
+  {
+   "name": "attempt without a current pointer does not block",
+   "rows": [
+    {"table": "attempts", "values": {"id": "a-active-unpointed", "project_id": "p", "task_id": "t-x", "owner_id": "o", "session_id": "s", "generation": 1, "state": "active", "mode": "work", "expires_at": 1, "last_heartbeat_at": 1, "last_progress_at": 1, "created_at": 1}},
+    {"table": "tasks", "values": {"id": "t-x", "project_id": "p", "title": "SECRET-TASK-TEXT", "description": "SECRET-TASK-TEXT", "acceptance_json": "[]", "kind": "code", "priority": 1, "lifecycle": "open", "created_at": 1, "ready_since": 1, "current_attempt_id": null}}
+   ],
+   "expect": {"drained": true, "blocking": {}, "parked": {}}
+  },
+  {
+   "name": "own attempt pointed at by another task does not block",
+   "rows": [
+    {"table": "attempts", "values": {"id": "own-attempt", "project_id": "p", "task_id": "t-x", "owner_id": "o", "session_id": "s", "generation": 1, "state": "active", "mode": "work", "expires_at": 1, "last_heartbeat_at": 1, "last_progress_at": 1, "created_at": 1}},
+    {"table": "tasks", "values": {"id": "t-x", "project_id": "p", "title": "SECRET-TASK-TEXT", "description": "SECRET-TASK-TEXT", "acceptance_json": "[]", "kind": "code", "priority": 1, "lifecycle": "open", "created_at": 1, "ready_since": 1, "current_attempt_id": "own-attempt"}}
+   ],
+   "expect": {"drained": true, "blocking": {}, "parked": {}}
+  },
+  {
+   "name": "held reservation blocks but own and released do not",
+   "rows": [
+    {"table": "reservations", "values": {"id": "own-res", "project_id": "p", "attempt_id": "a-old", "generation": 1, "state": "held", "created_by": "o", "created_at": 1}},
+    {"table": "reservations", "values": {"id": "r-other", "project_id": "p", "attempt_id": "a-other-res", "generation": 1, "state": "held", "created_by": "o", "created_at": 1}}
+   ],
+   "expect": {"drained": false, "blocking": {"reservations": ["r-other"]}, "parked": {}}
+  },
+  {
+   "name": "held integration blocks",
+   "rows": [
+    {"table": "workflow_activities", "values": {"id": "w-held", "project_id": "p", "subject_task_id": "t-sub", "submission_id": "sub-w-held", "activity_task_id": "t-act", "kind": "integration", "state": "completed", "created_at": 1}},
+    {"table": "integration_holds", "values": {"id": "h-1", "activity_id": "w-held", "canonical_repository_key": "k", "target_branch": "main", "state": "held", "acquired_by": "o", "acquired_at": 1}}
+   ],
+   "expect": {"drained": false, "blocking": {"held_integrations": ["h-1"]}, "parked": {}}
+  },
+  {
+   "name": "released integration hold does not block",
+   "rows": [
+    {"table": "workflow_activities", "values": {"id": "w-done", "project_id": "p", "subject_task_id": "t-sub", "submission_id": "sub-w-done", "activity_task_id": "t-act", "kind": "integration", "state": "completed", "created_at": 1}},
+    {"table": "integration_holds", "values": {"id": "h-1", "activity_id": "w-done", "canonical_repository_key": "k", "target_branch": "main", "state": "released", "acquired_by": "o", "acquired_at": 1}}
+   ],
+   "expect": {"drained": true, "blocking": {}, "parked": {}}
+  },
+  {
+   "name": "active integration blocks but review does not",
+   "rows": [
+    {"table": "workflow_activities", "values": {"id": "w-review", "project_id": "p", "subject_task_id": "t-sub", "submission_id": "sub-w-review", "activity_task_id": "t-rev", "kind": "agent_review", "state": "active", "created_at": 1}},
+    {"table": "workflow_activities", "values": {"id": "w-int", "project_id": "p", "subject_task_id": "t-sub2", "submission_id": "sub-w-int", "activity_task_id": "t-act2", "kind": "integration", "state": "active", "created_at": 1}}
+   ],
+   "expect": {"drained": false, "blocking": {"active_integrations": ["w-int"]}, "parked": {}}
+  },
+  {
+   "name": "recovery-required activities are parked without blocking",
+   "rows": [
+    {"table": "workflow_activities", "values": {"id": "w-rec", "project_id": "p", "subject_task_id": "t-sub", "submission_id": "sub-w-rec", "activity_task_id": "t-act", "kind": "integration", "state": "recovery_required", "created_at": 1}},
+    {"table": "workflow_activities", "values": {"id": "w-rec2", "project_id": "p", "subject_task_id": "t-sub2", "submission_id": "sub-w-rec2", "activity_task_id": "t-act2", "kind": "integration", "state": "recovery_required", "created_at": 1}}
+   ],
+   "expect": {"drained": true, "blocking": {}, "parked": {"recovery_required": ["w-rec", "w-rec2"]}}
+  },
+  {
+   "name": "recovery-required beside another category blocks and lists both",
+   "rows": [
+    {"table": "workflow_activities", "values": {"id": "w-rec", "project_id": "p", "subject_task_id": "t-sub", "submission_id": "sub-w-rec", "activity_task_id": "t-act", "kind": "integration", "state": "recovery_required", "created_at": 1}},
+    {"table": "jobs", "values": {"id": "j-live", "producer_id": "prod-j-live", "project_id": "p", "task_id": "t-old", "attempt_id": "a-old", "generation": 1, "runner_instance_id": "r", "workstation_id": "w", "label": "l", "source_revision": "x", "source_tree": "y", "reservation_id": "r-old", "state": "registered", "pid": null, "last_sequence": 0, "reconciled_at": null, "created_at": 1}}
+   ],
+   "expect": {"drained": false, "blocking": {"jobs": ["j-live"]}, "parked": {"recovery_required": ["w-rec"]}}
+  },
+  {
+   "name": "unreconciled publication intent blocks",
+   "rows": [
+    {"table": "workflow_activities", "values": {"id": "w-pub", "project_id": "p", "subject_task_id": "t-sub", "submission_id": "sub-w-pub", "activity_task_id": "t-act", "kind": "integration", "state": "completed", "created_at": 1}},
+    {"table": "publication_intents", "values": {"activity_id": "w-pub", "submission_id": "sub-w-pub", "attempt_id": "a-old", "observed_target_revision": "o", "observed_target_tree": "ot", "result_revision": "r", "result_tree": "rt", "created_by": "o", "created_at": 1}}
+   ],
+   "expect": {"drained": false, "blocking": {"publication_intents": ["w-pub"]}, "parked": {}}
+  },
+  {
+   "name": "uncertain publication result blocks",
+   "rows": [
+    {"table": "workflow_activities", "values": {"id": "w-unc", "project_id": "p", "subject_task_id": "t-sub", "submission_id": "sub-w-unc", "activity_task_id": "t-act", "kind": "integration", "state": "completed", "created_at": 1}},
+    {"table": "publication_intents", "values": {"activity_id": "w-unc", "submission_id": "sub-w-unc", "attempt_id": "a-old", "observed_target_revision": "o", "observed_target_tree": "ot", "result_revision": "r", "result_tree": "rt", "created_by": "o", "created_at": 1}},
+    {"table": "integration_results", "values": {"activity_id": "w-unc", "submission_id": "sub-w-unc", "attempt_id": "a-old", "publication_state": "uncertain", "observed_target_revision": "o", "result_revision": "r", "result_tree": "rt", "check_job_ids_json": "[]", "summary": "s", "reported_by": "o", "created_at": 2}}
+   ],
+   "expect": {"drained": false, "blocking": {"publication_intents": ["w-unc"]}, "parked": {}}
+  },
+  {
+   "name": "reconciled uncertain result does not block",
+   "rows": [
+    {"table": "workflow_activities", "values": {"id": "w-unc", "project_id": "p", "subject_task_id": "t-sub", "submission_id": "sub-w-unc", "activity_task_id": "t-act", "kind": "integration", "state": "completed", "created_at": 1}},
+    {"table": "publication_intents", "values": {"activity_id": "w-unc", "submission_id": "sub-w-unc", "attempt_id": "a-old", "observed_target_revision": "o", "observed_target_tree": "ot", "result_revision": "r", "result_tree": "rt", "created_by": "o", "created_at": 1}},
+    {"table": "integration_results", "values": {"activity_id": "w-unc", "submission_id": "sub-w-unc", "attempt_id": "a-old", "publication_state": "uncertain", "observed_target_revision": "o", "result_revision": "r", "result_tree": "rt", "check_job_ids_json": "[]", "summary": "s", "reported_by": "o", "created_at": 2}},
+    {"table": "publication_reconciliations", "values": {"activity_id": "w-unc", "submission_id": "sub-w-unc", "disposition": "not_published", "observed_target_revision": "r", "observed_target_tree": "rt", "evidence": "e", "actor_id": "o", "created_at": 3}}
+   ],
+   "expect": {"drained": true, "blocking": {}, "parked": {}}
+  },
+  {
+   "name": "not_published result does not block",
+   "rows": [
+    {"table": "workflow_activities", "values": {"id": "w-np", "project_id": "p", "subject_task_id": "t-sub", "submission_id": "sub-w-np", "activity_task_id": "t-act", "kind": "integration", "state": "completed", "created_at": 1}},
+    {"table": "publication_intents", "values": {"activity_id": "w-np", "submission_id": "sub-w-np", "attempt_id": "a-old", "observed_target_revision": "o", "observed_target_tree": "ot", "result_revision": "r", "result_tree": "rt", "created_by": "o", "created_at": 1}},
+    {"table": "integration_results", "values": {"activity_id": "w-np", "submission_id": "sub-w-np", "attempt_id": "a-old", "publication_state": "not_published", "observed_target_revision": "o", "result_revision": "r", "result_tree": "rt", "check_job_ids_json": "[]", "summary": "s", "reported_by": "o", "created_at": 2}}
+   ],
+   "expect": {"drained": true, "blocking": {}, "parked": {}}
+  },
+  {
+   "name": "reconciled or published intents do not block",
+   "rows": [
+    {"table": "workflow_activities", "values": {"id": "w-rec", "project_id": "p", "subject_task_id": "t-sub", "submission_id": "sub-w-rec", "activity_task_id": "t-act", "kind": "integration", "state": "completed", "created_at": 1}},
+    {"table": "publication_intents", "values": {"activity_id": "w-rec", "submission_id": "sub-w-rec", "attempt_id": "a-old", "observed_target_revision": "o", "observed_target_tree": "ot", "result_revision": "r", "result_tree": "rt", "created_by": "o", "created_at": 1}},
+    {"table": "publication_reconciliations", "values": {"activity_id": "w-rec", "submission_id": "sub-w-rec", "disposition": "published", "observed_target_revision": "r", "observed_target_tree": "rt", "evidence": "e", "actor_id": "o", "created_at": 3}},
+    {"table": "workflow_activities", "values": {"id": "w-pub", "project_id": "p", "subject_task_id": "t-sub2", "submission_id": "sub-w-pub", "activity_task_id": "t-act2", "kind": "integration", "state": "completed", "created_at": 1}},
+    {"table": "publication_intents", "values": {"activity_id": "w-pub", "submission_id": "sub-w-pub", "attempt_id": "a-old", "observed_target_revision": "o", "observed_target_tree": "ot", "result_revision": "r", "result_tree": "rt", "created_by": "o", "created_at": 1}},
+    {"table": "integration_results", "values": {"activity_id": "w-pub", "submission_id": "sub-w-pub", "attempt_id": "a-old", "publication_state": "published", "observed_target_revision": "o", "result_revision": "r", "result_tree": "rt", "check_job_ids_json": "[]", "summary": "s", "reported_by": "o", "created_at": 2}}
+   ],
+   "expect": {"drained": true, "blocking": {}, "parked": {}}
+  },
+  {
+   "name": "own task's activities do not block",
+   "rows": [
+    {"table": "workflow_activities", "values": {"id": "w-int", "project_id": "p", "subject_task_id": "own-task", "submission_id": "sub-w-int", "activity_task_id": "t-act", "kind": "integration", "state": "active", "created_at": 1}},
+    {"table": "workflow_activities", "values": {"id": "w-rec", "project_id": "p", "subject_task_id": "own-task", "submission_id": "sub-w-rec", "activity_task_id": "t-act2", "kind": "integration", "state": "recovery_required", "created_at": 1}},
+    {"table": "workflow_activities", "values": {"id": "w-held", "project_id": "p", "subject_task_id": "t-sub", "submission_id": "sub-w-held", "activity_task_id": "own-task", "kind": "integration", "state": "completed", "created_at": 1}},
+    {"table": "integration_holds", "values": {"id": "h-1", "activity_id": "w-held", "canonical_repository_key": "k", "target_branch": "main", "state": "held", "acquired_by": "o", "acquired_at": 1}},
+    {"table": "workflow_activities", "values": {"id": "w-pub", "project_id": "p", "subject_task_id": "own-task", "submission_id": "sub-w-pub", "activity_task_id": "t-act3", "kind": "integration", "state": "completed", "created_at": 1}},
+    {"table": "publication_intents", "values": {"activity_id": "w-pub", "submission_id": "sub-w-pub", "attempt_id": "a-old", "observed_target_revision": "o", "observed_target_tree": "ot", "result_revision": "r", "result_tree": "rt", "created_by": "o", "created_at": 1}}
+   ],
+   "expect": {"drained": true, "blocking": {}, "parked": {}}
+  },
+  {
+   "name": "every category reports its rows",
+   "rows": [
+    {"table": "attempts", "values": {"id": "a-other", "project_id": "p", "task_id": "t-other", "owner_id": "o", "session_id": "s", "generation": 1, "state": "active", "mode": "work", "expires_at": 1, "last_heartbeat_at": 1, "last_progress_at": 1, "created_at": 1}},
+    {"table": "tasks", "values": {"id": "t-other", "project_id": "p", "title": "SECRET-TASK-TEXT", "description": "SECRET-TASK-TEXT", "acceptance_json": "[]", "kind": "code", "priority": 1, "lifecycle": "open", "created_at": 1, "ready_since": 1, "current_attempt_id": "a-other"}},
+    {"table": "jobs", "values": {"id": "j-live", "producer_id": "prod-j-live", "project_id": "p", "task_id": "t-old", "attempt_id": "a-old", "generation": 1, "runner_instance_id": "r", "workstation_id": "w", "label": "l", "source_revision": "x", "source_tree": "y", "reservation_id": "r-old", "state": "registered", "pid": null, "last_sequence": 0, "reconciled_at": null, "created_at": 1}},
+    {"table": "reservations", "values": {"id": "r-other", "project_id": "p", "attempt_id": "a-other", "generation": 1, "state": "held", "created_by": "o", "created_at": 1}},
+    {"table": "workflow_activities", "values": {"id": "w-rec", "project_id": "p", "subject_task_id": "t-sub", "submission_id": "sub-w-rec", "activity_task_id": "t-act", "kind": "integration", "state": "recovery_required", "created_at": 1}},
+    {"table": "workflow_activities", "values": {"id": "w-held", "project_id": "p", "subject_task_id": "t-sub3", "submission_id": "sub-w-held", "activity_task_id": "t-act3", "kind": "integration", "state": "completed", "created_at": 1}},
+    {"table": "integration_holds", "values": {"id": "h-1", "activity_id": "w-held", "canonical_repository_key": "k", "target_branch": "main", "state": "held", "acquired_by": "o", "acquired_at": 1}},
+    {"table": "workflow_activities", "values": {"id": "w-int", "project_id": "p", "subject_task_id": "t-sub4", "submission_id": "sub-w-int", "activity_task_id": "t-act4", "kind": "integration", "state": "active", "created_at": 1}},
+    {"table": "workflow_activities", "values": {"id": "w-pub", "project_id": "p", "subject_task_id": "t-sub5", "submission_id": "sub-w-pub", "activity_task_id": "t-act5", "kind": "integration", "state": "completed", "created_at": 1}},
+    {"table": "publication_intents", "values": {"activity_id": "w-pub", "submission_id": "sub-w-pub", "attempt_id": "a-old", "observed_target_revision": "o", "observed_target_tree": "ot", "result_revision": "r", "result_tree": "rt", "created_by": "o", "created_at": 1}}
+   ],
+   "expect": {"drained": false, "blocking": {"attempts": ["a-other"], "jobs": ["j-live"], "reservations": ["r-other"], "held_integrations": ["h-1"], "active_integrations": ["w-int"], "publication_intents": ["w-pub"]}, "parked": {"recovery_required": ["w-rec"]}}
+  }
+ ]
+}

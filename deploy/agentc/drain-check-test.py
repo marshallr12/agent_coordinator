@@ -3,6 +3,7 @@
 import contextlib
 import importlib.util
 import io
+import json
 import os
 from pathlib import Path
 import shutil
@@ -17,6 +18,7 @@ drain = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(drain)
 MIGRATIONS = sorted((ROOT / "crates" / "server" / "migrations").glob("*.sql"))
 
+CASES = json.loads((HERE / "drain-cases.json").read_text())
 OWN = {"task": "own-task", "attempt": "own-attempt", "job": "own-job", "reservation": "own-res"}
 SECRET = "SECRET-TASK-TEXT"
 
@@ -314,6 +316,31 @@ class DrainCheckTest(unittest.TestCase):
         code, out, err = self.run_check()
         self.assertEqual(code, 1)
         self.assertNotIn(SECRET, out + err)
+
+    def test_every_shared_case_reports_the_expected_rows(self):
+        """deploy/agentc/drain-cases.json is also asserted by the service's drain-status test."""
+        self.assertEqual(CASES["own"], OWN)
+        self.assertGreaterEqual(len(CASES["cases"]), 30)
+        for case in CASES["cases"]:
+            with self.subTest(case=case["name"]):
+                for table in ("attempts", "tasks", "reservations", "jobs", "workflow_activities",
+                              "integration_holds", "publication_intents", "integration_results",
+                              "publication_reconciliations"):
+                    self.db.execute(f"DELETE FROM {table}")
+                self.db.commit()
+                for row in CASES["base"] + case["rows"]:
+                    insert(self.db, row["table"], **row["values"])
+                code, out, _ = self.run_check()
+                expect = case["expect"]
+                self.assertEqual(code, 0 if expect["drained"] else 1, out)
+                for kind, expected in (("blocking", expect["blocking"]), ("parked", expect["parked"])):
+                    for category in drain.CATEGORIES:
+                        reported = [
+                            line.split(": ", 1)[1].split("=", 1)[1].split(" ", 1)[0]
+                            for line in out.splitlines()
+                            if line.startswith(f"{kind} {category.name}:")
+                        ]
+                        self.assertEqual(reported, expected.get(category.name, []), (kind, category.name, out))
 
     def test_database_is_opened_read_only(self):
         connection = drain.open_read_only(self.path)

@@ -12,6 +12,7 @@ pub mod coordination;
 pub mod credential_attributes;
 pub mod discovery;
 mod documentation;
+pub mod drain_status;
 pub mod error;
 mod file_lock;
 pub mod history;
@@ -94,6 +95,7 @@ pub(crate) fn rest_router(state: AppState) -> Router {
         .merge(state_wait::routes())
         .merge(objectives::routes())
         .merge(operator_access::routes())
+        .merge(drain_status::routes())
         .merge(project_sessions::routes())
         .merge(restore::routes())
         .route(
