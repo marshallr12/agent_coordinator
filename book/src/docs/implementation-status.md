@@ -639,6 +639,13 @@ defined by [PLAN.md](../PLAN.md); this document records current behavior.
   scheduler as actor, `opened_at` the opening time), before any authenticated request, at
   startup and every minute; the weekly agent-task budget still holds an agent-origin task
   (`task.schedule_held`, retried the next ISO week). See the API contract.
+- Deploy drain status: `GET /api/v1/admin/drain-status` (human administrators only) and the
+  administration page's *Deploy drain* card show what `scripts/drain_check.py` would refuse on,
+  with project, holder and age per row, from one read snapshot; `recovery_required` rows are
+  parked and never set `drained` false. It is advisory: the script remains the deploy gate.
+  `deploy/agentc/drain-cases.json` is asserted by both the script's test and
+  `crates/server/tests/drain_status.rs`; `scripts/test_drain_status.mjs` covers the card. See
+  the API contract and the deploy guide.
 - Admission control (P6): tasks record their `origin` (`human`, `agent` or
   `service`) and may carry an `admission_class` (`revert`, `fix_target`,
   `deflake`, `refusal_fix`); service-created reverts and revise follow-ups set

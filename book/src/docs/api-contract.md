@@ -1303,6 +1303,45 @@ decision. Integration submission names the target before/after revisions,
 publication observation, and verification of the resulting tree. Shared domain
 guards reject content that is inappropriate for the task kind or obsolete input.
 
+## Deploy drain status
+
+`GET /api/v1/admin/drain-status` shows what a production deploy drain would refuse
+on. It needs a human administrator (browser session); operators and agent
+credentials get `403` and an unauthenticated call gets `401`. It is read-only and
+advisory: `scripts/drain_check.py`, which reads the database directly, remains the
+deploy gate.
+
+The optional query parameters `task`, `attempt`, `job` and `reservation` name the
+deploy's own rows and exclude them exactly as the script's flags of the same names
+do; an id that is not a valid id, or any other parameter, is `400`. Without them
+nothing is excluded.
+
+The seven categories are those of the script, with the same predicates and order,
+read in one read transaction so they are one snapshot: `attempts`, `jobs`,
+`reservations`, `held_integrations`, `active_integrations`, `recovery_required` and
+`publication_intents`. `recovery_required` is `parked`: its rows are listed and
+counted but never make `drained` false.
+
+```json
+{"generated_at":"2026-10-13T12:30:00.000Z","drained":false,"blocking_count":1,"parked_count":1,
+ "categories":[{"name":"jobs","description":"…","parked":false,"count":1,"rows":[
+   {"category":"jobs","id":"job-1","ids":{"job":"job-1","attempt":"attempt-1"},"state":"running",
+    "project_id":"project-1",
+    "holder":{"principal_name":"builder","workstation_id":"ws-1","session_id":"session-1"},
+    "started_at":"2026-10-13T11:00:00.000Z","age_seconds":5400}]}]}
+```
+
+`id` is the row's primary id (the first id the script prints) and `ids` names both
+ids it prints. `holder` comes from the owning attempt's session: the attempt itself,
+or the activity task's current attempt for holds, activities and publication
+intents; it is `null` when no session is recorded. `started_at` is the attempt's, job's or
+reservation's `created_at`, the hold's `acquired_at`, or the activity's or intent's
+`created_at`, and `age_seconds` is measured from the service clock at
+`generated_at` (never negative). The response carries no task title, description,
+evidence, summary or credential. `deploy/agentc/drain-cases.json` holds the cases
+that `deploy/agentc/drain-check-test.py` and `crates/server/tests/drain_status.rs`
+both assert, so the script and the endpoint report the same rows.
+
 ## Jobs, artifacts, knowledge, and decisions
 
 | Surface | Operations and behavior |

@@ -146,6 +146,18 @@ The script's tests are `deploy/agentc/drain-check-test.py`, which the *Deploy
 script tests* job runs with every other `deploy/agentc/*-test.py`; run
 `python3 -I deploy/agentc/drain-check-test.py` after changing the script.
 
+The same categories are visible before the swap without database access. As a
+human administrator, `GET /api/v1/admin/drain-status` (with the deploy's own ids as
+the `task`, `attempt`, `job` and `reservation` query parameters) and the
+administration page's *Deploy drain* card show every blocking and parked row with
+its project, holder and age, from one snapshot at the service clock. This is advisory
+and read-only: the script stays the gate, reading the database itself, and a
+deploy still proceeds only on its exit status 0. If the endpoint cannot be read,
+the card shows that error instead of a verdict. `deploy/agentc/drain-cases.json`
+holds the cases the script's test and the endpoint's test both assert, so change a
+predicate in both places and add a case there. The task that added them performs
+no deployment.
+
 ## Supervised launch seed layout
 
 `deploy/agentc/host-setup.sh` installs the B2 protected seed layout. The state
