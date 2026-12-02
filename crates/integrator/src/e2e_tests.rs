@@ -1123,6 +1123,16 @@ async fn a_refused_push_records_its_reason_and_is_not_retried_every_cycle() {
         "{evidence}"
     );
     assert!(evidence.contains("Required status check"), "{evidence}");
+    let posted = h.peek(|m| m.observations[0]["push_refusal"].clone());
+    let reason = posted["reason"].as_str().unwrap();
+    assert!(reason.contains("Required status check"), "{posted}");
+    assert_eq!(posted["attempts"], 1);
+    assert_eq!(
+        posted["retry_after_seconds"],
+        crate::state::refusal_wait_seconds(1, 3600),
+        "the wait refusal_wait enforces next"
+    );
+    assert!(!posted.to_string().contains("SECRETSECRET"), "{posted}");
     for text in [&note, &evidence] {
         for secret in ["ghs_", "SECRETSECRET", "x-access-token"] {
             assert!(!text.contains(secret), "{text}");
@@ -1164,6 +1174,12 @@ async fn a_refused_push_backs_off_and_is_tried_again_when_the_wait_is_over() {
     let note = h.integrator.state.take_note().unwrap();
     assert!(note.contains("(attempt 2)"), "{note}");
     assert!(matches!(h.cycle().await, Step::Blocked(why) if why.contains("refused 2 time(s)")));
+    let second = h.peek(|m| m.observations[1]["push_refusal"].clone());
+    assert_eq!(second["attempts"], 2);
+    assert_eq!(
+        second["retry_after_seconds"],
+        crate::state::refusal_wait_seconds(2, 1)
+    );
 }
 
 #[tokio::test]

@@ -8002,6 +8002,148 @@ async fn integration_status_ignores_failed_stale_superseded_and_mismatched_evide
     assert_eq!(integration_processing(&f, &p, &t).await.1, Value::Null);
 }
 
+/// Posts an observation of `T0` that may carry `push_refusal`.
+async fn observe_refused(
+    f: &Fixture,
+    i: &Caller,
+    p: &str,
+    result: &str,
+    refusal: Option<Value>,
+) -> (StatusCode, Value) {
+    let mut body = json!({"result_id":result,"tip":T0,"ancestry":"equal_t0",
+        "evidence":"ls-remote refs/heads/main = 7777; push refused: old reason"});
+    if let Some(refusal) = refusal {
+        body["push_refusal"] = refusal;
+    }
+    integrator_post(f, i, p, "observations", body).await
+}
+
+fn instant(v: &Value) -> i64 {
+    chrono::DateTime::parse_from_rfc3339(v.as_str().unwrap_or_else(|| panic!("{v}")))
+        .unwrap()
+        .timestamp_millis()
+}
+
+#[tokio::test]
+async fn integration_status_shows_the_last_refused_push_and_when_it_is_retried() {
+    let f = Fixture::new().await;
+    let (p, t, integration, i) = integrator_task(&f, "integration-refused-push").await;
+    heartbeat(&f, &i, &p).await;
+    let result = pinned_result(&f, &i, &p, &integration["submission_id"], T0).await;
+    assert!(integration_processing(&f, &p, &t).await.1["last_refused_push"].is_null());
+    // A refusal with its attempt count and wait: the retry time is service time plus the wait.
+    let refusal =
+        json!({"reason":"GH013: required check is failing","attempts":2,"retry_after_seconds":240});
+    let (status, v) = observe_refused(&f, &i, &p, &result, Some(refusal)).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["data"]["disposition"], "not_published");
+    let (_, processing, _) = integration_processing(&f, &p, &t).await;
+    let shown = &processing["last_refused_push"];
+    assert_eq!(
+        shown["reason"], "GH013: required check is failing",
+        "{shown}"
+    );
+    assert_eq!(shown["attempts"], 2);
+    assert!(shown["observation_id"].is_string());
+    assert_eq!(
+        instant(&shown["retry_not_before"]) - instant(&shown["refused_at"]),
+        240_000
+    );
+    assert_eq!(
+        instant(&shown["refused_at"]),
+        f.clock.0.load(Ordering::SeqCst),
+        "service time"
+    );
+    // Another result of the submission has its own observations: nothing is shown for it.
+    sqlx::query(
+        "UPDATE integrator_results SET c='9999999999999999999999999999999999999999' WHERE id=?",
+    )
+    .bind(&result)
+    .execute(&f.state.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        integration_processing(&f, &p, &t).await.1,
+        Value::Null,
+        "a result for another candidate shows nothing"
+    );
+    sqlx::query(
+        "UPDATE integrator_results SET c='2222222222222222222222222222222222222222' WHERE id=?",
+    )
+    .bind(&result)
+    .execute(&f.state.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        integration_processing(&f, &p, &t).await.1["last_refused_push"]["attempts"],
+        2
+    );
+    // A later observation without a refusal clears it, even one from an older integrator that
+    // put the reason in its evidence only on the earlier observation.
+    f.clock.0.fetch_add(1000, Ordering::SeqCst);
+    let body = json!({"result_id":result,"tip":T0,"ancestry":"equal_t0","evidence":"ls-remote refs/heads/main = 7777"});
+    let (status, v) = integrator_post(&f, &i, &p, "observations", body).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert!(integration_processing(&f, &p, &t).await.1["last_refused_push"].is_null());
+}
+
+#[tokio::test]
+async fn a_refusal_is_ignored_for_other_ancestry_and_bounded_otherwise() {
+    let f = Fixture::new().await;
+    let (p, t, integration, i) = integrator_task(&f, "integration-refused-bounds").await;
+    heartbeat(&f, &i, &p).await;
+    let result = pinned_result(&f, &i, &p, &integration["submission_id"], T0).await;
+    // Another ancestry: the observation is still recorded, the refusal is not.
+    let body = json!({"result_id":result,"tip":"8888888888888888888888888888888888888888","ancestry":"moved",
+        "evidence":"ls-remote","push_refusal":{"reason":"no","attempts":1,"retry_after_seconds":5}});
+    let (status, v) = integrator_post(&f, &i, &p, "observations", body).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["data"]["disposition"], "target_moved");
+    let stored: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM integrator_observations WHERE result_id=? AND refusal_reason IS NULL AND refusal_retry_at IS NULL",
+    )
+    .bind(&result)
+    .fetch_one(&f.state.pool)
+    .await
+    .unwrap();
+    assert_eq!(stored, 1, "recorded without the refusal");
+    // An over-long reason is truncated and an excessive wait and count clamped, never refused.
+    let long = "é".repeat(5000);
+    let refusal = json!({"reason":long,"attempts":-4,"retry_after_seconds":99_999_999_999u64});
+    let (status, v) = observe_refused(&f, &i, &p, &result, Some(refusal)).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    f.clock.0.fetch_add(1000, Ordering::SeqCst);
+    let shown = integration_processing(&f, &p, &t).await.1["last_refused_push"].clone();
+    assert_eq!(shown["reason"].as_str().unwrap().chars().count(), 1024);
+    assert_eq!(shown["attempts"], 1);
+    assert_eq!(
+        instant(&shown["retry_not_before"]) - instant(&shown["refused_at"]),
+        86_400_000
+    );
+    // A malformed field is dropped without refusing the observation either.
+    f.clock.0.fetch_add(1000, Ordering::SeqCst);
+    let body = json!({"result_id":result,"tip":T0,"ancestry":"equal_t0","evidence":"ls-remote",
+        "push_refusal":"nonsense"});
+    let (status, v) = integrator_post(&f, &i, &p, "observations", body).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert!(integration_processing(&f, &p, &t).await.1["last_refused_push"].is_null());
+}
+
+#[tokio::test]
+async fn an_older_integrators_observation_yields_the_reason_from_its_evidence() {
+    let f = Fixture::new().await;
+    let (p, t, integration, i) = integrator_task(&f, "integration-refused-legacy").await;
+    heartbeat(&f, &i, &p).await;
+    let result = pinned_result(&f, &i, &p, &integration["submission_id"], T0).await;
+    let (status, v) = observe_refused(&f, &i, &p, &result, None).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let (_, processing, _) = integration_processing(&f, &p, &t).await;
+    let shown = &processing["last_refused_push"];
+    assert_eq!(shown["reason"], "old reason", "{shown}");
+    assert!(shown["retry_not_before"].is_null() && shown["attempts"].is_null());
+    assert!(shown["refused_at"].is_string());
+}
+
 #[tokio::test]
 async fn integration_status_is_absent_for_agent_owned_integration() {
     let f = Fixture::new().await;

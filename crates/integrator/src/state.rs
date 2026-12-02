@@ -44,6 +44,16 @@ pub struct PushRefusal {
     pub reason: String,
 }
 
+/// The wait after the `attempts`-th refusal of one push: the base wait
+/// doubles with every refusal and stops growing at an hour (or at the base
+/// itself when that is longer). The single formula behind both the wait the
+/// integrator enforces and the retry time it tells the service.
+pub fn refusal_wait_seconds(attempts: u32, base_seconds: u64) -> u64 {
+    let doublings = attempts.saturating_sub(1).min(16);
+    let cap = MAX_REFUSAL_WAIT_SECONDS.max(base_seconds);
+    base_seconds.saturating_mul(1 << doublings).min(cap)
+}
+
 /// A result granted push authority to this integrator: R, its tip T0 and
 /// the service's result id. `t0` is `None` for an entry stored in
 /// `state.json` as a bare R string; only R itself then counts as the
@@ -262,9 +272,7 @@ impl LoopState {
         now: i64,
     ) -> Option<(u64, &PushRefusal)> {
         let refusal = self.refusals.get(key)?;
-        let doublings = refusal.attempts.saturating_sub(1).min(16);
-        let cap = MAX_REFUSAL_WAIT_SECONDS.max(base_seconds);
-        let wait = base_seconds.saturating_mul(1 << doublings).min(cap);
+        let wait = refusal_wait_seconds(refusal.attempts, base_seconds);
         let waited = u64::try_from(now.saturating_sub(refusal.last_millis) / 1000).unwrap_or(0);
         let left = wait.saturating_sub(waited);
         (left > 0).then_some((left, refusal))

@@ -114,9 +114,55 @@ struct ObservationInput {
     tip: String,
     ancestry: String,
     evidence: String,
+    /// Why the remote refused the push, how often, and the wait before the
+    /// next try: `{reason, attempts, retry_after_seconds}`. Read leniently
+    /// by [`ObservationInput::refusal`]; it never refuses an observation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    push_refusal: Option<Value>,
+}
+
+/// The longest refusal reason kept, in characters.
+const MAX_REFUSAL_REASON: usize = 1024;
+/// The longest wait a refusal can report, in seconds (one day).
+const MAX_RETRY_SECONDS: f64 = 86_400.0;
+
+/// A refused push as stored: reason, attempts and the earliest retry.
+struct Refusal {
+    reason: String,
+    attempts: i64,
+    retry_at: i64,
 }
 
 impl ObservationInput {
+    /// The refusal the observation reports, bounded, or `None` when it has
+    /// none, is not an `equal_t0` observation (nothing was refused on the
+    /// observed tip) or carries no usable reason. Over-long reasons are
+    /// truncated and waits and counts clamped, never refused. The retry time
+    /// is `now` plus the wait.
+    fn refusal(&self, now: i64) -> Option<Refusal> {
+        let given = self.push_refusal.as_ref()?;
+        if self.ancestry != "equal_t0" {
+            return None;
+        }
+        let reason: String = given["reason"]
+            .as_str()?
+            .chars()
+            .take(MAX_REFUSAL_REASON)
+            .collect();
+        if reason.trim().is_empty() {
+            return None;
+        }
+        let number = |name: &str| given[name].as_f64().filter(|n| n.is_finite());
+        let attempts = number("attempts").map_or(1.0, |n| n.clamp(1.0, 1e9));
+        let seconds =
+            number("retry_after_seconds").map_or(0.0, |n| n.clamp(0.0, MAX_RETRY_SECONDS));
+        Some(Refusal {
+            reason,
+            attempts: attempts as i64,
+            retry_at: now.saturating_add((seconds * 1000.0) as i64),
+        })
+    }
+
     /// Checks every identity and bound before any state is read.
     fn validate(&self) -> Result<(), AppError> {
         bounded(&self.result_id, "result_id", 100, true)?;
@@ -195,10 +241,15 @@ async fn insert_observation(
     input: &ObservationInput,
     disposition: &str,
 ) -> Result<(), AppError> {
-    sqlx::query("INSERT INTO integrator_observations(id,result_id,tip,ancestry,disposition,evidence,observed_by,observed_at) VALUES(?,?,?,?,?,?,?,?)")
+    let refusal = input.refusal(m.now);
+    sqlx::query("INSERT INTO integrator_observations(id,result_id,tip,ancestry,disposition,evidence,observed_by,observed_at,refusal_reason,refusal_attempts,refusal_retry_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)")
         .bind(uuid::Uuid::new_v4().to_string()).bind(&input.result_id).bind(&input.tip)
         .bind(&input.ancestry).bind(disposition).bind(&input.evidence)
-        .bind(&m.actor.id).bind(m.now).execute(&mut *m.tx).await?;
+        .bind(&m.actor.id).bind(m.now)
+        .bind(refusal.as_ref().map(|r| r.reason.as_str()))
+        .bind(refusal.as_ref().map(|r| r.attempts))
+        .bind(refusal.as_ref().map(|r| r.retry_at))
+        .execute(&mut *m.tx).await?;
     Ok(())
 }
 

@@ -363,6 +363,7 @@ pub(crate) async fn integration_processing(
         None => verification_stage(&views, fresh),
     };
     let (checks, check_runs) = checks_value(&views);
+    let last_refused_push = last_refused_push(c, &id).await?;
     Ok(Some(json!({
         "kind": "integration", "stage": stage, "active": active, "holders": [],
         "submission_id": submission, "candidate_revision": candidate,
@@ -371,5 +372,43 @@ pub(crate) async fn integration_processing(
         "observed_at": observed_at.map(timestamp),
         "authority_expires_at": publishing.map(timestamp),
         "checks": checks, "check_runs": check_runs,
+        "last_refused_push": last_refused_push,
     })))
+}
+
+/// Marks where an older integrator put the remote's reason in its evidence.
+const REFUSAL_MARKER: &str = "; push refused: ";
+/// The longest refusal reason shown, in characters.
+const MAX_REASON: usize = 1024;
+
+/// Why the push of the result was last refused, from its newest observation
+/// only: `null` when that observation reports no refusal, so a later
+/// observation without one clears it. An observation from an integrator that
+/// does not report refusals still yields the reason it put in its evidence,
+/// with no retry time.
+async fn last_refused_push(c: &mut SqliteConnection, result: &str) -> Result<Value, AppError> {
+    let row = sqlx::query("SELECT id,ancestry,evidence,observed_at,refusal_reason,refusal_attempts,refusal_retry_at FROM integrator_observations WHERE result_id=? ORDER BY observed_at DESC,rowid DESC LIMIT 1")
+        .bind(result).fetch_optional(&mut *c).await?;
+    let Some(row) = row else {
+        return Ok(Value::Null);
+    };
+    let (id, observed): (String, i64) = (row.get("id"), row.get("observed_at"));
+    if let Some(reason) = row.get::<Option<String>, _>("refusal_reason") {
+        let retry = row.get::<Option<i64>, _>("refusal_retry_at");
+        return Ok(
+            json!({"reason": reason, "attempts": row.get::<Option<i64>, _>("refusal_attempts"),
+            "refused_at": timestamp(observed), "retry_not_before": retry.map(timestamp),
+            "observation_id": id}),
+        );
+    }
+    let evidence: String = row.get("evidence");
+    let legacy = (row.get::<String, _>("ancestry") == "equal_t0")
+        .then(|| evidence.split_once(REFUSAL_MARKER))
+        .flatten()
+        .map(|(_, reason)| reason.chars().take(MAX_REASON).collect::<String>())
+        .filter(|reason| !reason.trim().is_empty());
+    Ok(legacy.map_or(Value::Null, |reason| {
+        json!({"reason": reason, "attempts": null, "refused_at": timestamp(observed),
+            "retry_not_before": null, "observation_id": id})
+    }))
 }

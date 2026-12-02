@@ -3,7 +3,7 @@
 // running verification or publication animates; evidence that does not belong to the task's current status
 // never shows activity; safe check links appear only for a recognised forge and a full revision; the badges
 // follow live state without a reload; the status filter and counts are unchanged; and a refresh with unchanged
-// data changes no node in the list.
+// data changes no node in the list. The last refused push shows as text, with and without a retry time.
 //
 //   CHROME_BIN=/path/to/chrome [CHROME_ARGS="--no-sandbox"] node scripts/test_integration_status.mjs
 //
@@ -27,12 +27,13 @@ const revision = (digit) => digit.repeat(40);
 const makeTask = (id, title, workStatus, extra = {}) => ({ id, title, description: `Description of ${title}`, revision: 1, kind: 'code', lifecycle: workStatus === 'done' ? 'done' : 'open', work_status: workStatus, created_at: '2026-10-12T00:00:00Z', acceptance_criteria: ['One'], current_attempt_id: null, processing: null, ...extra });
 const counts = (extra) => ({ total: 2, passed: 0, failed: 0, running: 0, queued: 0, pending: 0, ...extra });
 const integration = (stage, active, digit, checks, extra = {}) => ({ kind: 'integration', stage, active, holders: [], submission_id: `sub-${digit}`, candidate_revision: revision('c'), result_id: `res-${digit}`, result_revision: revision(digit), result_created_at: '2026-10-13T10:00:00Z', observed_at: '2026-10-13T10:05:00Z', authority_expires_at: null, checks, check_runs: [], ...extra });
+const refusedReason = 'GH013: <img src=x onerror="window.__pwned=1"> & <b>bold</b>';
 const tasks = [
-  makeTask('t-queued', 'Queued verification', 'waiting_integration', { processing: integration('verification_queued', false, '1', counts({ queued: 2 })) }),
+  makeTask('t-queued', 'Queued verification', 'waiting_integration', { processing: integration('verification_queued', false, '1', counts({ queued: 2 }), { last_refused_push: { reason: refusedReason, attempts: 3, refused_at: '2026-10-13T10:06:00Z', retry_not_before: '2026-10-13T10:30:00Z', observation_id: 'obs-1' } }) }),
   makeTask('t-running', 'Running verification', 'waiting_integration', { processing: integration('verifying', true, '2', counts({ passed: 1, running: 1 }), { check_runs: [{ check_name: 'Coordination checks', state: 'running', run_id: 77, run_attempt: 1, conclusion: null, started_at: '2026-10-13T10:01:00Z' }, { check_name: 'Documentation checks', state: 'passed', run_id: 78, run_attempt: 1, conclusion: 'success', started_at: null }] }) }),
   makeTask('t-publishing', 'Publishing result', 'waiting_integration', { processing: integration('publishing', true, '3', counts({ passed: 2 }), { authority_expires_at: '2026-10-13T10:15:00Z' }) }),
   makeTask('t-unknown', 'Unknown verification', 'waiting_integration', { processing: integration('verification_unknown', false, '4', counts({ running: 1, passed: 1 })) }),
-  makeTask('t-failed', 'Failed checks', 'waiting_integration', { processing: integration('checks_failed', false, '5', counts({ failed: 1, passed: 1 })) }),
+  makeTask('t-failed', 'Failed checks', 'waiting_integration', { processing: integration('checks_failed', false, '5', counts({ failed: 1, passed: 1 }), { last_refused_push: { reason: 'Required status check is failing', attempts: null, refused_at: '2026-10-13T10:06:00Z', retry_not_before: null, observation_id: 'obs-5' } }) }),
   makeTask('t-awaiting', 'Awaiting integrator', 'waiting_integration'),
   makeTask('t-unlinked', 'Unlinkable revision', 'waiting_integration', { processing: integration('verifying', true, '6', counts({ running: 2 }), { result_revision: 'abc123' }) }),
   // Evidence that does not belong to the task's current status never shows activity.
@@ -194,8 +195,25 @@ async function main() {
     const detail = await evaluate("document.querySelector('.integrator-activity').textContent");
     for (const wanted of ['Integrator: Verifying', 'No agent owns or has claimed it', 'Candidate revision', 'Integration result revision', '1 of 2 passed, 1 running', 'Coordination checks · Running · run 77 attempt 1', 'Documentation checks · Passed · run 78 attempt 1 · conclusion success']) assert(detail.includes(wanted), `The integrator activity lacks "${wanted}": ${detail}`);
     assert(await evaluate(`[...document.querySelectorAll('.integrator-activity a')].some((link) => link.href === 'https://github.com/example/alpha/commit/${revision('2')}/checks')`), 'The detail lacks the result revision checks link.');
+    assert(await evaluate("!document.querySelector('.integrator-activity .refused-push')"), 'A task without a refused push shows a refusal line.');
     await evaluate("document.querySelector('#back-to-tasks').click()");
     await waitPage(`document.querySelectorAll('#tasks-list .task-row').length === ${tasks.length}`, 'task list');
+
+    // The last refused push shows as one line of text: with the attempt and the next try, or only the reason
+    // when the integrator did not report them. The reason is never interpreted as HTML.
+    const refusedLine = async (title) => {
+      await evaluate(`${row(title)}.click()`);
+      await waitPage("!document.querySelector('#task-detail-view').hidden && document.querySelector('.integrator-activity')", `the detail of ${title}`);
+      const view = await evaluate("(() => { const line = document.querySelector('.integrator-activity .refused-push'); return line && { text: line.textContent, markup: line.querySelectorAll('img, b').length, pwned: window.__pwned === 1, time: line.querySelector('time')?.dateTime || null }; })()");
+      await evaluate("document.querySelector('#back-to-tasks').click()");
+      await waitPage(`document.querySelectorAll('#tasks-list .task-row').length === ${tasks.length}`, 'task list');
+      return view;
+    };
+    const withRetry = await refusedLine('Queued verification');
+    assert(withRetry && withRetry.text.startsWith(`Push refused (attempt 3): ${refusedReason}.`) && withRetry.text.includes('Next try not before ') && withRetry.text.endsWith(', or sooner if the target moves.'), `The refused-push line with a retry time is wrong: ${JSON.stringify(withRetry)}`);
+    assert(withRetry.time === '2026-10-13T10:30:00.000Z' && withRetry.markup === 0 && !withRetry.pwned, `The retry time or escaping is wrong: ${JSON.stringify(withRetry)}`);
+    const withoutRetry = await refusedLine('Failed checks');
+    assert(withoutRetry && withoutRetry.text === 'Push refused: Required status check is failing.' && withoutRetry.time === null, `The refused-push line without a retry time is wrong: ${JSON.stringify(withoutRetry)}`);
 
     // A refresh with unchanged data touches no node.
     await evaluate("window.__records = []; window.__observer = new MutationObserver((list) => window.__records.push(...list)); window.__observer.observe(document.querySelector('#tasks-list'), { subtree: true, childList: true, attributes: true, characterData: true }); document.querySelector('#refresh-tasks').click(); document.querySelector('#tasks-auto-refresh').click()");

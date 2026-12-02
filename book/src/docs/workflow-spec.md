@@ -113,7 +113,16 @@ observation completes the task or returns it to review. The object also names
 `done`, `ready` again or superseded, a legacy agent-owned integration, and a
 task with no result for its current candidate have `processing` null; their
 existing statuses (`integrating`, `validating`, `recovery_required`) are
-unchanged. The integrator feeds the queued and running state through
+unchanged. `last_refused_push` is `{reason, attempts, refused_at,
+retry_not_before, observation_id}` when the newest observation of that same
+result reports a refused push, and null otherwise, so a later observation
+without a refusal clears it; it appears only on this object, for the current
+submission's result for its exact candidate, in the task list and the task
+details alike. For an observation from an integrator that does not report
+refusals, the reason is read from its evidence after `; push refused: `, and
+`attempts` and `retry_not_before` are null. The dashboard shows it as text:
+`Push refused (attempt N): <reason>. Next try not before <time>, or sooner if the
+target moves.` The integrator feeds the queued and running state through
 `POST …/integrator/check-progress`; completed runs and publication come from
 receipts and push authority as before.
 
@@ -143,7 +152,13 @@ ends its authority. The refusal is never silent and never a tight loop:
   `refused_push_wait_seconds` (default 120; 0 means every cycle), doubled for each
   further refusal and capped at one hour. A moved target gives a new T0 and a new
   result, which is attempted at once. A landed result forgets its refusals.
-  A subject therefore costs one hold per wait, not one per cycle.
+  A subject therefore costs one hold per wait, not one per cycle. 
+- **Visibility.** One helper computes the wait for both the backoff and the
+  observation. The observation carries `push_refusal` `{reason, attempts,
+  retry_after_seconds}` (the same wait the backoff enforces), and the task's
+  integration status shows it as `last_refused_push` with `retry_not_before`,
+  the service time plus that wait. The target moving makes the integrator try
+  sooner.
 
 A `fix_target` report with verdict `target_failing` is not an intervention while
 the service's own fix task for it can still be done by an agent: the report reads

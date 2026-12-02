@@ -340,7 +340,11 @@ defined by [PLAN.md](../PLAN.md); this document records current behavior.
   satisfy), the integrator records a bounded, credential-free reason in its
   journal and in the observation's evidence and backs off for that target tip
   and result instead of retrying every cycle. The cause in production was not
-  confirmed from push output; the first refusal after deployment records it. See
+  confirmed from push output; the first refusal after deployment records it.
+  The observation also carries the reason, attempt count and wait as
+  `push_refusal` (stored by migration `0053`), and the task's integration
+  status (`processing.last_refused_push`, list and details) and the dashboard's
+  integrator activity show the last refused push and the earliest next try. See
   the [workflow specification](workflow-spec.md) for the behaviour and the
   ruleset change the owner would have to make.
 

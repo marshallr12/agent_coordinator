@@ -690,6 +690,14 @@ reports and only a human resolves one.
   outstanding (another result is `observation_required`), and `r` is observed
   `published` only while its result holds authority (otherwise
   `authority_not_issued`). Never infer publication from a push exit code.
+  An `equal_t0` observation may add `push_refusal` `{reason, attempts,
+  retry_after_seconds}` when the remote refused the push. It is advisory and
+  never refuses an observation: it is ignored for any other ancestry, the
+  reason is truncated to 1024 characters, `retry_after_seconds` is clamped to
+  0 to 86400 and `attempts` to at least 1, and an unusable value is dropped. The
+  service stores the reason, the attempt count and the retry time (its own
+  clock plus the wait) with the observation (migration `0053`). An integrator
+  that omits the field is still accepted.
 - `POST /api/v1/projects/{project_id}/integrator/revise` with
   `{submission_id, reason_code, evidence, result_id?, moved_by_result_id?}`
   sends a candidate back to its author; only `conflict`, `check_failed` and

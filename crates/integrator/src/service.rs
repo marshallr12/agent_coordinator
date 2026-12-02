@@ -251,6 +251,17 @@ pub struct Observation<'a> {
     pub ancestry: Ancestry,
     pub evidence: &'a str,
     pub nonce: &'a str,
+    /// Why the remote refused the push and when the integrator tries again;
+    /// sent only with an `equal_t0` observation.
+    pub push_refusal: Option<&'a PushRefusalNote>,
+}
+
+/// A refused push as the observation reports it.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct PushRefusalNote {
+    pub reason: String,
+    pub attempts: u32,
+    pub retry_after_seconds: u64,
 }
 
 /// One finding to report (`POST …/integrator/reports`); the service keeps
@@ -476,8 +487,12 @@ impl Service {
         project: &str,
         observation: &Observation<'_>,
     ) -> Result<Reply<Value>> {
-        let body = json!({"result_id": observation.result_id, "tip": observation.tip,
+        let mut body = json!({"result_id": observation.result_id, "tip": observation.tip,
             "ancestry": observation.ancestry.as_str(), "evidence": observation.evidence});
+        if let (Some(refusal), Ancestry::EqualT0) = (observation.push_refusal, observation.ancestry)
+        {
+            body["push_refusal"] = json!(refusal);
+        }
         let key = body_key("observe", &body, observation.nonce);
         self.post(project, "observations", &body, &key).await
     }

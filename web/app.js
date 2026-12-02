@@ -2668,6 +2668,11 @@
     [['Result pinned', processing.result_created_at], ['Last reported by the integrator', processing.observed_at], ['Push authority ends', processing.authority_expires_at]].forEach(([label, value]) => { const node = row(label, value); if (node) add(node, timeEl(value)); });
     const summary = checkSummary(processing.checks); if (summary) { const node = row('Checks', summary); if (node) setText(node, summary.replace('Required checks: ', '')); }
     add(box, details);
+    const refused = processing.last_refused_push;
+    if (refused?.reason) {
+      const line = add(box, el('p', 'inline-alert warning refused-push', `Push refused${refused.attempts ? ` (attempt ${refused.attempts})` : ''}: ${text(refused.reason)}.`));
+      if (refused.retry_not_before) add(line, timedParts([' Next try not before ', { at: refused.retry_not_before }, ', or sooner if the target moves.']));
+    }
     if ((processing.check_runs || []).length) {
       const list = add(box, el('ul', 'integrator-checks'));
       processing.check_runs.forEach((run) => {

@@ -10,8 +10,10 @@ use crate::flake::{attempts_by_check, unfinished_runs};
 use crate::git;
 use crate::integrate::{Integrator, Job, Step};
 use crate::roster::Roster;
-use crate::service::{Ancestry, Observation, ProgressRun, Receipt, Reply, ResultRecord};
-use crate::state::LoopState;
+use crate::service::{
+    Ancestry, Observation, ProgressRun, PushRefusalNote, Receipt, Reply, ResultRecord,
+};
+use crate::state::{LoopState, refusal_wait_seconds};
 use crate::state::{Published, TipMove};
 use anyhow::{Context, Result, bail, ensure};
 use coordinator_local::git_workflow::{
@@ -168,19 +170,20 @@ impl<C: ChecksSource> Integrator<C> {
                 None
             }
         };
-        if let Some(reason) = &refusal {
-            self.note_refusal(job, result, reason);
-        }
+        let note = refusal
+            .as_deref()
+            .map(|reason| self.note_refusal(job, result, reason));
         let nonce = grant["expires_at"].as_str().unwrap_or_default().to_owned();
-        self.observe_and_close_noting(job, result, &nonce, refusal.as_deref())
+        self.observe_and_close_noting(job, result, &nonce, (refusal.as_deref(), note.as_ref()))
             .await
     }
 
     /// Remembers that the remote refused R on T0 so the next cycles wait
     /// (see [`Integrator::refused_push_wait`]), and puts the reason in the
     /// journal. A failure to save it is logged and never stops the
-    /// observation that must follow.
-    fn note_refusal(&mut self, job: &Job, result: &ResultRecord, reason: &str) {
+    /// observation that must follow. Returns what the observation reports:
+    /// the reason, the refusals so far and the wait before the next try.
+    fn note_refusal(&mut self, job: &Job, result: &ResultRecord, reason: &str) -> PushRefusalNote {
         let key = refusal_key(job, result);
         let now = chrono::Utc::now().timestamp_millis();
         let attempts = match self.state.record_refusal(&key, reason, now) {
@@ -190,15 +193,22 @@ impl<C: ChecksSource> Integrator<C> {
                     "agentc-integrator: refusal of {} not saved: {error:#}",
                     result.r
                 );
-                0
+                1
             }
         };
+        let retry_after_seconds =
+            refusal_wait_seconds(attempts, self.config.refused_push_wait_seconds);
         let line = format!(
             "push of {} refused (attempt {attempts}): {reason}",
             result.r
         );
         eprintln!("agentc-integrator: {line}");
         self.state.set_note(line);
+        PushRefusalNote {
+            reason: reason.to_owned(),
+            attempts,
+            retry_after_seconds,
+        }
     }
 
     /// The step that skips `result` while its push, refused before for the
@@ -265,7 +275,7 @@ impl<C: ChecksSource> Integrator<C> {
         result: &ResultRecord,
         nonce: &str,
     ) -> Result<Step> {
-        self.observe_and_close_noting(job, result, nonce, None)
+        self.observe_and_close_noting(job, result, nonce, (None, None))
             .await
     }
 
@@ -276,7 +286,7 @@ impl<C: ChecksSource> Integrator<C> {
         job: &Job,
         result: &ResultRecord,
         nonce: &str,
-        refusal: Option<&str>,
+        refusal: (Option<&str>, Option<&PushRefusalNote>),
     ) -> Result<Step> {
         let (tip, ancestry) = self.ancestry(job, result)?;
         let attested = self
@@ -303,10 +313,10 @@ impl<C: ChecksSource> Integrator<C> {
         job: &Job,
         result: &ResultRecord,
         (tip, ancestry): (&str, Ancestry),
-        (nonce, refusal): (&str, Option<&str>),
+        (nonce, (reason, push_refusal)): (&str, (Option<&str>, Option<&PushRefusalNote>)),
     ) -> Result<Reply<Value>> {
         let mut evidence = format!("ls-remote {} = {tip}", job.target_ref());
-        if let Some(reason) = refusal {
+        if let Some(reason) = reason {
             evidence.push_str("; push refused: ");
             evidence.push_str(reason);
         }
@@ -316,6 +326,7 @@ impl<C: ChecksSource> Integrator<C> {
             ancestry,
             evidence: &evidence,
             nonce,
+            push_refusal,
         };
         self.service.observe(&job.project, &observation).await
     }
