@@ -68,6 +68,14 @@ struct Empty {}
 fn page() -> Value {
     json!({"cursor":{"type":"string","maxLength":8192},"limit":{"type":"integer","minimum":1,"maximum":200}})
 }
+fn task_list_page() -> Value {
+    let mut query = page();
+    query["exclude_done"] = json!({"type":"boolean"});
+    for field in ["lifecycle", "origin", "kind", "work_status"] {
+        query[field] = json!({"type":"string","maxLength":255});
+    }
+    query
+}
 fn sequence_page() -> Value {
     json!({"cursor":{"type":"integer","minimum":1},"limit":{"type":"integer","minimum":1,"maximum":200}})
 }
@@ -120,9 +128,9 @@ fn build_catalog() -> Vec<Operation> {
         ),
         read(
             "coordinator_tasks_list",
-            "List project tasks and eligibility. Claim atomically before changing source; listing never reserves work.",
+            "List project tasks and eligibility. Claim atomically before changing source; listing never reserves work. Optional query filters lifecycle, origin, kind and work_status take comma-separated values; with work_status a page can be short or empty while next_cursor is set, so follow next_cursor until it is null.",
             "/api/v1/projects/{project}/tasks",
-            page(),
+            task_list_page(),
         ),
         read(
             "coordinator_task_get",

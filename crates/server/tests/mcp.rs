@@ -896,6 +896,44 @@ async fn session_registration_is_credential_bootstrap_and_binds_header_identity(
 }
 
 #[tokio::test]
+async fn tasks_list_tool_accepts_the_task_filters() {
+    let fixture = Fixture::new().await;
+    let project = fixture.project("mcp-task-filters").await;
+    let task = fixture.task(&project, "General and agent").await;
+    let listed = fixture
+        .tool(
+            &fixture.a,
+            "coordinator_tasks_list",
+            json!({"project":project,"query":{"lifecycle":"open","origin":"agent","kind":"general","work_status":"ready","exclude_done":true,"limit":5}}),
+        )
+        .await;
+    let items = listed.tool_payload()["data"]["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["id"], task["id"]);
+    let none = fixture
+        .tool(
+            &fixture.a,
+            "coordinator_tasks_list",
+            json!({"project":project,"query":{"kind":"code"}}),
+        )
+        .await;
+    assert!(
+        none.tool_payload()["data"]["items"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    fixture
+        .tool(
+            &fixture.a,
+            "coordinator_tasks_list",
+            json!({"project":project,"query":{"origin":"robot"}}),
+        )
+        .await
+        .tool_error("invalid_request");
+}
+
+#[tokio::test]
 async fn catalog_rejects_path_query_and_wrapper_injection_before_dispatch() {
     let fixture = Fixture::new().await;
     for arguments in [

@@ -643,7 +643,8 @@ struct ProjectArchiveArgs {
 
 #[derive(Subcommand)]
 enum TasksCommand {
-    List(ListArgs),
+    /// List tasks; the filters take comma-separated values and --archived lists archived tasks.
+    List(TaskListArgs),
     Create(InputArgs),
     /// Read a task, its current ownership, and recent evidence.
     Show(operator::RecordArgs),
@@ -668,6 +669,30 @@ struct ListArgs {
     /// Requested page size (1 through 200).
     #[arg(long, value_parser = clap::value_parser!(u16).range(1..=200))]
     limit: Option<u16>,
+}
+
+#[derive(Args)]
+struct TaskListArgs {
+    #[command(flatten)]
+    page: ListArgs,
+    /// Only these lifecycles: planned, open, done, canceled, superseded (comma-separated).
+    #[arg(long)]
+    lifecycle: Option<String>,
+    /// Only these work statuses: ready, blocked, in_progress, recovery_required, waiting_review, waiting_integration, integrating, validating, planned, done, canceled, superseded (comma-separated). A page may be short or empty while next_cursor is set; keep following it.
+    #[arg(long)]
+    work_status: Option<String>,
+    /// Only these origins: human, agent, service (comma-separated).
+    #[arg(long)]
+    origin: Option<String>,
+    /// Only these kinds: code, general (comma-separated).
+    #[arg(long)]
+    kind: Option<String>,
+    /// Leave out done tasks.
+    #[arg(long)]
+    exclude_done: bool,
+    /// List archived tasks (canceled tasks are always archived or deleted).
+    #[arg(long)]
+    archived: bool,
 }
 
 #[derive(Args)]
@@ -1209,12 +1234,10 @@ async fn run(cli: &Cli) -> std::result::Result<Value, Failure> {
         Command::Tasks { command } => {
             let path = format!("/api/v1/projects/{}/tasks", context.binding.project_id);
             match command {
-                TasksCommand::List(args) => finish(
-                    context
-                        .client
-                        .get_query(&path, &list_query(args), None)
-                        .await,
-                ),
+                TasksCommand::List(args) => {
+                    let (path, query) = task_list_request(&path, args);
+                    finish(context.client.get_query(&path, &query, None).await)
+                }
                 TasksCommand::Create(input) => {
                     let body = read_json(&input.input).map_err(Failure::invalid)?;
                     mutate(cli, &context, &path, body, true).await
@@ -4385,6 +4408,30 @@ fn list_query(args: &ListArgs) -> Vec<(&str, String)> {
     query
 }
 
+/// The route and query of `tasks list`: --archived selects `.../tasks/archived`.
+fn task_list_request<'a>(path: &str, args: &'a TaskListArgs) -> (String, Vec<(&'a str, String)>) {
+    let mut query = list_query(&args.page);
+    for (name, value) in [
+        ("lifecycle", &args.lifecycle),
+        ("work_status", &args.work_status),
+        ("origin", &args.origin),
+        ("kind", &args.kind),
+    ] {
+        if let Some(value) = value {
+            query.push((name, value.clone()));
+        }
+    }
+    if args.exclude_done {
+        query.push(("exclude_done", "true".into()));
+    }
+    let path = if args.archived {
+        format!("{path}/archived")
+    } else {
+        path.to_owned()
+    };
+    (path, query)
+}
+
 fn default_workstation() -> String {
     env::var("HOSTNAME")
         .or_else(|_| env::var("COMPUTERNAME"))
@@ -4418,6 +4465,62 @@ mod tests {
         ] {
             assert!(help.contains(needle), "missing {needle} in {help}");
         }
+    }
+
+    fn task_list_request_for(arguments: &[&str]) -> (String, Vec<(String, String)>) {
+        let cli = Cli::try_parse_from(
+            ["agent-coordinator", "tasks", "list"]
+                .into_iter()
+                .chain(arguments.iter().copied()),
+        )
+        .unwrap();
+        let Command::Tasks {
+            command: TasksCommand::List(args),
+        } = &cli.command
+        else {
+            panic!("tasks list");
+        };
+        let (path, query) = task_list_request("/api/v1/projects/p/tasks", args);
+        (
+            path,
+            query.into_iter().map(|(k, v)| (k.to_owned(), v)).collect(),
+        )
+    }
+
+    #[test]
+    fn tasks_list_builds_the_filtered_path_and_query() {
+        let (path, query) = task_list_request_for(&[]);
+        assert_eq!(path, "/api/v1/projects/p/tasks");
+        assert!(query.is_empty());
+        let (path, query) = task_list_request_for(&[
+            "--lifecycle",
+            "planned,open",
+            "--work-status",
+            "ready,blocked",
+            "--origin",
+            "agent",
+            "--kind",
+            "code",
+            "--exclude-done",
+            "--archived",
+            "--limit",
+            "5",
+            "--cursor",
+            "c1",
+        ]);
+        assert_eq!(path, "/api/v1/projects/p/tasks/archived");
+        assert_eq!(
+            query,
+            vec![
+                ("cursor".to_owned(), "c1".to_owned()),
+                ("limit".to_owned(), "5".to_owned()),
+                ("lifecycle".to_owned(), "planned,open".to_owned()),
+                ("work_status".to_owned(), "ready,blocked".to_owned()),
+                ("origin".to_owned(), "agent".to_owned()),
+                ("kind".to_owned(), "code".to_owned()),
+                ("exclude_done".to_owned(), "true".to_owned()),
+            ]
+        );
     }
 
     #[test]

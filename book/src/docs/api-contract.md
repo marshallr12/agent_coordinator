@@ -279,6 +279,24 @@ this edit path instead of canceling it and creating a replacement.
 when the task has no checkpoint. It is read-only, does not change the task revision, and
 lets a client sort a list without requesting each task's detail.
 
+**Task list filters.** `GET /api/v1/projects/{project_id}/tasks` and
+`GET …/tasks/archived` (archived tasks only; a canceled task is always archived or
+deleted, so `lifecycle=canceled` belongs on the archived route) accept `cursor`, `limit`
+(1–200), `exclude_done` and four optional filters whose values are comma-separated
+alternatives, ANDed across filters. `lifecycle`: `planned`, `open`, `done`, `canceled`,
+`superseded`. `origin`: `human`, `agent`, `service`. `kind`: `code`, `general`.
+`work_status`: `ready`, `blocked`, `in_progress`, `recovery_required`, `waiting_review`,
+`waiting_integration`, `integrating`, `validating`, `planned`, `done`, `canceled`,
+`superseded`. An unknown or empty value is a 400 `invalid_request`. Tasks stay in id
+order and `cursor` is the id after which to resume. `lifecycle`, `origin` and `kind` are
+database predicates, so a page holds `limit` matches and `next_cursor` is null only after
+the last one. `work_status` is computed per task, so the service scans id-ordered tasks
+(narrowed to open ones for every status other than `planned`, `done`, `canceled` and
+`superseded`) and stops after at most 1,000 scanned tasks. **A page can therefore be
+shorter than `limit`, or empty, while `next_cursor` is non-null; keep following
+`next_cursor` until it is null.** No matching task is skipped or repeated across pages.
+`coordinator_tasks_list` accepts the same filters except `archived` in its `query`.
+
 **Opened time.** Every task read (the REST task views and lists, `agent-coordinator
 tasks show --json` and the MCP task tools, which return the same task object)
 carries `opened_at`: the RFC 3339 time the task became open (claimable), or `null`

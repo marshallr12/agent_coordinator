@@ -1749,6 +1749,196 @@ async fn task_listing_can_exclude_done_tasks_before_pagination() {
     assert!(queue_tasks["data"]["next_cursor"].is_null());
 }
 
+async fn list_pages(f: &Fixture, p: &str, route: &str, query: &str) -> Vec<Value> {
+    let mut pages = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let mut path = format!("/api/v1/projects/{p}/{route}?{query}");
+        if let Some(c) = &cursor {
+            path.push_str(&format!("&cursor={c}"));
+        }
+        let (status, v) = f.call(&f.admin, "GET", &path, "", json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        let next = v["data"]["next_cursor"].as_str().map(str::to_owned);
+        pages.push(v["data"].clone());
+        assert!(pages.len() < 100, "paging does not terminate");
+        match next {
+            Some(next) => cursor = Some(next),
+            None => return pages,
+        }
+    }
+}
+fn page_ids(pages: &[Value]) -> Vec<String> {
+    pages
+        .iter()
+        .flat_map(|page| page["items"].as_array().unwrap())
+        .map(|task| task["id"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[tokio::test]
+async fn task_listing_filters_combine_and_page_exactly() {
+    let f = Fixture::new().await;
+    let p = f.project("filtered listing").await;
+    let mut ids = Vec::new();
+    // (lifecycle, origin, kind)
+    let shapes = [
+        ("planned", "agent", "code"),
+        ("planned", "agent", "general"),
+        ("planned", "human", "code"),
+        ("open", "agent", "code"),
+        ("planned", "agent", "code"),
+        ("done", "service", "general"),
+    ];
+    for (i, (lifecycle, origin, kind)) in shapes.iter().enumerate() {
+        let id = f.task(&p, &format!("shape {i}"), vec![]).await["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        sqlx::query("UPDATE tasks SET lifecycle=?,origin=?,kind=? WHERE id=?")
+            .bind(lifecycle)
+            .bind(origin)
+            .bind(kind)
+            .bind(&id)
+            .execute(&f.state.pool)
+            .await
+            .unwrap();
+        ids.push(id);
+    }
+    let mut expected = vec![ids[0].clone(), ids[4].clone()];
+    expected.sort();
+    let pages = list_pages(&f, &p, "tasks", "lifecycle=planned&origin=agent&kind=code").await;
+    assert_eq!(page_ids(&pages), expected);
+    let pages = list_pages(
+        &f,
+        &p,
+        "tasks",
+        "lifecycle=planned&origin=agent&kind=code&limit=1",
+    )
+    .await;
+    assert_eq!(page_ids(&pages), expected);
+    assert_eq!(pages.len(), 2);
+    assert!(pages[1]["next_cursor"].is_null());
+    // Comma-separated values are alternatives.
+    let pages = list_pages(&f, &p, "tasks", "lifecycle=open,done&limit=1").await;
+    let mut both = vec![ids[3].clone(), ids[5].clone()];
+    both.sort();
+    assert_eq!(page_ids(&pages), both);
+    // Nothing matches an impossible combination, with no error.
+    let pages = list_pages(&f, &p, "tasks", "lifecycle=planned&work_status=ready").await;
+    assert!(page_ids(&pages).is_empty());
+    // Unfiltered listing still returns everything.
+    assert_eq!(
+        page_ids(&list_pages(&f, &p, "tasks", "limit=2").await).len(),
+        6
+    );
+    for query in [
+        "lifecycle=bogus",
+        "lifecycle=planned,bogus",
+        "lifecycle=",
+        "origin=robot",
+        "kind=docs",
+        "work_status=sleeping",
+    ] {
+        for route in ["tasks", "tasks/archived"] {
+            let (status, v) = f
+                .call(
+                    &f.admin,
+                    "GET",
+                    &format!("/api/v1/projects/{p}/{route}?{query}"),
+                    "",
+                    json!({}),
+                )
+                .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{route}?{query}: {v}");
+        }
+    }
+    // The archived route takes the same filters: a canceled task is archived.
+    let canceled = f.task(&p, "to cancel", vec![]).await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    sqlx::query("UPDATE tasks SET lifecycle='canceled',archived_at=1 WHERE id=?")
+        .bind(&canceled)
+        .execute(&f.state.pool)
+        .await
+        .unwrap();
+    let pages = list_pages(&f, &p, "tasks/archived", "lifecycle=canceled").await;
+    assert_eq!(page_ids(&pages), vec![canceled.clone()]);
+    let pages = list_pages(&f, &p, "tasks/archived", "lifecycle=open").await;
+    assert!(page_ids(&pages).is_empty());
+    let pages = list_pages(&f, &p, "tasks", "lifecycle=canceled").await;
+    assert!(page_ids(&pages).is_empty());
+    let pages = list_pages(&f, &p, "tasks/archived", "work_status=canceled&kind=code").await;
+    assert_eq!(page_ids(&pages), vec![canceled]);
+}
+
+#[tokio::test]
+async fn sparse_work_status_filter_pages_to_the_complete_set() {
+    let f = Fixture::new().await;
+    let p = f.project("sparse status").await;
+    // Ready tasks sit at the start, middle and end; 2,100 blocked open tasks and
+    // 300 done tasks lie between them, more than one bounded scan apart.
+    sqlx::query(
+        "WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i<2399) INSERT INTO tasks(id,project_id,title,description,acceptance_json,kind,priority,lifecycle,blocked_reason,created_at,ready_since)
+         SELECT CASE WHEN i=0 THEN 'a-ready' WHEN i=1200 THEN 'm-ready' WHEN i=2399 THEN 'z-ready'
+                     ELSE 'b'||printf('%05d',i) END,
+                ?,'t','d','[\"x\"]','general',2,
+                CASE WHEN i%8=3 THEN 'done' ELSE 'open' END,
+                CASE WHEN i IN (0,1200,2399) OR i%8=3 THEN NULL ELSE 'waiting' END,1,1 FROM n",
+    )
+    .bind(&p)
+    .execute(&f.state.pool)
+    .await
+    .unwrap();
+    let expected = vec![
+        "a-ready".to_owned(),
+        "m-ready".to_owned(),
+        "z-ready".to_owned(),
+    ];
+    for limit in [1, 2, 5, 200] {
+        let pages = list_pages(&f, &p, "tasks", &format!("work_status=ready&limit={limit}")).await;
+        let found = page_ids(&pages);
+        assert_eq!(found, expected, "limit {limit}");
+        assert!(pages.last().unwrap()["next_cursor"].is_null());
+        for page in &pages {
+            assert!(page["items"].as_array().unwrap().len() <= limit);
+        }
+        if limit >= 2 {
+            // A bounded scan ends short with a cursor, and can come back empty.
+            assert!(pages.iter().any(|page| {
+                page["next_cursor"].is_string() && page["items"].as_array().unwrap().len() < limit
+            }));
+        }
+    }
+    let pages = list_pages(&f, &p, "tasks", "work_status=ready&limit=5").await;
+    assert!(pages.iter().any(|page| {
+        page["next_cursor"].is_string() && page["items"].as_array().unwrap().is_empty()
+    }));
+    // blocked and done tasks are found too, each exactly once, in id order.
+    let blocked: Vec<String> = sqlx::query_scalar(
+        "SELECT id FROM tasks WHERE project_id=? AND lifecycle='open' AND blocked_reason IS NOT NULL ORDER BY id",
+    )
+    .bind(&p)
+    .fetch_all(&f.state.pool)
+    .await
+    .unwrap();
+    let pages = list_pages(&f, &p, "tasks", "work_status=blocked&limit=200").await;
+    assert_eq!(page_ids(&pages), blocked);
+    let done: Vec<String> = sqlx::query_scalar(
+        "SELECT id FROM tasks WHERE project_id=? AND lifecycle='done' ORDER BY id",
+    )
+    .bind(&p)
+    .fetch_all(&f.state.pool)
+    .await
+    .unwrap();
+    let pages = list_pages(&f, &p, "tasks", "work_status=done&limit=200").await;
+    assert_eq!(page_ids(&pages), done);
+    // Status and column filters combine.
+    let pages = list_pages(&f, &p, "tasks", "work_status=ready,done&kind=code").await;
+    assert!(page_ids(&pages).is_empty());
+}
+
 #[tokio::test]
 async fn acceptance_changes_after_work_require_a_human_or_explicit_delegation() {
     let f = Fixture::new().await;

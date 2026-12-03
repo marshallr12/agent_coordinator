@@ -506,6 +506,22 @@ agent-coordinator tasks list --limit 50
 agent-coordinator tasks list --limit 50 --cursor opaque-cursor-from-the-response
 ```
 
+`tasks list` filters with `--lifecycle` (`planned`, `open`, `done`, `canceled`,
+`superseded`), `--origin` (`human`, `agent`, `service`), `--kind` (`code`, `general`) and
+`--work-status` (`ready`, `blocked`, `in_progress`, `recovery_required`,
+`waiting_review`, `waiting_integration`, `integrating`, `validating`, `planned`, `done`,
+`canceled`, `superseded`). Each takes comma-separated values and an unknown value is
+refused by the service with a 400. `--exclude-done` leaves out done tasks and
+`--archived` lists archived tasks through `.../tasks/archived` (use it with
+`--lifecycle canceled`). With `--work-status` a page can be short or empty while
+`next_cursor` is set; keep passing it as `--cursor` until it is null.
+
+```sh
+agent-coordinator tasks list --lifecycle planned --origin agent --kind code
+agent-coordinator tasks list --work-status ready,blocked --limit 20
+agent-coordinator tasks list --archived --lifecycle canceled
+```
+
 Human operators can archive a project, which hides it from `projects list` while
 keeping its tasks and records, and restore it later. Archiving is refused while a task is
 claimed or a review or integration is in flight; `--project` defaults to the bound project.

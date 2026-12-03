@@ -218,21 +218,80 @@ async fn active_project(c: &mut SqliteConnection, id: &str) -> Result<Project, A
 struct Page {
     cursor: Option<String>,
     limit: Option<i64>,
-    exclude_done: Option<bool>,
     /// For the project list: show only archived projects instead of only active ones.
     archived: Option<bool>,
 }
+fn page_limit(limit: Option<i64>, cursor: Option<&String>) -> Result<i64, AppError> {
+    let n = limit.unwrap_or(50);
+    if !(1..=200).contains(&n) {
+        return Err(AppError::bad_request("limit must be between 1 and 200."));
+    }
+    if cursor.is_some_and(|v| v.len() > 128) {
+        return Err(AppError::bad_request("Invalid cursor."));
+    }
+    Ok(n)
+}
 impl Page {
     fn limit(&self) -> Result<i64, AppError> {
-        let n = self.limit.unwrap_or(50);
-        if !(1..=200).contains(&n) {
-            return Err(AppError::bad_request("limit must be between 1 and 200."));
-        }
-        if self.cursor.as_ref().is_some_and(|v| v.len() > 128) {
-            return Err(AppError::bad_request("Invalid cursor."));
-        }
-        Ok(n)
+        page_limit(self.limit, self.cursor.as_ref())
     }
+}
+const TASK_LIFECYCLES: &[&str] = &["planned", "open", "done", "canceled", "superseded"];
+const TASK_ORIGINS: &[&str] = &["human", "agent", "service"];
+const TASK_KINDS: &[&str] = &["code", "general"];
+const TASK_WORK_STATUSES: &[&str] = &[
+    "ready",
+    "blocked",
+    "in_progress",
+    "recovery_required",
+    "waiting_review",
+    "waiting_integration",
+    "integrating",
+    "validating",
+    "planned",
+    "done",
+    "canceled",
+    "superseded",
+];
+/// A work_status is computed per row, so it cannot be a SQL predicate. A page
+/// scans at most this many rows before it returns, short or empty, with a cursor.
+const TASK_STATUS_SCAN_LIMIT: usize = 1000;
+const TASK_STATUS_CHUNK: usize = 200;
+/// Query of the task list routes: paging plus optional comma-separated filters.
+#[derive(Deserialize)]
+struct TaskListQuery {
+    cursor: Option<String>,
+    limit: Option<i64>,
+    exclude_done: Option<bool>,
+    lifecycle: Option<String>,
+    origin: Option<String>,
+    kind: Option<String>,
+    work_status: Option<String>,
+}
+/// One validated comma-separated filter; an unknown or empty value is a 400.
+fn filter_values(
+    name: &str,
+    raw: Option<&String>,
+    allowed: &[&str],
+) -> Result<Option<Vec<String>>, AppError> {
+    let Some(raw) = raw else { return Ok(None) };
+    let mut values: Vec<String> = Vec::new();
+    for part in raw.split(',') {
+        if !allowed.contains(&part) {
+            return Err(AppError::bad_request(&format!(
+                "Unknown {name} filter value; use a comma-separated list of: {}.",
+                allowed.join(", ")
+            )));
+        }
+        if !values.iter().any(|v| v == part) {
+            values.push(part.to_owned());
+        }
+    }
+    Ok(Some(values))
+}
+/// `,a,b,` so SQL can test membership with `instr(?, ','||column||',')`.
+fn membership(values: &Option<Vec<String>>) -> Option<String> {
+    values.as_ref().map(|v| format!(",{},", v.join(",")))
 }
 async fn projects(State(s): State<AppState>, _auth: Auth, Query(page): Query<Page>) -> Reply {
     let limit = page.limit()?;
@@ -870,59 +929,141 @@ async fn work_processing(c: &mut SqliteConnection, task: &Task) -> Result<Option
 async fn task_list(
     c: &mut SqliteConnection,
     p: &str,
-    page: &Page,
+    query: &TaskListQuery,
     now: i64,
     archived: bool,
 ) -> Result<Value, AppError> {
-    let limit = page.limit()?;
-    let exclude_done = page.exclude_done.unwrap_or(false);
-    let mut items: Vec<Task> = sqlx::query_as(task_sql!(
-        "SELECT * FROM visible WHERE (archived_at IS NOT NULL)=? AND workflow_activity_kind IS NULL AND (?=0 OR lifecycle!='done') AND (? IS NULL OR id>?) ORDER BY id LIMIT ?"
-    ))
-    .bind(now)
-    .bind(now)
-    .bind(now)
-    .bind(p)
-    .bind(archived)
-    .bind(exclude_done)
-    .bind(&page.cursor)
-    .bind(&page.cursor)
-    .bind(limit + 1)
-    .fetch_all(&mut *c)
-    .await?;
-    let more = items.len() > limit as usize;
-    items.truncate(limit as usize);
-    for item in &mut items {
-        enrich_workflow_status(c, p, item, now).await?;
+    let limit = page_limit(query.limit, query.cursor.as_ref())? as usize;
+    let exclude_done = query.exclude_done.unwrap_or(false);
+    let mut lifecycle = filter_values("lifecycle", query.lifecycle.as_ref(), TASK_LIFECYCLES)?;
+    let origin = filter_values("origin", query.origin.as_ref(), TASK_ORIGINS)?;
+    let kind = filter_values("kind", query.kind.as_ref(), TASK_KINDS)?;
+    let statuses = filter_values(
+        "work_status",
+        query.work_status.as_ref(),
+        TASK_WORK_STATUSES,
+    )?;
+    if let Some(statuses) = &statuses {
+        // Only an open task has a computed status; every other lifecycle is its own status.
+        let mut implied: Vec<String> = Vec::new();
+        for status in statuses {
+            let l = if TASK_LIFECYCLES.contains(&status.as_str()) && status != "open" {
+                status.as_str()
+            } else {
+                "open"
+            };
+            if !implied.iter().any(|v| v == l) {
+                implied.push(l.to_owned());
+            }
+        }
+        lifecycle = Some(match lifecycle {
+            Some(wanted) => wanted.into_iter().filter(|l| implied.contains(l)).collect(),
+            None => implied,
+        });
     }
-    let cursor = if more {
-        items.last().map(|v| v.id.clone())
-    } else {
-        None
-    };
-    Ok(json!({"items":items.iter().map(|t|t.value(now)).collect::<Vec<_>>(),"next_cursor":cursor}))
+    if lifecycle.as_ref().is_some_and(Vec::is_empty) {
+        return Ok(json!({"items":[],"next_cursor":null}));
+    }
+    let (lifecycle, origin, kind) = (
+        membership(&lifecycle),
+        membership(&origin),
+        membership(&kind),
+    );
+    let mut cursor = query.cursor.clone();
+    let mut items: Vec<Task> = Vec::new();
+    let mut next_cursor: Option<String> = None;
+    let mut scanned = 0_usize;
+    loop {
+        // Without a work_status the SQL filters are exact: one query decides the page.
+        let want = if statuses.is_some() {
+            TASK_STATUS_CHUNK.min(TASK_STATUS_SCAN_LIMIT - scanned)
+        } else {
+            limit + 1
+        };
+        let mut chunk: Vec<Task> = sqlx::query_as(task_sql!(
+            "SELECT * FROM visible WHERE (archived_at IS NOT NULL)=? AND workflow_activity_kind IS NULL AND (?=0 OR lifecycle!='done') AND (? IS NULL OR instr(?,','||lifecycle||',')>0) AND (? IS NULL OR instr(?,','||origin||',')>0) AND (? IS NULL OR instr(?,','||kind||',')>0) AND (? IS NULL OR id>?) ORDER BY id LIMIT ?"
+        ))
+        .bind(now)
+        .bind(now)
+        .bind(now)
+        .bind(p)
+        .bind(archived)
+        .bind(exclude_done)
+        .bind(&lifecycle)
+        .bind(&lifecycle)
+        .bind(&origin)
+        .bind(&origin)
+        .bind(&kind)
+        .bind(&kind)
+        .bind(&cursor)
+        .bind(&cursor)
+        .bind(want as i64)
+        .fetch_all(&mut *c)
+        .await?;
+        let exhausted = chunk.len() < want;
+        let Some(statuses) = &statuses else {
+            if chunk.len() > limit {
+                chunk.truncate(limit);
+                next_cursor = chunk.last().map(|v| v.id.clone());
+            }
+            items = chunk;
+            break;
+        };
+        for mut task in chunk {
+            scanned += 1;
+            cursor = Some(task.id.clone());
+            enrich_workflow_status(c, p, &mut task, now).await?;
+            if !statuses.iter().any(|s| s == task.status(now)) {
+                continue;
+            }
+            if items.len() == limit {
+                // The page is full and a further match exists: resume after the last kept task.
+                next_cursor = items.last().map(|v| v.id.clone());
+                break;
+            }
+            items.push(task);
+        }
+        if next_cursor.is_some() || exhausted {
+            break;
+        }
+        if scanned >= TASK_STATUS_SCAN_LIMIT {
+            // Bounded scan: the page may be short or empty, but nothing up to this id is left.
+            next_cursor = cursor.clone();
+            break;
+        }
+    }
+    if statuses.is_none() {
+        for item in &mut items {
+            enrich_workflow_status(c, p, item, now).await?;
+        }
+    }
+    Ok(
+        json!({"items":items.iter().map(|t|t.value(now)).collect::<Vec<_>>(),"next_cursor":next_cursor}),
+    )
 }
 async fn tasks(
     State(s): State<AppState>,
     _auth: Auth,
     Path(p): Path<String>,
-    Query(page): Query<Page>,
+    Query(query): Query<TaskListQuery>,
 ) -> Reply {
     let mut c = s.pool.acquire().await?;
     project(&mut c, &p).await?;
     Ok(response(
-        task_list(&mut c, &p, &page, s.now(), false).await?,
+        task_list(&mut c, &p, &query, s.now(), false).await?,
     ))
 }
 async fn archived_tasks(
     State(s): State<AppState>,
     _auth: Auth,
     Path(p): Path<String>,
-    Query(page): Query<Page>,
+    Query(query): Query<TaskListQuery>,
 ) -> Reply {
     let mut c = s.pool.acquire().await?;
     project(&mut c, &p).await?;
-    Ok(response(task_list(&mut c, &p, &page, s.now(), true).await?))
+    Ok(response(
+        task_list(&mut c, &p, &query, s.now(), true).await?,
+    ))
 }
 
 #[derive(Deserialize, Serialize)]
