@@ -30,6 +30,9 @@ pub struct Config {
     /// Hours a project may hold ready work without task progress before the
     /// digest counts a stall as a human-required intervention.
     pub stall_hours: i64,
+    /// Days an open non-blocking flaky report may age, with no newer flaky
+    /// report for the same check, before the service resolves it; 0 disables.
+    pub flaky_report_expiry_days: i64,
     /// UTC hours excluded from the stall clock; none by default.
     pub quiet_hours: Option<crate::attention::QuietHours>,
     /// Agent-created tasks without an admission class admitted per ISO week in
@@ -59,6 +62,7 @@ impl Default for Config {
             artifact_disk_reserve_bytes: 256 * 1024 * 1024,
             context_rerank: ContextRerankConfig::default(),
             stall_hours: crate::attention::DEFAULT_STALL_HOURS,
+            flaky_report_expiry_days: crate::integrator_reports::DEFAULT_FLAKY_REPORT_EXPIRY_DAYS,
             quiet_hours: None,
             agent_task_weekly_budget: crate::admission::DEFAULT_WEEKLY_BUDGET,
             canary_principals: Vec::new(),
@@ -85,6 +89,10 @@ impl Config {
         anyhow::ensure!(
             (1..=24 * 14).contains(&self.stall_hours),
             "stall_hours must be 1 through 336."
+        );
+        anyhow::ensure!(
+            (0..=365).contains(&self.flaky_report_expiry_days),
+            "flaky_report_expiry_days must be 0 through 365."
         );
         anyhow::ensure!(
             (0..=crate::admission::MAX_WEEKLY_BUDGET).contains(&self.agent_task_weekly_budget),

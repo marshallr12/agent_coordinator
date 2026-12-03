@@ -969,6 +969,41 @@ reports and only a human resolves one.
   `decision` `allow` (its result may be pushed; the report then shows
   `allowed: true`) or `deny`; other kinds take no decision. A resolved report
   is `report_already_resolved`.
+- Every report carries `bulk_resolvable`: true for an open report that is not a
+  `privilege_gate` and is stored with `requires_human=0`. It reads the stored
+  column, not the served `requires_human`, which is `false` for an open report
+  whose own fix task the service can still finish; such a `fix_target` report
+  is stored with `requires_human=1` and is not bulk resolvable.
+- `POST /api/v1/projects/{project_id}/integrator/reports/bulk-resolve` with
+  `{report_ids, note}` (1 to 100 distinct report IDs, a note of at most 2,000
+  bytes) is human-only (other callers get the `integrator_report_resolution`
+  gate; an integrator credential is refused by its class scope, since this is
+  not an integrator-only operation). In one mutation it resolves every named
+  report as a single resolution would (`resolution_kind` `human`, the shared
+  note, no decision) and records one `integrator.report_resolved` event per
+  report; it returns `{project_id, resolved}` with the resolved reports in
+  request order, and a replay with the same idempotency key returns the stored
+  result. It is all or nothing: if any report is unknown (another project's
+  report is unknown too), already resolved, a `privilege_gate`, or stored with
+  `requires_human=1`, the call changes nothing and is a 409
+  `reports_not_bulk_resolvable` whose `details.reports` lists each such report
+  as `{report_id, reason}` with `reason` one of `unknown`, `already_resolved`,
+  `privilege_gate` or `requires_human`. The dashboard's reports page offers a
+  checkbox on each `bulk_resolvable` report, for a human only, and one
+  "Resolve selected" button with one note dialog.
+- The service expires stale flaky reports. A sweep (hourly, and in the same
+  shape as the decision-timeout sweep: it waits for a ready service and a safe
+  clock) resolves an open `flaky` report that is stored with `requires_human=0`,
+  was recorded more than N days ago, and whose `details.check_name` has no
+  `flaky` report of any state recorded in the project within the last N days.
+  A flaky report the integrator marked as blocking (`no_result`,
+  `rerun_refused`) is stored with `requires_human=1` and is never touched. The
+  report is resolved with `resolution_kind` `automatic`, `resolved_by` the
+  principal that recorded it (the same rule the `resolution_kind` backfill
+  uses), a note saying that no newer flaky report for the check was seen in N
+  days, and an `integrator.report_expired` event. N defaults to 14 and is set
+  with `--flaky-report-expiry-days` or `COORDINATOR_FLAKY_REPORT_EXPIRY_DAYS`
+  (0 through 365); 0 disables the sweep.
 - `GET /api/v1/projects/{project_id}/next?role=integrator` returns the queue head
   as an `integrate` action (integrator credentials only).
 

@@ -303,7 +303,13 @@ defined by [PLAN.md](../PLAN.md); this document records current behavior.
   change it after an explicit confirmation with a recorded reason; a held
   integration refuses the change. A per-project integrator reports page lists
   reports (open or all, paged) and lets a human resolve one with a note, plus
-  allow or deny for a privilege gate.
+  allow or deny for a privilege gate. A human can also resolve several
+  non-blocking reports at once (`POST …/integrator/reports/bulk-resolve`,
+  all or nothing, on reports marked `bulk_resolvable`), and the service
+  resolves an open non-blocking flaky report automatically once it is older
+  than 14 days (`--flaky-report-expiry-days`, 0 disables) with no newer flaky
+  report for its check (`scripts/test_report_housekeeping.mjs` checks the
+  reports page in headless Chrome).
   Any reader can also list and show reports through the read-only
   `integrator-reports` CLI commands and the MCP tools
   `coordinator_integrator_reports_list` and `coordinator_integrator_report_get`.

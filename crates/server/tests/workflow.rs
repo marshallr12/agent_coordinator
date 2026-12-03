@@ -5515,6 +5515,266 @@ async fn humans_resolve_integrator_reports_listed_by_next() {
     );
 }
 
+/// Posts a bulk resolution of `ids` as `c` under idempotency key `key`.
+async fn bulk_resolve(
+    f: &Fixture,
+    c: &Caller,
+    p: &str,
+    key: &str,
+    ids: &[Value],
+) -> (StatusCode, Value) {
+    let path = format!("/api/v1/projects/{p}/integrator/reports/bulk-resolve");
+    let body = json!({"report_ids": ids, "note": "Triaged together."});
+    call(f.app.clone(), c, "POST", &path, key, body).await
+}
+
+/// How many events of `kind` name record `id`.
+async fn event_count(f: &Fixture, kind: &str, id: &Value) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM events WHERE kind=? AND record_id=?")
+        .bind(kind)
+        .bind(id.as_str().unwrap())
+        .fetch_one(&f.state.pool)
+        .await
+        .unwrap()
+}
+
+// A human resolves several non-blocking reports with one call: each gets
+// resolution_kind human, the note and one event, and a replay returns the
+// stored result.
+#[tokio::test]
+async fn a_human_bulk_resolves_non_blocking_reports() {
+    let f = Fixture::new().await;
+    let (p, _, _, i) = integrator_task(&f, "bulk-resolve").await;
+    let mut ids = Vec::new();
+    for key in ["f1", "f2", "f3"] {
+        let (status, v) = report(&f, &i, &p, "flaky", key, None, json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(v["data"]["bulk_resolvable"], true, "{v}");
+        ids.push(v["data"]["id"].clone());
+    }
+    let (status, first) = bulk_resolve(&f, &f.admin, &p, "bulk-key", &ids).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    let resolved = first["data"]["resolved"].as_array().unwrap();
+    assert_eq!(resolved.len(), 3, "{first}");
+    for (report, id) in resolved.iter().zip(&ids) {
+        assert_eq!(report["id"], *id);
+        assert_eq!(report["resolution_kind"], "human", "{report}");
+        assert_eq!(report["resolution_note"], "Triaged together.");
+        assert_eq!(report["resolved_by"], json!(f.admin.principal));
+        assert_eq!(report["bulk_resolvable"], false, "resolved: {report}");
+        assert_eq!(event_count(&f, "integrator.report_resolved", id).await, 1);
+        let shown = shown_report(&f, &p, id).await;
+        assert_eq!(shown["resolution_kind"], "human", "{shown}");
+    }
+    let (status, replay) = bulk_resolve(&f, &f.admin, &p, "bulk-key", &ids).await;
+    assert_eq!(status, StatusCode::OK, "{replay}");
+    assert_eq!(
+        replay["data"], first["data"],
+        "a replay returns the stored result"
+    );
+    for id in &ids {
+        assert_eq!(event_count(&f, "integrator.report_resolved", id).await, 1);
+    }
+}
+
+// A bulk call that includes anything it must not resolve changes nothing;
+// agents and the integrator are refused.
+#[tokio::test]
+async fn a_bulk_resolution_that_includes_a_refused_report_changes_nothing() {
+    let f = Fixture::new().await;
+    let (p, _, integration, i) = integrator_task(&f, "bulk-refused").await;
+    let result = pinned_result(&f, &i, &p, &integration["submission_id"], T0).await;
+    let (_, ok) = report(&f, &i, &p, "flaky", "ok", None, json!({})).await;
+    let (_, gate) = report(&f, &i, &p, "privilege_gate", "g", Some(&result), json!({})).await;
+    // A target_failing report stores requires_human=1 while its fix task is
+    // workable, which the served flag masks to false.
+    let fix = fix_report(
+        &f,
+        &i,
+        &p,
+        "fix",
+        target_details("target_failing", CHECK, T0),
+    )
+    .await;
+    assert_eq!(fix["requires_human"], false, "{fix}");
+    let stored: i64 =
+        sqlx::query_scalar("SELECT requires_human FROM integrator_reports WHERE id=?")
+            .bind(fix["id"].as_str().unwrap())
+            .fetch_one(&f.state.pool)
+            .await
+            .unwrap();
+    assert_eq!(stored, 1);
+    let listed = shown_report(&f, &p, &fix["id"]).await;
+    assert_eq!(
+        listed["bulk_resolvable"], false,
+        "stored flag decides: {listed}"
+    );
+    assert_eq!(gate["data"]["bulk_resolvable"], false);
+    let (_, done) = report(&f, &i, &p, "flaky", "done", None, json!({})).await;
+    let (status, v) = resolve(&f, &f.admin, &p, &done["data"]["id"], json!({"note":"x"})).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let other = f.project("Other", "https://example.test/other.git").await;
+    let foreign = Uuid::new_v4().to_string();
+    sqlx::query("INSERT INTO integrator_reports(id,project_id,kind,dedupe_key,details_json,requires_human,created_by,created_at) VALUES(?,?,'flaky','foreign','{}',0,?,?)")
+        .bind(&foreign).bind(&other).bind(&i.principal).bind(f.state.now())
+        .execute(&f.state.pool).await.unwrap();
+    let (foreign, unknown) = (json!(foreign), json!("no-such-report"));
+    let all = [
+        ok["data"]["id"].clone(),
+        gate["data"]["id"].clone(),
+        fix["id"].clone(),
+        done["data"]["id"].clone(),
+        foreign.clone(),
+        unknown.clone(),
+    ];
+    let before_events: i64 = sqlx::query_scalar("SELECT count(*) FROM events")
+        .fetch_one(&f.state.pool)
+        .await
+        .unwrap();
+    let (status, v) = bulk_resolve(&f, &f.admin, &p, "refused", &all).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{v}");
+    assert_eq!(v["error"]["code"], "reports_not_bulk_resolvable");
+    let refused = v["error"]["details"]["reports"].as_array().unwrap();
+    let expected = [
+        (&all[1], "privilege_gate"),
+        (&all[2], "requires_human"),
+        (&all[3], "already_resolved"),
+        (&foreign, "unknown"),
+        (&unknown, "unknown"),
+    ];
+    assert_eq!(refused.len(), expected.len(), "{v}");
+    for (entry, (id, reason)) in refused.iter().zip(expected) {
+        assert_eq!(
+            (&entry["report_id"], entry["reason"].as_str()),
+            (id, Some(reason)),
+            "{v}"
+        );
+    }
+    let after_events: i64 = sqlx::query_scalar("SELECT count(*) FROM events")
+        .fetch_one(&f.state.pool)
+        .await
+        .unwrap();
+    assert_eq!(before_events, after_events, "nothing was recorded");
+    let unchanged = shown_report(&f, &p, &all[0]).await;
+    assert_eq!(unchanged["resolved_at"], Value::Null, "{unchanged}");
+    let still_open = shown_report(&f, &p, &all[2]).await;
+    assert_eq!(still_open["resolved_at"], Value::Null, "{still_open}");
+    let (status, v) = bulk_resolve(&f, &f.a, &p, "agent", &all[..1]).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{v}");
+    assert_eq!(
+        v["error"]["details"]["gate"],
+        "integrator_report_resolution"
+    );
+    let (status, v) = bulk_resolve(&f, &i, &p, "integrator", &all[..1]).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{v}");
+    let unchanged = shown_report(&f, &p, &all[0]).await;
+    assert_eq!(unchanged["resolved_at"], Value::Null, "{unchanged}");
+    // The id list is bounded and distinct.
+    let (status, v) = bulk_resolve(&f, &f.admin, &p, "empty", &[]).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+    let twice = [all[0].clone(), all[0].clone()];
+    let (status, v) = bulk_resolve(&f, &f.admin, &p, "twice", &twice).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+    let many: Vec<Value> = (0..101).map(|n| json!(format!("r{n}"))).collect();
+    let (status, v) = bulk_resolve(&f, &f.admin, &p, "many", &many).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+}
+
+/// What the service stored about report `id`'s resolution.
+#[derive(sqlx::FromRow)]
+struct StoredResolution {
+    resolved_at: Option<i64>,
+    resolved_by: Option<String>,
+    resolution_kind: Option<String>,
+    resolution_note: Option<String>,
+}
+
+/// Reads report `id`'s resolution straight from the database, for tests that
+/// move the clock further than any session lives.
+async fn stored_report(f: &Fixture, id: &Value) -> StoredResolution {
+    sqlx::query_as("SELECT resolved_at,resolved_by,resolution_kind,resolution_note FROM integrator_reports WHERE id=?")
+        .bind(id.as_str().unwrap())
+        .fetch_one(&f.state.pool)
+        .await
+        .unwrap()
+}
+
+// The sweep resolves an old non-blocking flaky report, keeps one whose check
+// has a newer flaky report, never touches a blocking one, and does nothing
+// when the setting is 0.
+#[tokio::test]
+async fn old_non_blocking_flaky_reports_expire() {
+    use coordinator_server::integrator_reports::expire_stale_flaky_reports;
+    const DAY: i64 = 86_400_000;
+    let f = Fixture::new().await;
+    let (p, _, _, i) = integrator_task(&f, "flaky-expiry").await;
+    let flaky = |key: &'static str, details: Value| {
+        let (f, i, p) = (&f, &i, &p);
+        async move {
+            let (status, v) = report(f, i, p, "flaky", key, None, details).await;
+            assert_eq!(status, StatusCode::OK, "{v}");
+            v["data"]["id"].clone()
+        }
+    };
+    let old = flaky("old", json!({"check_name": "Old"})).await;
+    let busy = flaky("busy-1", json!({"check_name": "Busy"})).await;
+    let no_result = flaky(
+        "no-result",
+        json!({"verdict": "no_result", "blocks_subject": true, "check_name": "Old"}),
+    )
+    .await;
+    let refused = flaky(
+        "refused",
+        json!({"verdict": "rerun_refused", "blocks_subject": true, "check_name": "Refused"}),
+    )
+    .await;
+    // A second Busy report, recorded 10 days after the first (the long clock
+    // jump below would expire the integrator's session before it could post).
+    let busy_again = flaky("busy-2", json!({"check_name": "Busy"})).await;
+    sqlx::query("UPDATE integrator_reports SET created_at=created_at+? WHERE id=?")
+        .bind(10 * DAY)
+        .bind(busy_again.as_str().unwrap())
+        .execute(&f.state.pool)
+        .await
+        .unwrap();
+    let mut off = f.state.clone();
+    off.config.flaky_report_expiry_days = 0;
+    f.clock.0.fetch_add(20 * DAY, Ordering::SeqCst);
+    assert!(expire_stale_flaky_reports(&off).await.unwrap().is_empty());
+    assert_eq!(stored_report(&f, &old).await.resolved_at, None);
+    let closed = expire_stale_flaky_reports(&f.state).await.unwrap();
+    assert_eq!(closed, vec![old.as_str().unwrap().to_owned()]);
+    let shown = stored_report(&f, &old).await;
+    assert_eq!(shown.resolution_kind.as_deref(), Some("automatic"));
+    assert_eq!(shown.resolved_by.as_deref(), Some(i.principal.as_str()));
+    assert!(shown.resolution_note.unwrap().contains("14 days"));
+    assert_eq!(event_count(&f, "integrator.report_expired", &old).await, 1);
+    for id in [&busy, &busy_again, &no_result, &refused] {
+        assert_eq!(stored_report(&f, id).await.resolved_at, None, "{id}");
+    }
+    assert!(
+        expire_stale_flaky_reports(&f.state)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    // Once the newer report is itself old, both Busy reports expire; the
+    // blocking ones stay open however old.
+    f.clock.0.fetch_add(30 * DAY, Ordering::SeqCst);
+    let mut closed = expire_stale_flaky_reports(&f.state).await.unwrap();
+    closed.sort();
+    let mut expected = vec![
+        busy.as_str().unwrap().to_owned(),
+        busy_again.as_str().unwrap().to_owned(),
+    ];
+    expected.sort();
+    assert_eq!(closed, expected);
+    for id in [&no_result, &refused] {
+        assert_eq!(stored_report(&f, id).await.resolved_at, None, "{id}");
+        assert_eq!(event_count(&f, "integrator.report_expired", id).await, 0);
+    }
+}
+
 // P4 S4: report listings page newest first with a `before` cursor.
 #[tokio::test]
 async fn integrator_reports_page_newest_first() {

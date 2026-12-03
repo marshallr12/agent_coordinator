@@ -422,6 +422,8 @@ button.record-chip:focus-visible { outline: 3px solid var(--teal); outline-offse
 .report-facts dd { margin: 0; overflow-wrap: anywhere; }
 .report-card pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 26rem; overflow: auto; font-size: 12px; }
 .report-card > .button { margin-top: 12px; }
+.report-bulk { align-items: center; gap: 12px; }
+.report-select { margin-right: 4px; }
 .status-badge.report-needs-human { color: var(--pill-stop-ink); background: var(--red-soft); }
 .status-badge.report-open { color: var(--pill-active-ink); background: var(--amber-soft); }
 .status-badge.report-resolved { color: var(--pill-ready-ink); background: var(--teal-soft); }

@@ -13,7 +13,7 @@
     try { const saved = localStorage.getItem(TASK_SORT_KEY); return TASK_SORTS.includes(saved) ? saved : TASK_SORTS[0]; } catch { return TASK_SORTS[0]; }
   }
   const state = {
-    actor: null, csrfToken: null, projects: [], tasks: [], credentials: [], credentialsLoaded: false, operators: [], restoreItems: [], resources: [], resourcesLoaded: false, resourceCursor: null, resourcePagesExtended: false, sharedCursor: null, sharedFilters: null, sharedItems: [], sharedRules: undefined, sharedKey: '', sharedLoaded: false, sharedSeq: 0, reportsCursor: null, reportsQuery: '', reports: [], reportsLoaded: false, reportsProjectId: '', reportsSeq: 0, agentSessionsSeq: 0, agentSessionsProjectId: '', agentSessionsLoaded: false, agentSessionsPage: null, digestSeq: 0, digestProjectId: '', digestLoaded: false, digestData: null, autonomySeq: 0, autonomyProjectId: '', autonomyLoaded: false, autonomySummaries: new Map(),
+    actor: null, csrfToken: null, projects: [], tasks: [], credentials: [], credentialsLoaded: false, operators: [], restoreItems: [], resources: [], resourcesLoaded: false, resourceCursor: null, resourcePagesExtended: false, sharedCursor: null, sharedFilters: null, sharedItems: [], sharedRules: undefined, sharedKey: '', sharedLoaded: false, sharedSeq: 0, reportsCursor: null, reportsQuery: '', reports: [], reportsLoaded: false, reportsProjectId: '', reportsSeq: 0, reportSelection: new Set(), agentSessionsSeq: 0, agentSessionsProjectId: '', agentSessionsLoaded: false, agentSessionsPage: null, digestSeq: 0, digestProjectId: '', digestLoaded: false, digestData: null, autonomySeq: 0, autonomyProjectId: '', autonomyLoaded: false, autonomySummaries: new Map(),
     projectId: '', projectsRendered: false, selectedTaskId: '', currentView: 'overview', detail: null, detailKey: '', activityJobs: null, credentialDownloadUrl: null,
     taskPages: [], taskPageIndex: 0, taskPageSize: 25, taskView: 'queue', taskSearch: { queue: '', completed: '' }, taskFilters: { kind: 'all', origin: 'all', delivery: 'all' }, taskAutoRefresh: savedTaskAutoRefresh(), taskSort: savedTaskSort(), taskQueueLoaded: false, queueTasks: [], completedTasks: [], completedLoaded: false, completedPageIndex: 0, inflightCompleted: false, archivedProjects: [], archivedProjectsLoaded: false, archivedTasks: [], archivedLoaded: false, archivedPageIndex: 0, archivedProjectId: '', mutation: null, fetching: new Set(), inflight: { projects: false, tasks: null, detail: null, credentials: null },
     requestSeq: { projects: 0, tasks: 0, detail: 0, credentials: 0 }, attachmentTaskKey: '', attachmentRequestSeq: 0, attachmentsLoaded: false, attachmentBusy: false, pollTimer: null, lastSync: null
@@ -319,6 +319,7 @@
     if (method === 'DELETE' && /^\/api\/v1\/resources\/[^/]+$/.test(path)) return 'delete_resource';
     if (method === 'POST' && /\/projects\/[^/]+\/reservations\/[^/]+\/resolve$/.test(path)) return 'resolve_resource';
     if (method === 'POST' && /\/projects\/[^/]+\/integrator\/reports\/[^/]+\/resolve$/.test(path)) return 'resolve_integrator_report';
+    if (method === 'POST' && /\/projects\/[^/]+\/integrator\/reports\/bulk-resolve$/.test(path)) return 'bulk_resolve_integrator_reports';
     if (method === 'POST' && path === '/api/v1/projects') return 'create_project';
     if (method === 'POST' && /\/projects\/[^/]+\/tasks$/.test(path)) return 'create_task';
     if (method === 'POST' && path === '/api/v1/admin/agents') return 'issue_credential';
@@ -451,7 +452,7 @@
     document.querySelectorAll('dialog').forEach(dialog => dialog.close());
     state.mutation = null; state.actor = null; state.csrfToken = null; state.projects = []; state.projectsRendered = false; state.tasks = []; state.detail = null;
     ++state.sharedSeq; state.sharedCursor = null; state.sharedFilters = null; state.sharedItems = []; state.sharedRules = undefined; state.sharedKey = ''; state.sharedLoaded = false; clear($('shared-list')); setText($('shared-freshness'), '');
-    ++state.reportsSeq; state.reportsCursor = null; state.reports = []; state.reportsLoaded = false; state.reportsProjectId = ''; clear($('reports-list'));
+    ++state.reportsSeq; state.reportsCursor = null; state.reports = []; state.reportsLoaded = false; state.reportsProjectId = ''; state.reportSelection.clear(); clear($('reports-list'));
     ++state.agentSessionsSeq; state.agentSessionsProjectId = ''; state.agentSessionsLoaded = false; state.agentSessionsPage = null; clear($('agent-sessions-list'));
     ++state.digestSeq; state.digestProjectId = ''; state.digestLoaded = false; clear($('digest-content'));
     ++state.autonomySeq; state.autonomyProjectId = ''; state.autonomyLoaded = false; state.autonomySummaries.clear(); clear($('autonomy-content'));
@@ -565,6 +566,7 @@
     if (operation === 'delete_resource') return async () => { await loadResources(); setGlobalAlert('Resource deleted.', 'success'); };
     if (operation === 'resolve_resource') return async () => { state.projectId = context.projectId || state.projectId; state.selectedTaskId = context.taskId || state.selectedTaskId; showView('task-detail'); await loadTaskDetail(); setGlobalAlert('Resolution recorded. Review the updated job and hold evidence.', 'success'); };
     if (operation === 'resolve_integrator_report') return async () => { state.projectId = context.projectId || state.projectId; openReports(); setGlobalAlert('Report resolution recorded. Review the current reports.', 'success'); };
+    if (operation === 'bulk_resolve_integrator_reports') return async () => { state.projectId = context.projectId || state.projectId; openReports(); setGlobalAlert('Bulk report resolution recorded. Review the current reports.', 'success'); };
     if (operation === 'create_project') return async () => { await loadProjects(); setGlobalAlert('Project created.', 'success'); };
     if (operation === 'project_archive') return async () => { await loadProjects(); await loadArchivedProjects(); setGlobalAlert('Project archive change recorded.', 'success'); };
     if (operation === 'create_task') return async () => { state.projectId = context.projectId || state.projectId; await loadTasks(); setGlobalAlert('Task created.', 'success'); };
@@ -783,6 +785,12 @@
   $('reports-filters').addEventListener('submit', event => event.preventDefault());
   $('refresh-reports').addEventListener('click', () => loadReports());
   $('load-more-reports').addEventListener('click', () => loadReports(true));
+  $('reports-list').addEventListener('change', event => {
+    const box = event.target.closest?.('input[data-report-select]'); if (!box) return;
+    if (box.checked) state.reportSelection.add(box.dataset.reportSelect); else state.reportSelection.delete(box.dataset.reportSelect);
+    renderReportBulk();
+  });
+  $('resolve-selected-reports').addEventListener('click', openResolveSelectedReports);
   $('digest-button').addEventListener('click', openDigest);
   $('digest-back').addEventListener('click', () => openProjectSettings(state.projectId));
   $('refresh-digest').addEventListener('click', () => loadDigest());
@@ -3786,7 +3794,7 @@
   // screen and patches only the ones that changed; a different project starts from an empty list.
   async function loadReports(append = false) {
     const projectId = state.projectId, seq = ++state.reportsSeq;
-    if (state.reportsProjectId !== projectId) { state.reportsProjectId = projectId; state.reports = []; state.reportsLoaded = false; reconcile($('reports-list'), []); }
+    if (state.reportsProjectId !== projectId) { state.reportsProjectId = projectId; state.reportSelection.clear(); state.reports = []; state.reportsLoaded = false; reconcile($('reports-list'), []); }
     if (!append) state.reportsCursor = null;
     if (!state.reportsLoaded) { show($('load-more-reports'), false); setState($('reports-state'), 'Loading reports…', true); }
     // Another page keeps the filters its first page was loaded with, even if a filter was edited since.
@@ -3809,15 +3817,34 @@
     const human = state.actor?.kind === 'human';
     reconcile($('reports-list'), state.reports.map(report => ({ key: report.id, sig: sig(report, human), build: () => reportCard(report) })));
     state.reportsCursor = page.next_before || null; show($('load-more-reports'), Boolean(state.reportsCursor));
+    renderReportBulk();
     if (state.reports.length) { show($('reports-state'), false); return; }
     const applied = new URLSearchParams(state.reportsQuery), open = applied.get('open') === 'true'; applied.delete('open');
     if (applied.size) setState($('reports-state'), `No ${open ? 'open ' : ''}reports match these filters. Change or clear a filter to see more.`);
     else setState($('reports-state'), open ? 'No open reports. Nothing from the integrator is waiting for a person.' : 'The integrator has not recorded any reports for this project.');
   }
+  // Reports a human may resolve together: open, not a privilege gate, and not waiting for a person.
+  const bulkSelectable = report => state.actor?.kind === 'human' && report.bulk_resolvable === true;
+  // Shows the bulk toolbar only to a human when some report on the page can be selected, drops selections
+  // of reports that no longer can be, and counts the rest.
+  function renderReportBulk() {
+    const selectable = new Set(state.reports.filter(bulkSelectable).map(report => report.id));
+    [...state.reportSelection].forEach(id => { if (!selectable.has(id)) state.reportSelection.delete(id); });
+    show($('reports-bulk'), selectable.size > 0);
+    setText($('reports-selected-count'), `${state.reportSelection.size} selected`);
+  }
+  // The checkbox that selects one report for a bulk resolution.
+  function reportSelectBox(report) {
+    const label = el('label', 'checkbox-label report-select'), box = el('input');
+    box.type = 'checkbox'; box.dataset.reportSelect = report.id; box.checked = state.reportSelection.has(report.id);
+    box.setAttribute('aria-label', `Select ${reportKind(report).toLowerCase()} report ${report.id}`);
+    add(label, box); return label;
+  }
   // One report: kind, state, identities, raw details and the resolve action.
   function reportCard(report) {
     const card = el('article', 'card report-card'); card.dataset.reportId = report.id;
     const header = add(card, el('div', 'card-header'));
+    if (bulkSelectable(report)) add(header, reportSelectBox(report));
     add(header, el('h2', '', reportKind(report)));
     add(header, el('span', `status-badge report-${reportState(report)}`, reportStatus(report)));
     add(card, reportFacts(report));
@@ -3880,6 +3907,32 @@
       if (projectId === state.projectId && state.currentView === 'reports') await loadReports();
       setGlobalAlert(`${reportKind(report)} report resolved.`, 'success');
     }, 'POST', error => reportResolveFailed(projectId, error), {projectId});
+  }
+  // Opens the one note dialog for the selected reports.
+  function openResolveSelectedReports() {
+    const projectId = state.projectId, ids = state.reports.filter(report => state.reportSelection.has(report.id) && bulkSelectable(report)).map(report => report.id);
+    if (!ids.length) { setGlobalAlert('Select at least one report to resolve.'); return; }
+    const view = workflowDialog(`Resolve ${ids.length} selected ${ids.length === 1 ? 'report' : 'reports'}`, 'Record what you did about these findings. Resolving closes every selected report with this one note; it does not change any task or the target branch. Reports that need a person and privilege gates cannot be resolved this way.');
+    view.field('resolution_note', 'Resolution note').maxLength = 2000;
+    setupFieldHelp(view.form);
+    view.finish('Resolve selected', (values, dialog) => { dialog.close(); resolveSelectedReports(projectId, ids, values.get('resolution_note')); });
+  }
+  // POSTs one bulk resolution; the service refuses all of it when any report cannot be resolved this way.
+  function resolveSelectedReports(projectId, ids, note) {
+    startMutation(`${projectPath(projectId)}/integrator/reports/bulk-resolve`, {report_ids: ids, note}, 'bulk report resolution', async () => {
+      ids.forEach(id => state.reportSelection.delete(id));
+      if (projectId === state.projectId && state.currentView === 'reports') await loadReports();
+      setGlobalAlert(`${ids.length} ${ids.length === 1 ? 'report' : 'reports'} resolved.`, 'success');
+    }, 'POST', error => reportBulkFailed(projectId, error), {projectId});
+  }
+  const BULK_REFUSALS = {unknown: 'not found', already_resolved: 'already resolved', privilege_gate: 'privilege gate', requires_human: 'needs a person'};
+  // Names every report a refused bulk resolution rejected, then reloads the list: nothing was resolved.
+  function reportBulkFailed(projectId, error) {
+    if (error.uncertain) return;
+    if (error.code !== 'reports_not_bulk_resolvable') { setGlobalAlert(errorMessage(error)); return; }
+    const refused = (Array.isArray(error.details?.reports) ? error.details.reports : []).map(item => `${text(item.report_id)} (${BULK_REFUSALS[item.reason] || text(item.reason)})`);
+    setGlobalAlert(`Nothing was resolved. These reports cannot be resolved in bulk: ${refused.join(', ')}. The list now shows their current state.`);
+    if (projectId === state.projectId && state.currentView === 'reports') loadReports();
   }
   // Explains a refused resolution and reloads the list when it is stale.
   function reportResolveFailed(projectId, error) {

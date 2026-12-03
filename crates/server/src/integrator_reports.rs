@@ -9,6 +9,7 @@
 //! decision, and `allow` lets the integrator push that report's result.
 use crate::{
     auth::{Actor, Auth},
+    credential_attributes::event_class,
     error::AppError,
     integrator::require_integrator_project,
     mutation::Mutation,
@@ -26,6 +27,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::{Row, SqliteConnection, sqlite::SqliteRow};
 use std::collections::HashSet;
+
+/// Days an open non-blocking `flaky` report may age, with no newer `flaky`
+/// report for the same check, before the service closes it. `0` disables it.
+pub const DEFAULT_FLAKY_REPORT_EXPIRY_DAYS: i64 = 14;
+/// The most reports one bulk resolution names.
+const MAX_BULK_REPORTS: usize = 100;
+/// Reports closed per expiry sweep; the next sweep takes the rest.
+const EXPIRY_BATCH: i64 = 100;
+const DAY_MS: i64 = 24 * 3_600_000;
 
 type Reply = Result<Json<Value>, AppError>;
 
@@ -68,6 +78,10 @@ pub fn routes() -> Router<AppState> {
         .route(
             "/api/v1/projects/{p}/integrator/reports/{id}/resolve",
             post(resolve_report),
+        )
+        .route(
+            "/api/v1/projects/{p}/integrator/reports/bulk-resolve",
+            post(bulk_resolve_reports),
         )
 }
 
@@ -156,6 +170,9 @@ async fn require_references(
 /// flag, except for an open report in `automatic` (see
 /// [`crate::integrator_fix::automatic_report_ids`]), whose own fix task an agent
 /// can still finish. `resolution_kind` is `automatic`, `human` or null.
+/// `bulk_resolvable` is true for an open report that is neither a
+/// `privilege_gate` nor stored with `requires_human=1`: the stored column, not
+/// the served flag, which the automatic-fix masking can turn false.
 fn report_value(row: &SqliteRow, automatic: &HashSet<String>) -> Result<Value, AppError> {
     let decision: Option<String> = row.get("decision");
     let resolved_at: Option<i64> = row.get("resolved_at");
@@ -177,7 +194,16 @@ fn report_value(row: &SqliteRow, automatic: &HashSet<String>) -> Result<Value, A
         "resolution_kind": row.get::<Option<String>, _>("resolution_kind"),
         "decision": decision,
         "allowed": resolved_at.is_some() && decision.as_deref() == Some("allow"),
+        "bulk_resolvable": bulk_resolvable(row),
     }))
+}
+
+/// Whether an open report may be resolved in bulk: not a `privilege_gate`
+/// (which takes a decision) and stored with `requires_human=0`.
+fn bulk_resolvable(row: &SqliteRow) -> bool {
+    row.get::<Option<i64>, _>("resolved_at").is_none()
+        && row.get::<&str, _>("kind") != "privilege_gate"
+        && row.get::<i64, _>("requires_human") == 0
 }
 
 /// Whether a report needs a human: its kind always does, or the integrator
@@ -793,4 +819,179 @@ async fn resolve_report(
         m.finish(value, Some(&p), "integrator.report_resolved", &id)
             .await?,
     ))
+}
+
+/// Several reports resolved by one human with one note.
+#[derive(Deserialize, Serialize)]
+struct BulkResolveInput {
+    report_ids: Vec<String>,
+    note: String,
+}
+
+impl BulkResolveInput {
+    /// Checks the count, the distinctness of the ids and the note before any
+    /// state is read.
+    fn validate(&self) -> Result<(), AppError> {
+        if !(1..=MAX_BULK_REPORTS).contains(&self.report_ids.len()) {
+            return Err(AppError::bad_request(
+                "report_ids must name 1 through 100 reports.",
+            ));
+        }
+        for id in &self.report_ids {
+            bounded(id, "report_ids", 100, true)?;
+        }
+        if self.report_ids.iter().collect::<HashSet<_>>().len() != self.report_ids.len() {
+            return Err(AppError::bad_request("report_ids must be distinct."));
+        }
+        bounded(&self.note, "note", 2000, true)
+    }
+}
+
+/// Why report `id` cannot be resolved in bulk, or `None` when it can. Another
+/// project's report is as unknown as a missing one. The stored
+/// `requires_human` decides, not the served flag.
+async fn bulk_refusal(
+    c: &mut SqliteConnection,
+    p: &str,
+    id: &str,
+) -> Result<Option<&'static str>, AppError> {
+    let row = sqlx::query("SELECT * FROM integrator_reports WHERE id=? AND project_id=?")
+        .bind(id)
+        .bind(p)
+        .fetch_optional(&mut *c)
+        .await?;
+    Ok(match row {
+        None => Some("unknown"),
+        Some(row) if row.get::<Option<i64>, _>("resolved_at").is_some() => Some("already_resolved"),
+        Some(row) if row.get::<&str, _>("kind") == "privilege_gate" => Some("privilege_gate"),
+        Some(row) if row.get::<i64, _>("requires_human") == 1 => Some("requires_human"),
+        Some(_) => None,
+    })
+}
+
+/// `POST …/integrator/reports/bulk-resolve`: a human closes several
+/// non-blocking reports with one note. All or nothing: one report that is
+/// unknown, resolved, a `privilege_gate` or stored with `requires_human=1`
+/// refuses the call (`reports_not_bulk_resolvable`, naming each such id) and
+/// changes nothing. Each report resolves as a single resolution would
+/// (`resolution_kind` `human`) and records its own event.
+async fn bulk_resolve_reports(
+    State(s): State<AppState>,
+    auth: Auth,
+    Path(p): Path<String>,
+    headers: HeaderMap,
+    body: Result<Json<BulkResolveInput>, JsonRejection>,
+) -> Reply {
+    let input = payload(body)?;
+    input.validate()?;
+    let op = format!("POST /api/v1/projects/{p}/integrator/reports/bulk-resolve");
+    let mut m = Mutation::begin(&s, &auth, &headers, &op, &input).await?;
+    if let Some(v) = m.replay.take() {
+        return Ok(response(v));
+    }
+    require_human(&m.actor)?;
+    require_project(&mut m.tx, &p).await?;
+    let mut refused = Vec::new();
+    for id in &input.report_ids {
+        if let Some(reason) = bulk_refusal(&mut m.tx, &p, id).await? {
+            refused.push(json!({"report_id": id, "reason": reason}));
+        }
+    }
+    if !refused.is_empty() {
+        return Err(AppError::conflict(
+            "reports_not_bulk_resolvable",
+            "Some of these reports cannot be resolved in bulk. Nothing was changed.",
+        )
+        .with_details(json!({"reports": refused})));
+    }
+    let single = ResolveInput {
+        note: input.note.clone(),
+        decision: None,
+    };
+    let mut resolved = Vec::with_capacity(input.report_ids.len());
+    let last = input.report_ids.len() - 1;
+    for (n, id) in input.report_ids.iter().enumerate() {
+        resolved.push(report_value(
+            &mark_resolved(&mut m, id, &single).await?,
+            &HashSet::new(),
+        )?);
+        if n < last {
+            sqlx::query("INSERT INTO events(project_id,actor_id,kind,record_id,data_json,created_at,credential_class) VALUES(?,?,'integrator.report_resolved',?,'{}',?,?)")
+                .bind(&p).bind(&m.actor.id).bind(id).bind(m.now).bind(event_class(&m.actor))
+                .execute(&mut *m.tx).await?;
+        }
+    }
+    let value = json!({"project_id": p, "resolved": resolved});
+    Ok(response(
+        m.finish(
+            value,
+            Some(&p),
+            "integrator.report_resolved",
+            &input.report_ids[last],
+        )
+        .await?,
+    ))
+}
+
+/// Closes the open `flaky` reports that went stale: stored with
+/// `requires_human=0`, recorded more than `flaky_report_expiry_days` ago, with
+/// no `flaky` report (of any state) for the same `details.check_name` recorded
+/// in the project within that time. A report the integrator marked as blocking
+/// (`no_result`, `rerun_refused`) stores `requires_human=1` and is never
+/// touched. Each is resolved `automatic` as its recorder (the backfill rule of
+/// `resolution_kind`) with an age note and an `integrator.report_expired`
+/// event. Does nothing when the setting is 0. Returns the ids closed.
+pub async fn expire_stale_flaky_reports(state: &AppState) -> anyhow::Result<Vec<String>> {
+    let days = state.config.flaky_report_expiry_days;
+    if days <= 0 {
+        return Ok(Vec::new());
+    }
+    let mut tx = state.pool.begin_with("BEGIN IMMEDIATE").await?;
+    let clock = state.sample_clock(&mut tx).await?;
+    if clock.incident_detected || clock.incident_active {
+        tx.commit().await?;
+        anyhow::bail!("clock_reconciliation_required: report expiry waits for a safe clock");
+    }
+    let ready: bool = sqlx::query_scalar(
+        "SELECT coordination_state='ready' FROM service_state WHERE singleton=1",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    if !ready {
+        tx.commit().await?;
+        return Ok(Vec::new());
+    }
+    let now = clock.now;
+    let cutoff = now.saturating_sub(days.saturating_mul(DAY_MS));
+    let stale = sqlx::query(
+        "SELECT r.id,r.project_id,r.created_by FROM integrator_reports r \
+         WHERE r.kind='flaky' AND r.resolved_at IS NULL AND r.requires_human=0 \
+         AND r.created_at<? AND NOT EXISTS(SELECT 1 FROM integrator_reports n \
+         WHERE n.project_id=r.project_id AND n.kind='flaky' AND n.created_at>=? \
+         AND json_extract(n.details_json,'$.check_name') \
+         IS json_extract(r.details_json,'$.check_name')) \
+         ORDER BY r.created_at,r.id LIMIT ?",
+    )
+    .bind(cutoff)
+    .bind(cutoff)
+    .bind(EXPIRY_BATCH)
+    .fetch_all(&mut *tx)
+    .await?;
+    let note =
+        format!("Resolved automatically: no newer flaky report for this check in {days} days.");
+    let mut closed = Vec::new();
+    for row in stale {
+        let id: String = row.get("id");
+        let project: String = row.get("project_id");
+        let recorder: String = row.get("created_by");
+        sqlx::query("UPDATE integrator_reports SET resolved_at=?,resolved_by=?,resolution_note=?,resolution_kind='automatic' WHERE id=?")
+            .bind(now).bind(&recorder).bind(&note).bind(&id)
+            .execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO events(project_id,actor_id,kind,record_id,data_json,created_at) VALUES(?,?,'integrator.report_expired',?,'{}',?)")
+            .bind(&project).bind(&recorder).bind(&id).bind(now)
+            .execute(&mut *tx).await?;
+        closed.push(id);
+    }
+    tx.commit().await?;
+    Ok(closed)
 }

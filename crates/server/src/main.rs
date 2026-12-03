@@ -47,6 +47,9 @@ struct Options {
     /// Hours of ready work without task progress before the digest counts a stall.
     #[arg(long, env = "COORDINATOR_STALL_HOURS", default_value_t = coordinator_server::attention::DEFAULT_STALL_HOURS, global = true)]
     stall_hours: i64,
+    /// Days before an open non-blocking flaky report with no newer flaky report for its check is resolved; 0 disables.
+    #[arg(long, env = "COORDINATOR_FLAKY_REPORT_EXPIRY_DAYS", default_value_t = coordinator_server::integrator_reports::DEFAULT_FLAKY_REPORT_EXPIRY_DAYS, global = true)]
+    flaky_report_expiry_days: i64,
     /// UTC hours excluded from the stall clock, as START-END (for example 22-07).
     #[arg(long, env = "COORDINATOR_QUIET_HOURS", global = true)]
     quiet_hours: Option<coordinator_server::attention::QuietHours>,
@@ -248,6 +251,7 @@ async fn main() -> anyhow::Result<()> {
         artifact_disk_reserve_bytes: options.artifact_disk_reserve_bytes,
         context_rerank: context_rerank_config(&options.command),
         stall_hours: options.stall_hours,
+        flaky_report_expiry_days: options.flaky_report_expiry_days,
         quiet_hours: options.quiet_hours,
         agent_task_weekly_budget: options.agent_task_weekly_budget,
         canary_principals: options.canary_principals,
@@ -338,6 +342,7 @@ async fn main() -> anyhow::Result<()> {
             tracing::info!(listen = %state.config.listen, "Agent Coordinator service started");
             tokio::spawn(sweep_decision_timeouts(state.clone()));
             tokio::spawn(sweep_scheduled_openings(state.clone()));
+            tokio::spawn(sweep_stale_flaky_reports(state.clone()));
             axum::serve(listener, router(state).into_make_service())
                 .with_graceful_shutdown(shutdown())
                 .await?;
@@ -399,6 +404,21 @@ async fn sweep_decision_timeouts(state: AppState) {
             }
             Ok(_) => {}
             Err(error) => tracing::warn!(%error, "Decision timeout sweep failed"),
+        }
+    }
+}
+
+/// Resolves open non-blocking flaky reports that aged out, every hour.
+async fn sweep_stale_flaky_reports(state: AppState) {
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(3600));
+    loop {
+        tick.tick().await;
+        match coordinator_server::integrator_reports::expire_stale_flaky_reports(&state).await {
+            Ok(closed) if !closed.is_empty() => {
+                tracing::info!(count = closed.len(), "Stale flaky reports resolved");
+            }
+            Ok(_) => {}
+            Err(error) => tracing::warn!(%error, "Flaky report expiry sweep failed"),
         }
     }
 }

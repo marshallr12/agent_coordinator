@@ -137,9 +137,11 @@ fn integrator_operation(operation: &str) -> bool {
         && !report_resolution(operation)
 }
 
-/// True for `POST …/integrator/reports/{id}/resolve`, which only a human may call.
+/// True for `POST …/integrator/reports/{id}/resolve` and `POST
+/// …/integrator/reports/bulk-resolve`, which only a human may call.
 fn report_resolution(operation: &str) -> bool {
-    operation.contains("/integrator/reports/") && operation.ends_with("/resolve")
+    (operation.contains("/integrator/reports/") && operation.ends_with("/resolve"))
+        || operation.ends_with("/integrator/reports/bulk-resolve")
 }
 
 /// True when the caller holds an integrator credential.
@@ -205,6 +207,33 @@ mod tests {
         assert!(!integrator_operation(
             "POST /api/v1/projects/p/integrator/reports/r1/resolve"
         ));
+    }
+
+    #[test]
+    fn bulk_resolve_is_not_an_integrator_only_operation() {
+        let operation = "POST /api/v1/projects/p/integrator/reports/bulk-resolve";
+        assert!(!integrator_operation(operation));
+        let human = Actor {
+            id: "h".into(),
+            name: "human".into(),
+            kind: "human".into(),
+            role: "admin".into(),
+            credential_id: None,
+            session_id: None,
+            credential_attributes: None,
+        };
+        assert!(require_class_scope(&human, operation).is_ok());
+        let integrator = Actor {
+            credential_attributes: Some(CredentialAttributes {
+                class: CredentialClass::Integrator,
+                access: CredentialAccess::Write,
+            }),
+            ..human
+        };
+        assert!(require_class_scope(&integrator, operation).is_err());
+        assert!(
+            require_class_scope(&integrator, "POST /api/v1/projects/p/integrator/reports").is_ok()
+        );
     }
 
     #[test]
