@@ -63,6 +63,15 @@ pub struct ImportItem {
     pub source_line: usize,
     pub evidence: String,
     pub prior_record_revision: Option<i64>,
+    /// Task kind (`code` or `general`) from a `coordinator-task` block.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// Task description from a `coordinator-task` block.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    /// Acceptance criteria from a `coordinator-task` block.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub acceptance_criteria: Vec<String>,
 }
 
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]

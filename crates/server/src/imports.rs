@@ -176,6 +176,141 @@ fn clean_title(value: &str) -> String {
         .to_owned()
 }
 
+const MAX_DESCRIPTION_BYTES: usize = 32768;
+const MAX_CRITERIA: usize = 100;
+const MAX_CRITERION_BYTES: usize = 2048;
+const DETAIL_FENCE: &str = "```coordinator-task";
+
+/// Optional task details carried by a `coordinator-task` block after a checklist item.
+#[derive(Default)]
+struct DetailBlock {
+    kind: Option<String>,
+    description: String,
+    criteria: Vec<String>,
+}
+
+fn is_detail_fence(line: &str) -> bool {
+    line.trim() == DETAIL_FENCE
+}
+
+/// A line such as `kind: code` or `acceptance:`: a lowercase word, a colon, then a space or the end.
+fn detail_key(trimmed: &str) -> Option<(&str, &str)> {
+    let (key, rest) = trimmed.split_once(':')?;
+    let is_key = !key.is_empty() && key.bytes().all(|b| b.is_ascii_lowercase() || b == b'_');
+    (is_key && (rest.is_empty() || rest.starts_with(char::is_whitespace)))
+        .then_some((key, rest.trim()))
+}
+
+/// Parses the block opened at `lines[start]`. Returns the details (or the reason the block is
+/// malformed) and the index of the first line after the block.
+fn parse_detail_block(lines: &[&str], start: usize) -> (Result<DetailBlock, String>, usize) {
+    let indent = lines[start].len() - lines[start].trim_start().len();
+    let Some(length) = lines[start + 1..]
+        .iter()
+        .position(|line| line.trim() == "```")
+    else {
+        return (
+            Err("the block is never closed with ```".into()),
+            lines.len(),
+        );
+    };
+    let body = &lines[start + 1..start + 1 + length];
+    (parse_detail_body(body, indent), start + length + 2)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum DetailSection {
+    None,
+    Kind,
+    Description,
+    Acceptance,
+}
+
+fn parse_detail_body(body: &[&str], indent: usize) -> Result<DetailBlock, String> {
+    let mut detail = DetailBlock::default();
+    let mut section = DetailSection::None;
+    let mut seen_kind = false;
+    let mut seen_description = false;
+    let mut seen_acceptance = false;
+    let mut description: Vec<String> = Vec::new();
+    for line in body {
+        let trimmed = line.trim();
+        if let Some((key, rest)) = detail_key(trimmed) {
+            match key {
+                "kind" => {
+                    if std::mem::replace(&mut seen_kind, true) {
+                        return Err("`kind:` appears twice".into());
+                    }
+                    if !matches!(rest, "code" | "general") {
+                        return Err("kind must be code or general".into());
+                    }
+                    detail.kind = Some(rest.to_owned());
+                    section = DetailSection::Kind;
+                }
+                "description" => {
+                    if std::mem::replace(&mut seen_description, true) {
+                        return Err("`description:` appears twice".into());
+                    }
+                    description.push(rest.to_owned());
+                    section = DetailSection::Description;
+                }
+                "acceptance" => {
+                    if std::mem::replace(&mut seen_acceptance, true) {
+                        return Err("`acceptance:` appears twice".into());
+                    }
+                    if !rest.is_empty() {
+                        return Err("`acceptance:` must be followed by `- criterion` lines".into());
+                    }
+                    section = DetailSection::Acceptance;
+                }
+                other => {
+                    return Err(format!(
+                        "unknown key `{other}:` (use kind, description or acceptance)"
+                    ));
+                }
+            }
+            continue;
+        }
+        match section {
+            DetailSection::Description => {
+                let strip = line.len() - line.trim_start().len();
+                description.push(line[strip.min(indent)..].trim_end().to_owned());
+            }
+            _ if trimmed.is_empty() => {}
+            DetailSection::Acceptance => {
+                let Some(criterion) = trimmed.strip_prefix("- ") else {
+                    return Err("acceptance lines must start with `- `".into());
+                };
+                detail.criteria.push(criterion.trim().to_owned());
+            }
+            _ => {
+                return Err(
+                    "text must follow a `kind:`, `description:` or `acceptance:` key".into(),
+                );
+            }
+        }
+    }
+    detail.description = description.join("\n").trim().to_owned();
+    if detail.description.len() > MAX_DESCRIPTION_BYTES {
+        return Err(format!(
+            "the description exceeds {MAX_DESCRIPTION_BYTES} bytes"
+        ));
+    }
+    if seen_acceptance && (detail.criteria.is_empty() || detail.criteria.len() > MAX_CRITERIA) {
+        return Err(format!("provide 1–{MAX_CRITERIA} acceptance criteria"));
+    }
+    if detail
+        .criteria
+        .iter()
+        .any(|criterion| criterion.is_empty() || criterion.len() > MAX_CRITERION_BYTES)
+    {
+        return Err(format!(
+            "each acceptance criterion must contain 1–{MAX_CRITERION_BYTES} bytes"
+        ));
+    }
+    Ok(detail)
+}
+
 struct ParsedImport {
     items: Vec<ImportItem>,
     conflicts: Vec<ImportConflict>,
@@ -226,7 +361,12 @@ fn parse_chunks(
         }
         let mut headings: Vec<String> = Vec::new();
         let mut pending_anchor = None;
-        for (index, line) in markdown.lines().enumerate() {
+        let lines: Vec<&str> = markdown.lines().collect();
+        let mut next = 0;
+        while next < lines.len() {
+            let index = next;
+            let line = lines[index];
+            next += 1;
             let trimmed = line.trim();
             if let Some(anchor) = explicit_anchor(trimmed) {
                 pending_anchor = Some(anchor);
@@ -243,6 +383,16 @@ fn parse_chunks(
             let Some((closed, raw_title)) = checklist(line) else {
                 continue;
             };
+            let mut detail = DetailBlock::default();
+            let mut detail_error = None;
+            if lines.get(next).is_some_and(|line| is_detail_fence(line)) {
+                let (parsed, after) = parse_detail_block(&lines, next);
+                next = after;
+                match parsed {
+                    Ok(block) => detail = block,
+                    Err(reason) => detail_error = Some(reason),
+                }
+            }
             let title = clean_title(raw_title);
             if title.is_empty() || title.len() > 300 {
                 conflicts.push(ImportConflict {
@@ -259,6 +409,20 @@ fn parse_chunks(
             } else {
                 headings.join(" / ")
             };
+            if let Some(reason) = detail_error {
+                pending_anchor = None;
+                conflicts.push(ImportConflict {
+                    code: "invalid_checklist_item".into(),
+                    source_path: path.clone(),
+                    section_identity: section,
+                    message: format!(
+                        "The coordinator-task block after line {} is malformed: {reason}.",
+                        index + 1
+                    ),
+                    blocking: true,
+                });
+                continue;
+            }
             let anchor = explicit_anchor(raw_title)
                 .or_else(|| pending_anchor.take())
                 .unwrap_or_else(|| normalize_identity_text(&title));
@@ -291,6 +455,9 @@ fn parse_chunks(
                     String::new()
                 },
                 prior_record_revision: None,
+                kind: detail.kind,
+                description: detail.description,
+                acceptance_criteria: detail.criteria,
             });
         }
     }
@@ -339,6 +506,9 @@ fn parse_chunks(
             source_line: 0,
             evidence: mapping.evidence.clone(),
             prior_record_revision: None,
+            kind: None,
+            description: String::new(),
+            acceptance_criteria: Vec::new(),
         });
     }
     if items.len() > MAX_ITEMS {
@@ -616,7 +786,7 @@ async fn apply(
             }
             if let Some(task_id) = task_id.as_deref() {
                 let task = sqlx::query(
-                    "SELECT t.revision,t.lifecycle,t.title,t.current_attempt_id, \
+                    "SELECT t.revision,t.lifecycle,t.title,t.description,t.kind,t.acceptance_json,t.current_attempt_id, \
                      NOT EXISTS(SELECT 1 FROM attempts a WHERE a.task_id=t.id) AS no_attempt_history, \
                      NOT EXISTS(SELECT 1 FROM workflow_subjects ws WHERE ws.task_id=t.id) AS no_workflow \
                      FROM tasks t WHERE t.project_id=? AND t.id=?",
@@ -643,14 +813,39 @@ async fn apply(
                     } else {
                         "planned"
                     };
+                    let kind = item
+                        .kind
+                        .clone()
+                        .unwrap_or_else(|| task.get::<String, _>("kind"));
+                    let criteria = if item.acceptance_criteria.is_empty() {
+                        task.get::<String, _>("acceptance_json")
+                    } else {
+                        serde_json::to_string(&item.acceptance_criteria)?
+                    };
+                    let current_description: String = task.get("description");
+                    let description = if item.description.is_empty()
+                        || current_description
+                            .split_once("\n\n")
+                            .is_some_and(|(_, text)| text == item.description)
+                    {
+                        current_description
+                    } else {
+                        task_description(&preview.source, item)
+                    };
                     if task.get::<String, _>("title") != item.title
                         || task.get::<String, _>("lifecycle") != lifecycle
+                        || task.get::<String, _>("kind") != kind
+                        || task.get::<String, _>("acceptance_json") != criteria
+                        || task.get::<String, _>("description") != description
                     {
                         sqlx::query(
-                            "UPDATE tasks SET title=?,lifecycle=?,opened_at=CASE WHEN ?='planned' THEN NULL ELSE opened_at END,revision=revision+1 WHERE id=?",
+                            "UPDATE tasks SET title=?,lifecycle=?,kind=?,acceptance_json=?,description=?,opened_at=CASE WHEN ?='planned' THEN NULL ELSE opened_at END,revision=revision+1 WHERE id=?",
                         )
                         .bind(&item.title)
                         .bind(lifecycle)
+                        .bind(&kind)
+                        .bind(&criteria)
+                        .bind(&description)
                         .bind(lifecycle)
                         .bind(task_id)
                         .execute(&mut *mutation.tx)
@@ -709,21 +904,18 @@ async fn apply(
                 } else {
                     "planned"
                 };
-                let description = format!(
-                    "Imported from {} at {} ({}; branch {}; environment {}).\n\n{}",
-                    item.source_path,
-                    preview.source.git_revision,
-                    preview.source.observed_at,
-                    preview.source.branch,
-                    preview.source.environment,
-                    item.evidence
-                );
-                let acceptance = serde_json::to_string(&vec![format!(
-                    "Imported checklist item remains traceable to {} / {}.",
-                    item.source_path, item.section_identity
-                )])?;
-                sqlx::query("INSERT INTO tasks(id,project_id,title,description,acceptance_json,kind,priority,lifecycle,created_at,ready_since,opened_at) VALUES(?,?,?,?,?,'general',2,?,?,?,?)")
-                    .bind(&task_id).bind(&project).bind(&item.title).bind(description).bind(acceptance).bind(lifecycle).bind(mutation.now).bind(mutation.now).bind((lifecycle == "open").then_some(mutation.now)).execute(&mut *mutation.tx).await?;
+                let description = task_description(&preview.source, item);
+                let acceptance = if item.acceptance_criteria.is_empty() {
+                    serde_json::to_string(&vec![format!(
+                        "Imported checklist item remains traceable to {} / {}.",
+                        item.source_path, item.section_identity
+                    )])?
+                } else {
+                    serde_json::to_string(&item.acceptance_criteria)?
+                };
+                let kind = item.kind.as_deref().unwrap_or("general");
+                sqlx::query("INSERT INTO tasks(id,project_id,title,description,acceptance_json,kind,priority,lifecycle,created_at,ready_since,opened_at) VALUES(?,?,?,?,?,?,2,?,?,?,?)")
+                    .bind(&task_id).bind(&project).bind(&item.title).bind(description).bind(acceptance).bind(kind).bind(lifecycle).bind(mutation.now).bind(mutation.now).bind((lifecycle == "open").then_some(mutation.now)).execute(&mut *mutation.tx).await?;
                 sqlx::query("UPDATE tasks SET origin=? WHERE id=?")
                     .bind(crate::admission::Origin::of_principal(&mutation.actor.kind).as_str())
                     .bind(&task_id)
@@ -771,6 +963,23 @@ async fn apply(
             .finish(value, Some(&project), "import.applied", &preview.id)
             .await?,
     ))
+}
+
+/// The provenance line followed by the item's description (or, without one, its closure evidence).
+fn task_description(source: &ImportSource, item: &ImportItem) -> String {
+    format!(
+        "Imported from {} at {} ({}; branch {}; environment {}).\n\n{}",
+        item.source_path,
+        source.git_revision,
+        source.observed_at,
+        source.branch,
+        source.environment,
+        if item.description.is_empty() {
+            &item.evidence
+        } else {
+            &item.description
+        }
+    )
 }
 
 fn closure_provenance(

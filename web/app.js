@@ -3252,6 +3252,14 @@
       add(card, el('h3', '', item.title));
       add(card, el('p', 'muted', `${item.record_kind} · ${item.disposition} · ${item.source_path} / ${item.section_identity}`));
       if (item.evidence) add(card, el('p', '', item.evidence));
+      if (item.kind) add(card, el('p', 'import-kind', `Task kind: ${item.kind}`));
+      if (item.description) { const description = el('p', 'import-description', item.description); description.style.whiteSpace = 'pre-wrap'; add(card, description); }
+      if ((item.acceptance_criteria || []).length) {
+        add(card, el('p', 'muted', 'Acceptance criteria'));
+        const criteria = el('ul', 'import-criteria');
+        for (const criterion of item.acceptance_criteria) add(criteria, el('li', '', criterion));
+        add(card, criteria);
+      }
       add(view.form, card);
     }
     if (!(preview.items || []).length) add(view.form, el('p', 'muted', 'No records were proposed.'));

@@ -629,3 +629,300 @@ async fn export_pages_are_byte_bounded_without_truncating_records() {
     assert_eq!(page["data"]["page_complete"], false);
     assert_eq!(page["data"]["omissions"], json!([]));
 }
+
+fn item_task(
+    f: &Fixture,
+    project: &str,
+    identity: &str,
+) -> impl std::future::Future<Output = sqlx::sqlite::SqliteRow> {
+    let query = sqlx::query("SELECT t.id,t.kind,t.description,t.acceptance_json,t.title,t.priority,t.revision FROM import_records ir JOIN tasks t ON t.id=ir.task_id WHERE ir.project_id=? AND ir.stable_identity=?")
+        .bind(project.to_owned())
+        .bind(identity.to_owned());
+    let pool = f.state.pool.clone();
+    async move { query.fetch_one(&pool).await.unwrap() }
+}
+
+#[tokio::test]
+async fn detail_block_sets_kind_description_and_criteria_and_reimport_updates_untouched_task() {
+    let f = Fixture::new().await;
+    let project = f.project("detail-block").await;
+    let markdown = "# Work\n- [ ] Detailed item\n  ```coordinator-task\n  kind: code\n  description: First line.\n  - not a criterion here\n\n  Second paragraph with <b>html</b>.\n  acceptance:\n  - First criterion\n  - Second criterion\n  ```\n- [ ] Plain item\n    - [ ] Indented separate item\n";
+    let preview = f
+        .preview(
+            &project,
+            f.source("detail"),
+            json!([{"path":"TASKS.md","markdown":markdown}]),
+            json!([]),
+        )
+        .await;
+    assert!(
+        preview["conflicts"].as_array().unwrap().is_empty(),
+        "{preview}"
+    );
+    let items = preview["items"].as_array().unwrap();
+    assert_eq!(items.len(), 3);
+    assert_eq!(items[0]["title"], "Detailed item");
+    assert_eq!(items[0]["kind"], "code");
+    assert_eq!(
+        items[0]["description"],
+        "First line.\n- not a criterion here\n\nSecond paragraph with <b>html</b>."
+    );
+    assert_eq!(
+        items[0]["acceptance_criteria"],
+        json!(["First criterion", "Second criterion"])
+    );
+    for plain in &items[1..] {
+        assert!(plain.get("kind").is_none() && plain.get("description").is_none());
+        assert!(plain.get("acceptance_criteria").is_none());
+    }
+    assert_eq!(items[2]["title"], "Indented separate item");
+    assert_eq!(
+        f.apply(&project, &preview, &Uuid::new_v4().to_string())
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let detailed = item_task(&f, &project, items[0]["stable_identity"].as_str().unwrap()).await;
+    assert_eq!(detailed.get::<String, _>("kind"), "code");
+    let description = detailed.get::<String, _>("description");
+    assert!(
+        description.starts_with("Imported from TASKS.md at "),
+        "{description}"
+    );
+    assert!(description.ends_with(
+        "\n\nFirst line.\n- not a criterion here\n\nSecond paragraph with <b>html</b>."
+    ));
+    assert_eq!(
+        serde_json::from_str::<Value>(&detailed.get::<String, _>("acceptance_json")).unwrap(),
+        json!(["First criterion", "Second criterion"])
+    );
+    let plain = item_task(&f, &project, items[1]["stable_identity"].as_str().unwrap()).await;
+    assert_eq!(plain.get::<String, _>("kind"), "general");
+    assert_eq!(plain.get::<i64, _>("priority"), 2);
+    assert_eq!(
+        serde_json::from_str::<Value>(&plain.get::<String, _>("acceptance_json")).unwrap(),
+        json!(["Imported checklist item remains traceable to TASKS.md / Work."])
+    );
+
+    // Reimport with changed details updates the untouched task.
+    let changed = markdown
+        .replace("kind: code", "kind: general")
+        .replace("First criterion", "Changed criterion")
+        .replace("First line.", "Changed line.");
+    let again = f
+        .preview(
+            &project,
+            f.source("detail"),
+            json!([{"path":"TASKS.md","markdown":changed}]),
+            json!([]),
+        )
+        .await;
+    assert!(again["conflicts"].as_array().unwrap().is_empty(), "{again}");
+    assert_eq!(
+        f.apply(&project, &again, &Uuid::new_v4().to_string())
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let updated = item_task(&f, &project, items[0]["stable_identity"].as_str().unwrap()).await;
+    assert_eq!(updated.get::<String, _>("kind"), "general");
+    assert!(
+        updated
+            .get::<String, _>("description")
+            .contains("Changed line.")
+    );
+    assert!(
+        updated
+            .get::<String, _>("acceptance_json")
+            .contains("Changed criterion")
+    );
+    assert!(updated.get::<i64, _>("revision") > detailed.get::<i64, _>("revision"));
+    // An unchanged reimport does not bump the task revision.
+    let same = f
+        .preview(
+            &project,
+            f.source("detail"),
+            json!([{"path":"TASKS.md","markdown":changed}]),
+            json!([]),
+        )
+        .await;
+    assert_eq!(
+        f.apply(&project, &same, &Uuid::new_v4().to_string())
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let unchanged = item_task(&f, &project, items[0]["stable_identity"].as_str().unwrap()).await;
+    assert_eq!(
+        unchanged.get::<i64, _>("revision"),
+        updated.get::<i64, _>("revision")
+    );
+    // An item without a block leaves details untouched.
+    let bare = changed.replace(
+        &changed
+            [changed.find("  ```coordinator-task").unwrap()..changed.find("- [ ] Plain").unwrap()],
+        "",
+    );
+    let bare = f
+        .preview(
+            &project,
+            f.source("detail"),
+            json!([{"path":"TASKS.md","markdown":bare}]),
+            json!([]),
+        )
+        .await;
+    assert_eq!(
+        f.apply(&project, &bare, &Uuid::new_v4().to_string())
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let kept = item_task(&f, &project, items[0]["stable_identity"].as_str().unwrap()).await;
+    assert_eq!(
+        kept.get::<i64, _>("revision"),
+        updated.get::<i64, _>("revision")
+    );
+    assert_eq!(kept.get::<String, _>("kind"), "general");
+
+    // A service edit makes the task newer: the details are preserved and reported.
+    let task_id = kept.get::<String, _>("id");
+    sqlx::query("UPDATE tasks SET description='Edited in service',revision=revision+1 WHERE id=?")
+        .bind(&task_id)
+        .execute(&f.state.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO events(project_id,actor_id,kind,record_id,data_json,created_at) VALUES(?,?,'test.service_edit',?,'{}',?)")
+        .bind(&project).bind(&f.principal).bind(&task_id).bind(f.state.now()).execute(&f.state.pool).await.unwrap();
+    let newer = changed.replace("Changed line.", "Source moved on.");
+    let newer = f
+        .preview(
+            &project,
+            f.source("detail"),
+            json!([{"path":"TASKS.md","markdown":newer}]),
+            json!([]),
+        )
+        .await;
+    assert!(
+        newer["conflicts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["code"] == "newer_service_state")
+    );
+    assert_eq!(
+        f.apply(&project, &newer, &Uuid::new_v4().to_string())
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let preserved = item_task(&f, &project, items[0]["stable_identity"].as_str().unwrap()).await;
+    assert_eq!(
+        preserved.get::<String, _>("description"),
+        "Edited in service"
+    );
+}
+
+#[tokio::test]
+async fn malformed_or_oversized_detail_blocks_block_apply() {
+    let f = Fixture::new().await;
+    let project = f.project("bad-blocks").await;
+    let long_criterion = "x".repeat(2049);
+    let many = (0..101).map(|n| format!("- c{n}\n")).collect::<String>();
+    let big = "y".repeat(32769);
+    let cases = [
+        "- [ ] Item\n```coordinator-task\nkind: code\n".to_owned(),
+        "- [ ] Item\n```coordinator-task\npriority: 1\n```\n".to_owned(),
+        "- [ ] Item\n```coordinator-task\nkind: urgent\n```\n".to_owned(),
+        "- [ ] Item\n```coordinator-task\nkind: code\nkind: code\n```\n".to_owned(),
+        "- [ ] Item\n```coordinator-task\nacceptance:\n```\n".to_owned(),
+        "- [ ] Item\n```coordinator-task\nacceptance:\nnot a bullet\n```\n".to_owned(),
+        format!("- [ ] Item\n```coordinator-task\nacceptance:\n- {long_criterion}\n```\n"),
+        format!("- [ ] Item\n```coordinator-task\nacceptance:\n{many}```\n"),
+        format!("- [ ] Item\n```coordinator-task\ndescription: {big}\n```\n"),
+    ];
+    for markdown in cases {
+        let preview = f
+            .preview(
+                &project,
+                f.source("bad"),
+                json!([{"path":"TASKS.md","markdown":markdown}]),
+                json!([]),
+            )
+            .await;
+        let conflicts = preview["conflicts"].as_array().unwrap();
+        assert!(
+            conflicts
+                .iter()
+                .any(|c| c["code"] == "invalid_checklist_item" && c["blocking"] == true),
+            "{markdown:.80}: {preview}"
+        );
+        assert_eq!(
+            f.apply(&project, &preview, &Uuid::new_v4().to_string())
+                .await
+                .0,
+            StatusCode::CONFLICT
+        );
+    }
+}
+
+#[tokio::test]
+async fn block_lines_are_never_headings_anchors_or_items_and_old_previews_load() {
+    let f = Fixture::new().await;
+    let project = f.project("block-lines").await;
+    let markdown = "# Top\n- [ ] One\n```coordinator-task\ndescription: # Not a heading\n- [ ] not an item <!-- coordinator-id: nope -->\n```\n- [ ] Two\n";
+    let preview = f
+        .preview(
+            &project,
+            f.source("lines"),
+            json!([{"path":"TASKS.md","markdown":markdown}]),
+            json!([]),
+        )
+        .await;
+    assert!(
+        preview["conflicts"].as_array().unwrap().is_empty(),
+        "{preview}"
+    );
+    let items = preview["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert!(items.iter().all(|item| item["section_identity"] == "Top"));
+    assert_eq!(
+        items[0]["description"],
+        "# Not a heading\n- [ ] not an item <!-- coordinator-id: nope -->"
+    );
+    // A preview stored before the change has no new fields and still loads and applies.
+    let legacy: Vec<Value> = items
+        .iter()
+        .map(|item| {
+            let mut item = item.clone();
+            for key in ["kind", "description", "acceptance_criteria"] {
+                item.as_object_mut().unwrap().remove(key);
+            }
+            item
+        })
+        .collect();
+    sqlx::query("UPDATE import_previews SET items_json=? WHERE id=?")
+        .bind(serde_json::to_string(&legacy).unwrap())
+        .bind(preview["id"].as_str().unwrap())
+        .execute(&f.state.pool)
+        .await
+        .unwrap();
+    let (status, loaded) = f
+        .call(
+            "GET",
+            &format!(
+                "/api/v1/projects/{project}/imports/{}",
+                preview["id"].as_str().unwrap()
+            ),
+            json!({}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{loaded}");
+    assert_eq!(
+        f.apply(&project, &preview, &Uuid::new_v4().to_string())
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let task = item_task(&f, &project, items[0]["stable_identity"].as_str().unwrap()).await;
+    assert_eq!(task.get::<String, _>("kind"), "general");
+}

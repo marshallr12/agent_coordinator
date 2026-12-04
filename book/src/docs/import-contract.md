@@ -45,6 +45,59 @@ create a ready or done task. Explicit historical mappings create searchable
 project knowledge with `closed`, `rejected`, or `superseded` disposition; they do
 not create tasks or execution authority.
 
+### Task details
+
+A checklist item can carry a kind, a description and acceptance criteria in an
+optional detail block placed on the line right after it. The block is a fence
+opened by `` ```coordinator-task `` (at any indent) and closed by a line
+containing only `` ``` ``:
+
+````markdown
+- [ ] Add the export button <!-- coordinator-id: export-button -->
+  ```coordinator-task
+  kind: code
+  description: Add an Export button to the shared view.
+    The button downloads the generated Markdown snapshot.
+  acceptance:
+  - The button is visible to operators.
+  - The download contains the generated-export marker.
+  ```
+- [ ] An item without a block imports exactly as before
+````
+
+Only keyed lines count inside the block. A line made of a lowercase word, a
+colon and a space or the end of the line is a key; anything else is text of the
+key above it.
+
+- `kind: code` or `kind: general`.
+- `description:` followed by free text, which runs to the next key or the
+  closing fence. Blank lines and the fence's indent are not part of the value.
+- `acceptance:` followed by `- criterion` lines.
+
+Every key is optional and may appear once. Block lines are never read as
+headings, anchors, links or checklist items. A fence that does not directly
+follow a checklist item is ignored like any other fence, and indented
+checkboxes stay separate items. A file without blocks yields the same items,
+identities and digests as before. Block bytes count toward the 200 KiB source
+limit.
+
+A malformed block (unclosed fence, unknown key, repeated key, a kind other than
+`code` or `general`, text outside a key, or an acceptance line that is not a
+`- ` bullet) or one beyond the task bounds (description up to 32768 bytes, 1–100
+acceptance criteria of up to 2048 bytes) is a blocking `invalid_checklist_item`
+conflict, and apply is refused. The preview items carry `kind`, `description` and
+`acceptance_criteria` only when the block supplied them; previews stored before
+this field existed still load and apply.
+
+Apply creates the task with the item's kind (default `general`) and criteria
+(default: the traceability criterion). Its description is the provenance line
+followed by the item's description; without one it is unchanged. Reimport
+updates these fields only under the usual condition below: the task is still at
+the revision the import left it, is `planned` or `done`, and has no attempt or
+workflow history. An item without a block leaves them untouched, and a task
+that does not meet the condition is preserved and reported as
+`newer_service_state`. An unchanged reimport does not create a task revision.
+
 The response is an immutable preview with `id`, `digest`,
 `project_event_revision`, normalized items, conflicts, unresolved Markdown links,
 source provenance, and application time. It also captures each matching import
@@ -123,5 +176,5 @@ later merge/branch context, and unresolved memory links. The source repositories
 were read only; no checkout, hook, or source file was changed.
 
 The parser intentionally supports headings, bullet checkboxes, explicit stable
-anchors, and explicit historical mappings rather than general Markdown semantics.
+anchors, `coordinator-task` detail blocks, and explicit historical mappings rather than general Markdown semantics.
 Source archives that need richer interpretation must provide reviewed mappings.
