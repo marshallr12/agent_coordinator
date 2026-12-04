@@ -14,9 +14,9 @@ use axum::{
     routing::{get, post},
 };
 use coordinator_core::{
-    DecisionAnswerInput, DecisionInput, DecisionReopenInput, DecisionTaskInput, KnowledgeEditInput,
-    KnowledgeFeedbackInput, KnowledgeInput, KnowledgeProvenance, KnowledgeScope,
-    SubmissionLessonInput, timestamp,
+    DecisionAnswerInput, DecisionInput, DecisionReconfirmInput, DecisionReopenInput,
+    DecisionTaskInput, KnowledgeEditInput, KnowledgeFeedbackInput, KnowledgeInput,
+    KnowledgeProvenance, KnowledgeScope, SubmissionLessonInput, timestamp,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -59,6 +59,10 @@ pub fn routes() -> Router<AppState> {
         .route(
             "/api/v1/projects/{project}/decisions/{id}/reopen",
             post(reopen_decision),
+        )
+        .route(
+            "/api/v1/projects/{project}/decisions/{id}/reconfirm",
+            post(reconfirm_decision),
         )
 }
 
@@ -944,8 +948,15 @@ async fn create_decision(
     let id = Uuid::new_v4().to_string();
     sqlx::query("INSERT INTO decisions(id,project_id,question,options_json,rationale,required_actor,created_by,created_at,recommendation,reversible) VALUES(?,?,?,?,?,?,?,?,?,?)")
         .bind(&id).bind(&project).bind(&input.question).bind(serde_json::to_string(&input.options)?).bind(&input.rationale).bind(&input.required_actor).bind(&m.actor.id).bind(m.now).bind(&input.recommendation).bind(input.reversible).execute(&mut *m.tx).await?;
-    sqlx::query("INSERT INTO decision_cycles(decision_id,generation,policy_revision,environment,conditions,expires_at,rationale,opened_by,created_at) VALUES(?,1,?,?,?,?,?,?,?)")
-        .bind(&id).bind(input.policy_revision).bind(&input.environment).bind(&input.conditions).bind(input.expires_at).bind(&input.rationale).bind(&m.actor.id).bind(m.now).execute(&mut *m.tx).await?;
+    let cycle = DecisionCycleRow {
+        generation: 1,
+        policy_revision: input.policy_revision,
+        environment: &input.environment,
+        conditions: &input.conditions,
+        expires_at: input.expires_at,
+        rationale: &input.rationale,
+    };
+    insert_decision_cycle(&mut m.tx, &id, &cycle, &m.actor.id, m.now).await?;
     insert_decision_tasks(&mut m.tx, &id, 1, &project, &input.affected_tasks).await?;
     let value = decision_value(&mut m.tx, &project, &id, m.now, true).await?;
     Ok(response(
@@ -978,6 +989,53 @@ async fn repair_decision_task_revisions(
                 .bind(&task.task_id).bind(task.task_revision).execute(&mut *m.tx).await?;
         }
     }
+    Ok(())
+}
+
+/// One generation's question cycle, as inserted by open, reopen and reconfirm.
+struct DecisionCycleRow<'a> {
+    generation: i64,
+    policy_revision: i64,
+    environment: &'a str,
+    conditions: &'a str,
+    expires_at: Option<i64>,
+    rationale: &'a str,
+}
+
+async fn insert_decision_cycle(
+    c: &mut SqliteConnection,
+    id: &str,
+    cycle: &DecisionCycleRow<'_>,
+    opened_by: &str,
+    now: i64,
+) -> Result<(), AppError> {
+    sqlx::query("INSERT INTO decision_cycles(decision_id,generation,policy_revision,environment,conditions,expires_at,rationale,opened_by,created_at) VALUES(?,?,?,?,?,?,?,?,?)")
+        .bind(id).bind(cycle.generation).bind(cycle.policy_revision).bind(cycle.environment).bind(cycle.conditions).bind(cycle.expires_at).bind(cycle.rationale).bind(opened_by).bind(now).execute(&mut *c).await?;
+    Ok(())
+}
+
+/// One generation's answer, as inserted by an answer or a reconfirmation.
+struct DecisionAnswerRow<'a> {
+    generation: i64,
+    disposition: &'a str,
+    answer: &'a str,
+    rationale: &'a str,
+    conditions_confirmed: bool,
+    relay: Option<&'a coordinator_core::DecisionRelayInput>,
+    relay_authority: Option<&'a (String, i64)>,
+}
+
+async fn insert_decision_answer(
+    c: &mut SqliteConnection,
+    id: &str,
+    row: &DecisionAnswerRow<'_>,
+    actor: &Actor,
+    now: i64,
+) -> Result<(), AppError> {
+    let relay = row.relay;
+    sqlx::query("INSERT INTO decision_answers(decision_id,generation,disposition,answer,rationale,actor_id,actor_session_id,conditions_confirmed,created_at,relayed,relay_prompt,relay_response,relay_authorized_by,relay_policy_revision) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+        .bind(id).bind(row.generation).bind(row.disposition).bind(row.answer).bind(row.rationale).bind(&actor.id).bind(&actor.session_id).bind(row.conditions_confirmed).bind(now)
+        .bind(relay.is_some()).bind(relay.map(|r| &r.prompt)).bind(relay.map(|r| &r.response)).bind(row.relay_authority.map(|(principal, _)| principal)).bind(row.relay_authority.map(|(_, revision)| revision)).execute(&mut *c).await?;
     Ok(())
 }
 
@@ -1146,8 +1204,9 @@ pub(crate) async fn decision_value(
     } else {
         "pending"
     };
+    let reconfirmable = reconfirm_plan(c, project, id, now).await.is_ok();
     let answer_value=answer.map(|a|json!({"disposition":a.get::<String,_>("disposition"),"answer":a.get::<String,_>("answer"),"rationale":a.get::<String,_>("rationale"),"conditions_confirmed":a.get::<bool,_>("conditions_confirmed"),"actor_id":a.get::<String,_>("actor_id"),"actor_session_id":a.get::<Option<String>,_>("actor_session_id"),"relayed":a.get::<bool,_>("relayed"),"timed_out":a.get::<bool,_>("timed_out"),"relay":relay_value(&a),"created_at":timestamp(a.get("created_at"))}));
-    let mut value = json!({"id":id,"project_id":project,"question":row.get::<String,_>("question"),"options":serde_json::from_str::<Value>(&row.get::<String,_>("options_json"))?,"rationale":row.get::<String,_>("rationale"),"required_actor":row.get::<String,_>("required_actor"),"generation":generation,"status":status,"work_allowed":status=="allowed","policy_revision":cycle.get::<i64,_>("policy_revision"),"environment":cycle.get::<String,_>("environment"),"conditions":cycle.get::<String,_>("conditions"),"expires_at":expires.map(timestamp),"recommendation":row.get::<Option<String>,_>("recommendation"),"reversible":row.get::<bool,_>("reversible"),"affected_tasks":tasks.iter().map(|r|json!({"task_id":r.get::<String,_>("task_id"),"task_revision":r.get::<i64,_>("task_revision"),"current_revision":r.get::<i64,_>("current_revision")})).collect::<Vec<_>>(),"answer":answer_value,"created_by":row.get::<String,_>("created_by"),"created_at":timestamp(row.get("created_at"))});
+    let mut value = json!({"id":id,"project_id":project,"question":row.get::<String,_>("question"),"options":serde_json::from_str::<Value>(&row.get::<String,_>("options_json"))?,"rationale":row.get::<String,_>("rationale"),"required_actor":row.get::<String,_>("required_actor"),"generation":generation,"status":status,"work_allowed":status=="allowed","reconfirmable":reconfirmable,"policy_revision":cycle.get::<i64,_>("policy_revision"),"environment":cycle.get::<String,_>("environment"),"conditions":cycle.get::<String,_>("conditions"),"expires_at":expires.map(timestamp),"recommendation":row.get::<Option<String>,_>("recommendation"),"reversible":row.get::<bool,_>("reversible"),"affected_tasks":tasks.iter().map(|r|json!({"task_id":r.get::<String,_>("task_id"),"task_revision":r.get::<i64,_>("task_revision"),"current_revision":r.get::<i64,_>("current_revision")})).collect::<Vec<_>>(),"answer":answer_value,"created_by":row.get::<String,_>("created_by"),"created_at":timestamp(row.get("created_at"))});
     if history {
         let cycles=sqlx::query("SELECT c.*,a.disposition,a.answer,a.rationale AS answer_rationale,a.conditions_confirmed,a.actor_id,a.actor_session_id,a.relayed,a.relay_prompt,a.relay_response,a.relay_authorized_by,a.relay_policy_revision,a.created_at AS answered_at FROM decision_cycles c LEFT JOIN decision_answers a ON a.decision_id=c.decision_id AND a.generation=c.generation WHERE c.decision_id=? ORDER BY c.generation DESC LIMIT 200").bind(id).fetch_all(&mut *c).await?;
         value["history"] = json!(
@@ -1249,9 +1308,16 @@ async fn answer_decision(
         return Ok(response(value));
     }
     let relay = input.relay.as_ref();
-    sqlx::query("INSERT INTO decision_answers(decision_id,generation,disposition,answer,rationale,actor_id,actor_session_id,conditions_confirmed,created_at,relayed,relay_prompt,relay_response,relay_authorized_by,relay_policy_revision) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
-        .bind(&id).bind(generation).bind(&input.disposition).bind(&input.answer).bind(&input.rationale).bind(&m.actor.id).bind(&m.actor.session_id).bind(input.conditions_confirmed).bind(m.now)
-        .bind(relay.is_some()).bind(relay.map(|r| &r.prompt)).bind(relay.map(|r| &r.response)).bind(relay_authority.as_ref().map(|(principal, _)| principal)).bind(relay_authority.as_ref().map(|(_, revision)| revision)).execute(&mut *m.tx).await?;
+    let record = DecisionAnswerRow {
+        generation,
+        disposition: &input.disposition,
+        answer: &input.answer,
+        rationale: &input.rationale,
+        conditions_confirmed: input.conditions_confirmed,
+        relay,
+        relay_authority: relay_authority.as_ref(),
+    };
+    insert_decision_answer(&mut m.tx, &id, &record, &m.actor, m.now).await?;
     let value = decision_value(&mut m.tx, &project, &id, m.now, true).await?;
     Ok(response(
         m.finish(value, Some(&project), "decision.answered", &id)
@@ -1367,8 +1433,15 @@ async fn reopen_decision(
     .await?;
     repair_decision_task_revisions(&mut m, &project, &input.affected_tasks).await?;
     let next = generation + 1;
-    sqlx::query("INSERT INTO decision_cycles(decision_id,generation,policy_revision,environment,conditions,expires_at,rationale,opened_by,created_at) VALUES(?,?,?,?,?,?,?,?,?)")
-        .bind(&id).bind(next).bind(input.policy_revision).bind(&input.environment).bind(&input.conditions).bind(input.expires_at).bind(&input.rationale).bind(&m.actor.id).bind(m.now).execute(&mut *m.tx).await?;
+    let cycle = DecisionCycleRow {
+        generation: next,
+        policy_revision: input.policy_revision,
+        environment: &input.environment,
+        conditions: &input.conditions,
+        expires_at: input.expires_at,
+        rationale: &input.rationale,
+    };
+    insert_decision_cycle(&mut m.tx, &id, &cycle, &m.actor.id, m.now).await?;
     insert_decision_tasks(&mut m.tx, &id, next, &project, &input.affected_tasks).await?;
     sqlx::query("UPDATE decisions SET current_generation=? WHERE id=?")
         .bind(next)
@@ -1378,6 +1451,179 @@ async fn reopen_decision(
     let value = decision_value(&mut m.tx, &project, &id, m.now, true).await?;
     Ok(response(
         m.finish(value, Some(&project), "decision.reopened", &id)
+            .await?,
+    ))
+}
+
+/// Everything a reconfirmation copies forward, read in one place so the route
+/// and the `reconfirmable` view field accept exactly the same decisions.
+struct ReconfirmPlan {
+    generation: i64,
+    policy_revision: i64,
+    environment: String,
+    conditions: String,
+    expires_at: Option<i64>,
+    disposition: String,
+    answer: String,
+    tasks: Vec<DecisionTaskInput>,
+}
+
+/// The decision's current generation, or why it cannot be re-confirmed. This
+/// gates on the pins (task revisions and project policy revision), not on the
+/// displayed status: a priority edit blocks the task while the decision still
+/// reads allowed. It does not look at the caller; the route adds the human gate.
+async fn reconfirm_plan(
+    c: &mut SqliteConnection,
+    project: &str,
+    id: &str,
+    now: i64,
+) -> Result<ReconfirmPlan, AppError> {
+    let (generation, required_actor) = sqlx::query_as::<_, (i64, String)>(
+        "SELECT current_generation,required_actor FROM decisions WHERE project_id=? AND id=?",
+    )
+    .bind(project)
+    .bind(id)
+    .fetch_optional(&mut *c)
+    .await?
+    .ok_or_else(AppError::not_found)?;
+    if required_actor == "agent" {
+        return Err(AppError::forbidden(
+            "This decision is answered by an agent, so a human cannot re-confirm it. Reopen it instead.",
+        ));
+    }
+    let cycle = sqlx::query("SELECT policy_revision,environment,conditions,expires_at FROM decision_cycles WHERE decision_id=? AND generation=?")
+        .bind(id).bind(generation).fetch_one(&mut *c).await?;
+    if cycle
+        .get::<Option<i64>, _>("expires_at")
+        .is_some_and(|v| v <= now)
+    {
+        return Err(AppError::conflict(
+            "decision_expired",
+            "Reopen the expired decision against current task and policy revisions.",
+        ));
+    }
+    let answer = sqlx::query_as::<_, (String, String)>(
+        "SELECT disposition,answer FROM decision_answers WHERE decision_id=? AND generation=?",
+    )
+    .bind(id)
+    .bind(generation)
+    .fetch_optional(&mut *c)
+    .await?
+    .ok_or_else(|| {
+        AppError::conflict(
+            "decision_unanswered",
+            "This generation has no answer to re-confirm. Answer it instead.",
+        )
+    })?;
+    let rows = sqlx::query_as::<_, (String, i64, i64)>("SELECT dt.task_id,dt.task_revision,t.revision FROM decision_affected_tasks dt JOIN tasks t ON t.project_id=dt.project_id AND t.id=dt.task_id WHERE dt.decision_id=? AND dt.generation=? ORDER BY dt.task_id")
+        .bind(id).bind(generation).fetch_all(&mut *c).await?;
+    let current_policy = require_project(c, project).await?;
+    let cycle_policy = cycle.get::<i64, _>("policy_revision");
+    if cycle_policy == current_policy && rows.iter().all(|(_, pinned, current)| pinned == current) {
+        return Err(AppError::conflict(
+            "decision_scope_current",
+            "The answer already covers the current task and policy revisions; there is nothing to re-confirm.",
+        ));
+    }
+    let tasks = rows
+        .into_iter()
+        .map(|(task_id, _, task_revision)| DecisionTaskInput {
+            task_id,
+            task_revision,
+        })
+        .collect::<Vec<_>>();
+    validate_decision_scope(c, project, current_policy, &tasks).await?;
+    Ok(ReconfirmPlan {
+        generation,
+        policy_revision: current_policy,
+        environment: cycle.get("environment"),
+        conditions: cycle.get("conditions"),
+        expires_at: cycle.get("expires_at"),
+        disposition: answer.0,
+        answer: answer.1,
+        tasks,
+    })
+}
+
+/// Open the next generation at the current revisions and copy the previous
+/// answer onto it, with the human caller as the actor. Human only.
+async fn reconfirm_decision(
+    State(state): State<AppState>,
+    auth: Auth,
+    Path((project, id)): Path<(String, String)>,
+    headers: HeaderMap,
+    body: Result<Json<DecisionReconfirmInput>, JsonRejection>,
+) -> Reply {
+    let input = payload(body)?;
+    bounded(&input.rationale, "rationale", 8192, true)?;
+    let mut m = Mutation::begin(
+        &state,
+        &auth,
+        &headers,
+        &format!("POST /api/v1/projects/{project}/decisions/{id}/reconfirm"),
+        &input,
+    )
+    .await?;
+    if m.actor.kind != "human" {
+        return Err(AppError::human_gate(
+            "decision_reconfirm",
+            "Only a human may re-confirm a decision with its previous answer.",
+        ));
+    }
+    if let Some(value) = m.replay {
+        return Ok(response(value));
+    }
+    let current = sqlx::query_scalar::<_, i64>(
+        "SELECT current_generation FROM decisions WHERE project_id=? AND id=?",
+    )
+    .bind(&project)
+    .bind(&id)
+    .fetch_optional(&mut *m.tx)
+    .await?
+    .ok_or_else(AppError::not_found)?;
+    if current != input.expected_generation {
+        return Err(AppError::conflict(
+            "generation_conflict",
+            "Read the current decision generation before re-confirming.",
+        ));
+    }
+    let plan = reconfirm_plan(&mut m.tx, &project, &id, m.now).await?;
+    if plan.disposition == "allow" && !input.conditions_confirmed {
+        return Err(AppError::bad_request(
+            "Re-confirming an allow answer must explicitly confirm the recorded conditions and environment.",
+        ));
+    }
+    repair_decision_task_revisions(&mut m, &project, &plan.tasks).await?;
+    let next = plan.generation + 1;
+    let cycle = DecisionCycleRow {
+        generation: next,
+        policy_revision: plan.policy_revision,
+        environment: &plan.environment,
+        conditions: &plan.conditions,
+        expires_at: plan.expires_at,
+        rationale: &input.rationale,
+    };
+    insert_decision_cycle(&mut m.tx, &id, &cycle, &m.actor.id, m.now).await?;
+    insert_decision_tasks(&mut m.tx, &id, next, &project, &plan.tasks).await?;
+    sqlx::query("UPDATE decisions SET current_generation=? WHERE id=?")
+        .bind(next)
+        .bind(&id)
+        .execute(&mut *m.tx)
+        .await?;
+    let record = DecisionAnswerRow {
+        generation: next,
+        disposition: &plan.disposition,
+        answer: &plan.answer,
+        rationale: &input.rationale,
+        conditions_confirmed: input.conditions_confirmed,
+        relay: None,
+        relay_authority: None,
+    };
+    insert_decision_answer(&mut m.tx, &id, &record, &m.actor, m.now).await?;
+    let value = decision_value(&mut m.tx, &project, &id, m.now, true).await?;
+    let event = json!({"from_generation":plan.generation,"generation":next});
+    Ok(response(
+        m.finish_with_event_data(value, &event, Some(&project), "decision.reconfirmed", &id)
             .await?,
     ))
 }

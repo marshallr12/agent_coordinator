@@ -159,6 +159,19 @@ pub struct DecisionRelayInput {
     pub response: String,
 }
 
+/// Re-confirm a decision whose scope pins are out of date with its previous
+/// answer. A human only; the answer is copied, not chosen again.
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DecisionReconfirmInput {
+    pub expected_generation: i64,
+    pub rationale: String,
+    /// Required when the previous answer allowed work.
+    #[serde(default)]
+    pub conditions_confirmed: bool,
+}
+
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]

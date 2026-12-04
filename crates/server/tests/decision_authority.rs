@@ -936,3 +936,400 @@ async fn relayed_answer_for_a_stale_generation_is_refused() {
     assert_eq!(status, StatusCode::OK, "{accepted}");
     assert_eq!(accepted["data"]["answer"]["relayed"], true);
 }
+
+impl Fixture {
+    async fn edit_task(&self, project: &str, task: &Value, body: Value) -> Value {
+        let mut body = body;
+        body["expected_revision"] = task["revision"].clone();
+        let (status, value) = self
+            .call(
+                &self.admin,
+                "PATCH",
+                &format!(
+                    "/api/v1/projects/{project}/tasks/{}",
+                    task["id"].as_str().unwrap()
+                ),
+                &Uuid::new_v4().to_string(),
+                body,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        value["data"].clone()
+    }
+
+    async fn edit_priority(&self, project: &str, task: &Value, priority: i64) -> Value {
+        self.edit_task(
+            project,
+            task,
+            json!({"title":task["title"],"description":task["description"],
+                "acceptance_criteria":task["acceptance_criteria"],"priority":priority,
+                "depends_on":[],"planned":false}),
+        )
+        .await
+    }
+
+    async fn reconfirm(
+        &self,
+        caller: &Caller,
+        project: &str,
+        decision: &Value,
+        key: &str,
+        body: Value,
+    ) -> (StatusCode, Value) {
+        self.call(
+            caller,
+            "POST",
+            &format!(
+                "/api/v1/projects/{project}/decisions/{}/reconfirm",
+                decision["id"].as_str().unwrap()
+            ),
+            key,
+            body,
+        )
+        .await
+    }
+
+    async fn read_decision(&self, project: &str, decision: &Value) -> Value {
+        let (status, value) = self
+            .call(
+                &self.b,
+                "GET",
+                &format!(
+                    "/api/v1/projects/{project}/decisions/{}",
+                    decision["id"].as_str().unwrap()
+                ),
+                &Uuid::new_v4().to_string(),
+                json!({}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        value["data"].clone()
+    }
+
+    async fn decision_events(&self, decision: &Value, kind: &str) -> Vec<Value> {
+        let rows: Vec<String> = sqlx::query_scalar(
+            "SELECT data_json FROM events WHERE record_id=? AND kind=? ORDER BY seq",
+        )
+        .bind(decision["id"].as_str().unwrap())
+        .bind(kind)
+        .fetch_all(&self.state.pool)
+        .await
+        .unwrap();
+        rows.iter()
+            .map(|row| serde_json::from_str(row).unwrap())
+            .collect()
+    }
+}
+
+fn confirm_body(generation: &Value, confirmed: bool) -> Value {
+    json!({"expected_generation":generation,"rationale":"Still correct at the new revision.",
+        "conditions_confirmed":confirmed})
+}
+
+#[tokio::test]
+async fn reconfirm_after_a_priority_only_edit_reopens_with_the_previous_answer() {
+    let fixture = Fixture::new().await;
+    let project = fixture.project("reconfirm-priority").await;
+    let task = fixture
+        .task(&project, "general", "Reconfirm a priority edit")
+        .await;
+    let decision = fixture
+        .decision(&project, vec![task.clone()], 1, None)
+        .await;
+    fixture.allow(&project, &decision).await;
+    let allowed = fixture.read_decision(&project, &decision).await;
+    assert_eq!(allowed["status"], "allowed");
+    assert_eq!(allowed["reconfirmable"], false);
+
+    // A priority edit bumps the task revision but no judged field.
+    let edited = fixture.edit_priority(&project, &task, 1).await;
+    assert_ne!(edited["revision"], task["revision"]);
+    let current = fixture.read_decision(&project, &decision).await;
+    assert_eq!(current["status"], "allowed");
+    assert_eq!(current["work_allowed"], true);
+    assert_eq!(current["reconfirmable"], true);
+    let blocked = get_task(&fixture, &project, task["id"].as_str().unwrap()).await;
+    assert_eq!(blocked["decisions_ready"], false);
+    assert!(
+        blocked["unmet_preconditions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["code"] == "scoped_decisions_pending"),
+        "{blocked}"
+    );
+
+    // Refusals change nothing.
+    let generation = current["generation"].clone();
+    let (status, refused) = fixture
+        .reconfirm(
+            &fixture.a,
+            &project,
+            &decision,
+            &Uuid::new_v4().to_string(),
+            confirm_body(&generation, true),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+    assert_eq!(refused["error"]["details"]["gate"], "decision_reconfirm");
+    let (status, refused) = fixture
+        .reconfirm(
+            &fixture.admin,
+            &project,
+            &decision,
+            &Uuid::new_v4().to_string(),
+            confirm_body(&json!(7), true),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["error"]["code"], "generation_conflict");
+    let (status, refused) = fixture
+        .reconfirm(
+            &fixture.admin,
+            &project,
+            &decision,
+            &Uuid::new_v4().to_string(),
+            confirm_body(&generation, false),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+    assert_eq!(
+        fixture.read_decision(&project, &decision).await["generation"],
+        generation
+    );
+
+    let key = Uuid::new_v4().to_string();
+    let (status, confirmed) = fixture
+        .reconfirm(
+            &fixture.admin,
+            &project,
+            &decision,
+            &key,
+            confirm_body(&generation, true),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{confirmed}");
+    let data = &confirmed["data"];
+    assert_eq!(data["generation"], 2);
+    assert_eq!(data["status"], "allowed");
+    assert_eq!(data["reconfirmable"], false);
+    assert_eq!(data["answer"]["answer"], "Proceed");
+    assert_eq!(data["answer"]["disposition"], "allow");
+    assert_eq!(data["answer"]["actor_id"], fixture.admin.principal);
+    assert_eq!(data["answer"]["relayed"], false);
+    assert_eq!(data["answer"]["timed_out"], false);
+    assert_eq!(
+        data["answer"]["rationale"],
+        "Still correct at the new revision."
+    );
+    assert_eq!(
+        data["affected_tasks"][0]["task_revision"],
+        edited["revision"]
+    );
+    assert_eq!(data["environment"], "test");
+    assert_eq!(data["conditions"], "Operator verified the exact scope");
+    let history = data["history"].as_array().unwrap();
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[0]["generation"], 2);
+    assert_eq!(history[1]["generation"], 1);
+    assert_eq!(history[1]["answer"], "Proceed");
+    assert_eq!(history[1]["answered_by"], fixture.admin.principal);
+
+    // A replayed key returns the stored result without a third generation.
+    let (status, replay) = fixture
+        .reconfirm(
+            &fixture.admin,
+            &project,
+            &decision,
+            &key,
+            confirm_body(&generation, true),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{replay}");
+    assert_eq!(replay["data"], confirmed["data"]);
+    assert_eq!(
+        fixture.read_decision(&project, &decision).await["generation"],
+        2
+    );
+    assert_eq!(
+        fixture
+            .decision_events(&decision, "decision.reconfirmed")
+            .await,
+        vec![json!({"from_generation":1,"generation":2})]
+    );
+
+    // The task is claimable again; pins that are already current are refused.
+    let ready = get_task(&fixture, &project, task["id"].as_str().unwrap()).await;
+    assert_eq!(ready["decisions_ready"], true, "{ready}");
+    assert!(
+        !ready["unmet_preconditions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["code"] == "scoped_decisions_pending"),
+        "{ready}"
+    );
+    let (status, refused) = fixture
+        .reconfirm(
+            &fixture.admin,
+            &project,
+            &decision,
+            &Uuid::new_v4().to_string(),
+            confirm_body(&json!(2), true),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["error"]["code"], "decision_scope_current");
+    let (status, claimed, _) = fixture
+        .claim(
+            &fixture.a,
+            &project,
+            &ready,
+            "work",
+            1,
+            &Uuid::new_v4().to_string(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{claimed}");
+}
+
+#[tokio::test]
+async fn reconfirm_after_a_judged_edit_or_policy_revision_keeps_both_generations() {
+    let fixture = Fixture::new().await;
+    let project = fixture.project("reconfirm-stale").await;
+    let task = fixture
+        .task(&project, "general", "Reconfirm a judged edit")
+        .await;
+    let decision = fixture
+        .decision(&project, vec![task.clone()], 1, None)
+        .await;
+    fixture.allow(&project, &decision).await;
+
+    // A judged-field edit makes the decision stale.
+    let edited = fixture
+        .edit_task(
+            &project,
+            &task,
+            json!({"title":"Reconfirm a judged edit, retitled","description":task["description"],
+                "acceptance_criteria":task["acceptance_criteria"],"priority":2,
+                "depends_on":[],"planned":false}),
+        )
+        .await;
+    let stale = fixture.read_decision(&project, &decision).await;
+    assert_eq!(stale["status"], "stale");
+    assert_eq!(stale["reconfirmable"], true);
+    let (status, second) = fixture
+        .reconfirm(
+            &fixture.admin,
+            &project,
+            &decision,
+            &Uuid::new_v4().to_string(),
+            confirm_body(&stale["generation"], true),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+    assert_eq!(second["data"]["generation"], 2);
+    assert_eq!(second["data"]["status"], "allowed");
+    assert_eq!(
+        second["data"]["affected_tasks"][0]["task_revision"],
+        edited["revision"]
+    );
+
+    // A project policy revision leaves the task pins alone but moves the policy pin.
+    let (status, policy) = fixture
+        .set_policy(&fixture.admin, &project, policy_body(1, None, false))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{policy}");
+    let after_policy = fixture.read_decision(&project, &decision).await;
+    assert_eq!(after_policy["reconfirmable"], true);
+    assert_eq!(
+        get_task(&fixture, &project, task["id"].as_str().unwrap()).await["decisions_ready"],
+        false
+    );
+    let (status, third) = fixture
+        .reconfirm(
+            &fixture.admin,
+            &project,
+            &decision,
+            &Uuid::new_v4().to_string(),
+            confirm_body(&json!(2), true),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{third}");
+    assert_eq!(third["data"]["generation"], 3);
+    assert_eq!(third["data"]["policy_revision"], 2);
+    assert_eq!(third["data"]["status"], "allowed");
+    let history = third["data"]["history"].as_array().unwrap();
+    assert_eq!(history.len(), 3);
+    for entry in history {
+        assert_eq!(entry["answer"], "Proceed");
+        assert_eq!(entry["disposition"], "allow");
+    }
+    assert_eq!(
+        get_task(&fixture, &project, task["id"].as_str().unwrap()).await["decisions_ready"],
+        true
+    );
+}
+
+#[tokio::test]
+async fn reconfirm_refuses_unanswered_and_expired_decisions_without_changes() {
+    let fixture = Fixture::new().await;
+    let project = fixture.project("reconfirm-refusals").await;
+    let pending_task = fixture.task(&project, "general", "Unanswered").await;
+    let pending = fixture
+        .decision(&project, vec![pending_task.clone()], 1, None)
+        .await;
+    fixture.edit_priority(&project, &pending_task, 1).await;
+    let view = fixture.read_decision(&project, &pending).await;
+    assert_eq!(view["status"], "pending");
+    assert_eq!(view["reconfirmable"], false);
+    let (status, refused) = fixture
+        .reconfirm(
+            &fixture.admin,
+            &project,
+            &pending,
+            &Uuid::new_v4().to_string(),
+            confirm_body(&view["generation"], true),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["error"]["code"], "decision_unanswered");
+    assert_eq!(
+        fixture.read_decision(&project, &pending).await["generation"],
+        1
+    );
+
+    let task = fixture.task(&project, "general", "Expires").await;
+    let decision = fixture
+        .decision(
+            &project,
+            vec![task.clone()],
+            1,
+            Some(fixture.state.now() + 1_000),
+        )
+        .await;
+    fixture.allow(&project, &decision).await;
+    fixture.edit_priority(&project, &task, 1).await;
+    assert_eq!(
+        fixture.read_decision(&project, &decision).await["reconfirmable"],
+        true
+    );
+    fixture.clock.0.fetch_add(2_000, Ordering::SeqCst);
+    let expired = fixture.read_decision(&project, &decision).await;
+    assert_eq!(expired["reconfirmable"], false);
+    let (status, refused) = fixture
+        .reconfirm(
+            &fixture.admin,
+            &project,
+            &decision,
+            &Uuid::new_v4().to_string(),
+            confirm_body(&expired["generation"], true),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["error"]["code"], "decision_expired");
+    assert_eq!(
+        fixture.read_decision(&project, &decision).await["generation"],
+        1
+    );
+}

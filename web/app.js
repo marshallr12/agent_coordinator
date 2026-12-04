@@ -3165,6 +3165,8 @@
       button('Mark this lesson as helpful', 'helpful', () => sharedWrite(`${projectPath()}/knowledge/${encodeURIComponent(record.id)}/feedback`, {expected_revision:record.revision,useful:true,comment:'Marked helpful by an operator.'}, 'lesson feedback'), true);
     }
     if (kind === 'decisions' && ownProject && record.required_actor !== 'agent' && record.status === 'pending') button('Record an answer to this decision', 'resolve', () => decisionAnswer(record), true);
+    // Re-confirm is offered to a human only, and only where the service reports it would accept the call.
+    if (kind === 'decisions' && ownProject && state.actor?.kind === 'human' && record.reconfirmable === true) button('Re-confirm this decision with its previous answer at the current revisions', 'resolve', () => reconfirmDecision(record), true);
     if (kind === 'decisions' && ownProject && record.status !== 'pending') button('Reopen this decision with the current scope', 'reopen', () => reopenDecision(record), true);
     if (kind === 'artifacts') {
       if (record.availability === 'available' && record.kind === 'upload') iconLink('Download this attachment', 'download', `${projectPath()}/artifacts/${encodeURIComponent(record.id)}/content`).download = '';
@@ -3223,6 +3225,30 @@
       const expiry = view.field('expires_at', 'Expiration, if needed', '', 'input'); expiry.type = 'datetime-local'; expiry.required = false;
       view.finish('Reopen decision', (values, dialog) => {
         dialog.close(); sharedWrite(`${projectPath(projectId)}/decisions/${encodeURIComponent(record.id)}/reopen`, {expected_generation:current.generation,policy_revision:orientation.data.policy_revision,affected_tasks:current.affected_tasks.map(task => ({task_id:task.task_id,task_revision:task.current_revision})),rationale:values.get('rationale'),environment:values.get('environment'),conditions:values.get('conditions'),expires_at:expiry.value ? new Date(expiry.value).getTime() : null}, 'decision reopening');
+      });
+    } catch (error) { setGlobalAlert(errorMessage(error)); }
+  }
+  // Re-confirms the decision's previous answer against the current task and policy revisions in one step.
+  async function reconfirmDecision(record) {
+    const projectId = state.projectId, currentActor = actorId();
+    try {
+      const [orientation, detail] = await Promise.all([request(`${projectPath(projectId)}/orientation`), request(`${projectPath(projectId)}/decisions/${encodeURIComponent(record.id)}`)]);
+      if (projectId !== state.projectId || currentActor !== actorId()) return;
+      const current = detail.data, previous = current.answer;
+      if (current.reconfirmable !== true || !previous) { setGlobalAlert('This decision can no longer be re-confirmed. Reload the list to see its current state.'); return; }
+      const view = workflowDialog('Re-confirm this decision', 'The previous answer is recorded again, with you as the actor, as a new generation at the current task and policy revisions. The earlier generation stays in history.');
+      add(view.form, el('p', '', `Previous answer: ${text(previous.answer)} (${text(previous.disposition)}), recorded by ${text(previous.actor_id)}.`));
+      add(view.form, el('p', 'muted', `Reason given: ${text(previous.rationale)}`));
+      const changes = add(view.form, el('ul', 'decision-revision-changes'));
+      for (const task of current.affected_tasks || []) add(changes, el('li', '', `Task ${text(task.task_id)}: revision ${text(task.task_revision)} → ${text(task.current_revision)}`));
+      add(changes, el('li', '', `Project policy: revision ${text(current.policy_revision)} → ${text(orientation.data.policy_revision)}`));
+      add(view.form, el('p', 'muted', `Environment: ${text(current.environment) || 'Not specified'}. Conditions: ${text(current.conditions) || 'Not specified'}.`));
+      view.field('rationale', 'Why the previous answer still holds');
+      const allow = previous.disposition === 'allow';
+      const confirmed = view.field('conditions_confirmed', 'I verified the recorded environment and conditions for allowing work', '', 'input'); confirmed.type = 'checkbox'; confirmed.required = allow;
+      if (!allow) { confirmed.hidden = true; const label = view.form.querySelector('label[for=workflow-conditions_confirmed]'); if (label) label.hidden = true; }
+      view.finish('Re-confirm decision', (values, dialog) => {
+        dialog.close(); sharedWrite(`${projectPath(projectId)}/decisions/${encodeURIComponent(record.id)}/reconfirm`, {expected_generation:current.generation,rationale:values.get('rationale'),conditions_confirmed:confirmed.checked}, 'decision re-confirmation');
       });
     } catch (error) { setGlobalAlert(errorMessage(error)); }
   }

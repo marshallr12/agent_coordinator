@@ -1411,7 +1411,7 @@ both assert, so the script and the endpoint report the same rows.
 | Jobs | Register before local launch; append authorized observations; report producer terminal status; inspect without relaunching |
 | Artifacts | Explicit bounded upload, authenticated metadata/download, authorized deletion with retained tombstone; external link registration |
 | Knowledge | Create/search/get, revision-checked correction and supersession, usefulness feedback, explicit rule adoption under current delegated permission |
-| Decisions | Open a scoped question, inspect pending answers, record an answer under the required actor type, preserve the authorization it conveys |
+| Decisions | Open a scoped question, inspect pending answers, record an answer under the required actor type, preserve the authorization it conveys; reopen with the current scope; a human re-confirms a stale answer in one step (`POST …/decisions/{id}/reconfirm`, offered when the decision view's `reconfirmable` is true) |
 | Project policy | Get current/history, revision-checked update under human or delegated agent authority |
 | Events | Cursor-based authenticated history, filter by project/task, no credential values |
 | Imports | Upload/inspect source, preview mappings/conflicts, then explicitly apply a versioned preview |
@@ -1427,6 +1427,24 @@ Task submission may reference only finalized artifacts. Knowledge updates made
 independently use revision checks; new lessons included in a task submission are
 stored atomically with that submission. Import apply must detect service changes
 since its preview rather than overwriting them.
+
+### Decision re-confirmation
+
+`POST /api/v1/projects/{project}/decisions/{id}/reconfirm` is human-only (an agent
+caller gets 403 with `required_actor: "human"` and gate `decision_reconfirm`). The
+body is `{expected_generation, rationale, conditions_confirmed}`; `rationale` is
+required (at most 8192 bytes) and `conditions_confirmed` defaults to false. It opens
+generation N+1 at the project's current policy revision and the current revisions of
+the same affected tasks, copies environment, conditions and expiry, and records the
+previous generation's disposition and answer with the caller as actor. The response is
+the decision view with history, and the call emits `decision.reconfirmed`
+(`{from_generation, generation}`). Refusals change nothing: 403 for a non-human caller
+or an agent-only decision; 409 `generation_conflict`, `decision_expired`,
+`decision_unanswered`, `decision_scope_current` (no pin is out of date) or
+`policy_hold_conflict`; 400 for an allow without `conditions_confirmed`. A replayed
+`Idempotency-Key` returns the stored result. Every decision view carries
+`reconfirmable`: true exactly when the route would accept the call from a human with a
+correct body. See `knowledge-contract.md`.
 
 ### Resource reservation trail
 

@@ -563,6 +563,12 @@ defined by [PLAN.md](../PLAN.md); this document records current behavior.
   task/policy revisions, environment, conditions, expiry, and reopening history.
   Blocks apply to selection, work, review, integration, and displayed authority;
   inspection, checkpointing, and release remain possible while work is blocked.
+- Decision re-confirmation: `POST .../decisions/{id}/reconfirm` lets a human carry an
+  answered decision's previous answer forward to a new generation at the current task
+  and policy revisions in one step, when a pin is out of date (a priority-only edit, a
+  judged-field edit, or a project policy revision). Every decision view carries
+  `reconfirmable`, and the dashboard offers **Re-confirm** beside **Reopen**. There is
+  no CLI or MCP command for it yet.
 - Relayed human answers: a human-only project policy switch
   `allow_relayed_human_answers` (default off) lets an agent session record the
   reply a human gave it for a `required_actor=human` decision. The answer keeps the

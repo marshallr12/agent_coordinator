@@ -158,6 +158,22 @@ A prior allow stops blocking only while all of the following remain true:
 
 If any of these scoped pins changes or the allow expires, every affected task remains blocked until the decision is reopened against all current revisions and answered again. This prevents an answer for one task in a multi-task scope from silently carrying forward after another affected task changes. Reopening creates a new immutable generation and cannot change the question, options, or required actor, so it cannot weaken a human requirement. Older generations and answers remain inspectable.
 
+### Re-confirming a decision
+
+When only the pins are out of date, a human can carry the previous answer forward in one step instead of reopening and answering again. `POST /api/v1/projects/{project}/decisions/{id}/reconfirm` takes `{expected_generation, rationale, conditions_confirmed}` and, in one writer transaction, opens generation N+1 and records its answer. The new generation pins the project's current policy revision and the current revision of every task in generation N's scope, and copies the environment, conditions, and expiry unchanged. Its answer copies generation N's disposition and answer text, with the calling human as actor, `relayed` and `timed_out` false, and the new `rationale`. Generation N and its answer stay in history. The service emits `decision.reconfirmed` with `{from_generation, generation}`.
+
+The route accepts the call only when all of these hold; otherwise it changes nothing:
+
+- the caller is a human (any other caller gets 403 with gate `decision_reconfirm`), and the decision's `required_actor` is not `agent`;
+- `expected_generation` is the current generation (`generation_conflict`);
+- the cycle has not expired (`decision_expired`; reopen it instead);
+- the current generation has an answer (`decision_unanswered`; answer it instead);
+- a pin is out of date: an affected task's pinned revision differs from its current revision, or the cycle's policy revision differs from the project's. Otherwise the call is refused with `decision_scope_current`. The test is the pins, not the status. A priority-only task edit leaves the status `allowed` while the task is blocked with `scoped_decisions_pending`; a judged-field edit makes the status `stale`; a project policy revision moves only the policy pin. All three can be re-confirmed;
+- when the previous disposition is `allow`, `conditions_confirmed` is true (otherwise 400);
+- no affected subject or activity holds integration publication authority (`policy_hold_conflict`).
+
+Every decision view carries `reconfirmable`, true exactly when the decision meets every condition above except the caller and the request body: the human gate, `expected_generation`, and `conditions_confirmed`. The dashboard offers **Re-confirm** beside **Reopen** only to a human, on decisions whose view says `reconfirmable`. A replayed `Idempotency-Key` returns the stored result.
+
 Opening or reopening a decision is rejected while any affected subject or activity holds integration publication authority. This avoids issuing a new blocker after a publisher has already received exclusive authority for an external compare-and-swap operation.
 
 The routes are:
@@ -166,6 +182,7 @@ The routes are:
 - `GET /api/v1/projects/{project}/decisions/{id}`
 - `POST /api/v1/projects/{project}/decisions/{id}/answer`
 - `POST /api/v1/projects/{project}/decisions/{id}/reopen`
+- `POST /api/v1/projects/{project}/decisions/{id}/reconfirm`
 
 Decision lists use stable `created_at:id` cursors. Detail history uses descending generation cursors. Current status is `pending`, `allowed`, `denied`, `deferred`, `expired`, or `stale`; `work_allowed` is true only for `allowed`.
 
@@ -181,4 +198,4 @@ The guard returns `decision_required` with at most 20 stable decision IDs and a 
 
 Task readiness uses the same predicate as the transaction guard. Lists and orientation therefore report a decision-blocked task instead of advertising it as ready. Receipt replay never renews ownership or revives an expired decision allow.
 
-All knowledge, feedback, decision, answer, and reopen mutations use the standard idempotency receipt and event transaction. The service stores no credentials or request headers in these records or events.
+All knowledge, feedback, decision, answer, reopen, and reconfirm mutations use the standard idempotency receipt and event transaction. The service stores no credentials or request headers in these records or events.
