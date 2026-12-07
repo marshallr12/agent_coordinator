@@ -4,7 +4,7 @@ Written 2026-09-25 by the planning session (Claude Opus 5.5, lead) at the end of
 multi-agent planning discussion. **Read this file first**; it is self-contained enough to start
 execution, and links everything else.
 
-## Current resume point — production and both hosts on `6f22005`, schema 51 (`adopt` deployed); rollout task `40f6fb6c` in revision (only the dashboard demo open; 2026-12-01 22:14 UTC)
+## Current resume point — production and both hosts on `6f22005`, schema 51 (`adopt` deployed); rollout task `40f6fb6c` Done (2026-12-07 17:22 UTC)
 
 The 2026-11-16 to 2026-11-20 updates (P6 second NO-GO, the rollouts of `4705310`, `818a7b1`,
 `f590db8` and `c05a052`, the roster change, the canary, 502 and transport-reset investigations)
@@ -62,14 +62,18 @@ on 2026-11-21. This section keeps only what a new session needs.
   (attempt `fd41cfd9`) and released it blocked with a handoff naming the GitHub WIP refs under
   `refs/agent-coordinator/candidates/wip/6c72f392…/` up to `cb1418ab` and the unchecked Azure VM
   checkout; its branch was not touched. The sithbit owner must unblock it.
-  **Review (22:11 UTC, subagent `rollout-reviewer-40f6fb6c`, the submission's named reviewer):
-  changes requested.** Criteria 1–3, 5 and 6 met; criterion 4's dashboard half not shown. The
-  owner chose to leave the task in revision; the owner's choices are recorded in attempt
-  `95569116`'s outcome. **To finish:** in a signed-in browser open
-  `https://agents.sithbit.com/#/new-project?name=adopt-check-40f6fb6c&repository_url=…&target_branch=main`,
-  confirm the prefilled dialog, close it without creating, and resubmit; or the owner amends
-  criterion 4. Artifact `fdcb5979`'s `target_note` wrongly says main had no later
-  server/CLI/web change; corrected in that outcome.
+  **Review (22:11 UTC, subagent `rollout-reviewer-40f6fb6c`): changes requested** for criterion 4's
+  dashboard half only. **Finished 2026-12-07:** at the owner's instruction the agent opened
+  `#/new-project?name=adopt-check-40f6fb6c&…` in the owner's signed-in Chrome (Claude in Chrome)
+  17:13 UTC, saw the dialog prefilled, cancelled it; still 7 projects, none `adopt-*`. Screenshot
+  artifact `2a53b11a` (pinned); local copies in `rollout-6f22005/dashboard-demo-20261207/`. Attempt
+  `de84f9b2` resubmitted (submission `3a5a6281`, named reviewer subagent
+  `rollout-reviewer-40f6fb6c-2`, session `d3dbff21`); review activity `538ee31c` **approved
+  17:21:58 UTC, task Done**. Advisory findings: artifact `fdcb5979`'s `target_note` is still wrong
+  (main had `3744182` and `a54785b`, migration `0052`, undeployed; the correction is only in the
+  submissions); future dashboard demos should also capture a full-window screenshot with the
+  address bar. A task-only artifact (no job) is `artifacts reserve` then `artifacts upload`;
+  `artifacts publish` refuses without a producer `job_id`.
 - **Review of this session's submissions:** oracle-1's contained reviewer claims within seconds
   and cannot read production, hosts or local evidence. For rollout tasks a review subagent with
   its own identity and CLI session is started before the submission so that it claims first
