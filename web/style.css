@@ -454,6 +454,12 @@ button.record-chip:focus-visible { outline: 3px solid var(--teal); outline-offse
 .held-attempt-title { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; }
 
 .autonomy-summary { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 6px 12px; margin-top: 10px; font-size: 12px; }
+.autonomy-exact-bar { flex-wrap: wrap; }
+.autonomy-exact-title { flex: 1 1 100%; margin: 0; font-size: 13px; }
+.autonomy-exact-bar .select-label { min-width: 210px; }
+.autonomy-exact-bar .button { margin-left: 0; }
+.autonomy-exact-note { flex: 1 1 100%; margin: 0; font-size: 12px; }
+.autonomy-window-card .report-facts { margin-top: 8px; }
 .autonomy-card h3 { margin: 16px 0 6px; font-size: 13px; }
 .source-line { margin: 12px 0 0; font-size: 12px; }
 .source-link { color: inherit; text-decoration: underline; text-underline-offset: 2px; }
@@ -497,6 +503,8 @@ button.record-chip:focus-visible { outline: 3px solid var(--teal); outline-offse
   .topbar-link { display: inline-flex; align-items: center; min-height: 36px; }
   .topbar-actions .button { min-height: 36px; }
   .link-button, .autonomy-open, .project-open { min-height: 36px; }
+  .autonomy-exact-bar .select-label { flex: 1 1 100%; min-width: 0; }
+  .autonomy-exact-bar input, .autonomy-exact-bar .button { width: 100%; min-height: 36px; }
   #task-operator-actions { flex-direction: row; flex-wrap: wrap; align-items: center; }
   #task-operator-actions .button:not(.task-action-icon) { width: auto; }
   .dialog-header .icon-button { width: 36px; height: 36px; }

@@ -384,7 +384,16 @@ defined by [PLAN.md](../PLAN.md); this document records current behavior.
   reply as an export. The console's per-project
   **Autonomy** view (opened from the project settings or the summary on each
   project card) shows the rolling figures with the digest, and links every figure
-  to the record it comes from; it does not yet show the exact-window read.
+  to the record it comes from. Its **Exact window** card shows the exact-window
+  read for two UTC inputs (by default the last seven full UTC days), fetched only
+  by **Read window** (**Refresh** reads the same window again; polling never
+  does): the window as returned with its bounds, completions by origin and day,
+  latency to Done (ready to Done as the judged figure with `without_opened_at`
+  and `without_claim` when the reply has it, otherwise created to Done with a
+  note that ready to Done is not reported), the human-required count and `hri`
+  status, stall and park episodes, and the canary exclusions; a
+  `window_not_closed` or `invalid_request` reply shows its message in that card.
+  `scripts/test_autonomy_window.mjs` covers it.
 
 - Standalone `agent-coordinator-mcp` stdio adapter with protected, locked, atomic
   mutation journals and exact retry through the service. Native CLI installation

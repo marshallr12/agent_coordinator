@@ -13,7 +13,7 @@
     try { const saved = localStorage.getItem(TASK_SORT_KEY); return TASK_SORTS.includes(saved) ? saved : TASK_SORTS[0]; } catch { return TASK_SORTS[0]; }
   }
   const state = {
-    actor: null, csrfToken: null, projects: [], tasks: [], credentials: [], credentialsLoaded: false, operators: [], restoreItems: [], resources: [], resourcesLoaded: false, resourceCursor: null, resourcePagesExtended: false, sharedCursor: null, sharedFilters: null, sharedItems: [], sharedRules: undefined, sharedKey: '', sharedLoaded: false, sharedSeq: 0, reportsCursor: null, reportsQuery: '', reports: [], reportsLoaded: false, reportsProjectId: '', reportsSeq: 0, reportSelection: new Set(), agentSessionsSeq: 0, agentSessionsProjectId: '', agentSessionsLoaded: false, agentSessionsPage: null, digestSeq: 0, digestProjectId: '', digestLoaded: false, digestData: null, autonomySeq: 0, autonomyProjectId: '', autonomyLoaded: false, autonomySummaries: new Map(),
+    actor: null, csrfToken: null, projects: [], tasks: [], credentials: [], credentialsLoaded: false, operators: [], restoreItems: [], resources: [], resourcesLoaded: false, resourceCursor: null, resourcePagesExtended: false, sharedCursor: null, sharedFilters: null, sharedItems: [], sharedRules: undefined, sharedKey: '', sharedLoaded: false, sharedSeq: 0, reportsCursor: null, reportsQuery: '', reports: [], reportsLoaded: false, reportsProjectId: '', reportsSeq: 0, reportSelection: new Set(), agentSessionsSeq: 0, agentSessionsProjectId: '', agentSessionsLoaded: false, agentSessionsPage: null, digestSeq: 0, digestProjectId: '', digestLoaded: false, digestData: null, autonomySeq: 0, autonomyProjectId: '', autonomyLoaded: false, autonomyWindow: null, autonomyWindowSeq: 0, autonomySummaries: new Map(),
     projectId: '', projectsRendered: false, selectedTaskId: '', currentView: 'overview', detail: null, detailKey: '', activityJobs: null, credentialDownloadUrl: null,
     taskPages: [], taskPageIndex: 0, taskPageSize: 25, taskView: 'queue', taskSearch: { queue: '', completed: '' }, taskFilters: { kind: 'all', origin: 'all', delivery: 'all' }, taskAutoRefresh: savedTaskAutoRefresh(), taskSort: savedTaskSort(), taskQueueLoaded: false, queueTasks: [], completedTasks: [], completedLoaded: false, completedPageIndex: 0, inflightCompleted: false, archivedProjects: [], archivedProjectsLoaded: false, archivedTasks: [], archivedLoaded: false, archivedPageIndex: 0, archivedProjectId: '', mutation: null, fetching: new Set(), inflight: { projects: false, tasks: null, detail: null, credentials: null },
     requestSeq: { projects: 0, tasks: 0, detail: 0, credentials: 0 }, attachmentTaskKey: '', attachmentRequestSeq: 0, attachmentsLoaded: false, attachmentBusy: false, pollTimer: null, lastSync: null
@@ -455,7 +455,7 @@
     ++state.reportsSeq; state.reportsCursor = null; state.reports = []; state.reportsLoaded = false; state.reportsProjectId = ''; state.reportSelection.clear(); clear($('reports-list'));
     ++state.agentSessionsSeq; state.agentSessionsProjectId = ''; state.agentSessionsLoaded = false; state.agentSessionsPage = null; clear($('agent-sessions-list'));
     ++state.digestSeq; state.digestProjectId = ''; state.digestLoaded = false; clear($('digest-content'));
-    ++state.autonomySeq; state.autonomyProjectId = ''; state.autonomyLoaded = false; state.autonomySummaries.clear(); clear($('autonomy-content'));
+    ++state.autonomySeq; ++state.autonomyWindowSeq; state.autonomyWindow = null; lastAutonomy = null; state.autonomyProjectId = ''; state.autonomyLoaded = false; state.autonomySummaries.clear(); clear($('autonomy-content'));
     $('context-search').reset(); $('knowledge-filters').reset();
     state.credentials = []; state.credentialsLoaded = false; state.operators = []; state.restoreItems = []; state.archivedLoaded = false; state.archivedProjectId = ''; state.archivedTasks = []; state.archivedProjects = []; state.archivedProjectsLoaded = false; clear($('archived-projects-list')); state.detailKey = ''; clear($('archived-list')); state.resources = []; state.resourcesLoaded = false; state.resourceCursor = null; state.resourcePagesExtended = false; $('resources-search').value = ''; $('resources-sort').value = 'key'; $('resources-free').checked = false; clear($('resources-list')); clear($('resources-note')); clear($('job-evidence-content')); clear($('workflow-content')); resetTaskPages(); state.projectId = ''; state.selectedTaskId = ''; state.currentView = 'overview';
     if (!preservePending) clearPersistedMutation();
@@ -796,7 +796,9 @@
   $('refresh-digest').addEventListener('click', () => loadDigest());
   $('autonomy-button').addEventListener('click', () => openAutonomy());
   $('autonomy-back').addEventListener('click', () => openProjectSettings(state.projectId));
-  $('refresh-autonomy').addEventListener('click', () => loadAutonomy());
+  $('refresh-autonomy').addEventListener('click', () => loadAutonomy(true));
+  $('autonomy-exact-form').addEventListener('submit', event => { event.preventDefault(); readAutonomyWindow(); });
+  setAutonomyWindowDefaults();
   $('autonomy-window').addEventListener('change', () => loadAutonomy());
   $('agent-sessions-button').addEventListener('click', openAgentSessions);
   $('agent-sessions-back').addEventListener('click', () => openProjectSettings(state.projectId));
@@ -3543,10 +3545,15 @@
     const project = state.projects.find(item => text(item.id) === state.projectId);
     setText($('autonomy-project-label'), project?.name || 'Project');
   }
+  // The sources of the last render, so the window card can render alone without reading the others again.
+  let lastAutonomy = null;
   // Loads every source of the view at once; a source that fails shows its error in its own card.
-  async function loadAutonomy() {
+  // Only the Refresh button (`rereadWindow`) reads an exact window again; polling and time-display changes never do.
+  async function loadAutonomy(rereadWindow = false) {
     const projectId = state.projectId, seq = ++state.autonomySeq, days = Number($('autonomy-window').value), base = projectPath(projectId);
-    if (state.autonomyProjectId !== projectId) { state.autonomyProjectId = projectId; state.autonomyLoaded = false; reconcile($('autonomy-content'), []); }
+    if (state.autonomyProjectId !== projectId) { state.autonomyProjectId = projectId; state.autonomyLoaded = false; ++state.autonomyWindowSeq; state.autonomyWindow = null; lastAutonomy = null; reconcile($('autonomy-content'), []); }
+    const read = state.autonomyWindow;
+    if (rereadWindow && read && read.projectId === projectId && read.path) requestAutonomyWindow(projectId, read.startMs, read.endMs);
     if (!state.autonomyLoaded) setState($('autonomy-state'), 'Loading autonomy figures…', true);
     const paths = {
       autonomy: `${base}/telemetry/autonomy?days=${days}`,
@@ -3560,7 +3567,99 @@
     if (seq !== state.autonomySeq || projectId !== state.projectId) return;
     const sources = {};
     keys.forEach((key, index) => { sources[key] = settled[index].status === 'fulfilled' ? { data: settled[index].value.data, path: paths[key] } : { error: errorMessage(settled[index].reason), path: paths[key] }; });
-    state.autonomyLoaded = true; renderAutonomy(projectId, sources, days);
+    state.autonomyLoaded = true; lastAutonomy = { projectId, sources, days }; renderAutonomy(projectId, sources, days);
+  }
+
+  // ---- The exact-window read ----------------------------------------------------------------------
+  // `GET .../telemetry/autonomy/window?start_ms=&end_ms=` for the UTC inputs, on the Read window button only.
+  function utcInputValue(ms) { return new Date(ms).toISOString().slice(0, 16); }
+  // The last seven full UTC days: from midnight seven days ago up to (excluding) midnight today.
+  function setAutonomyWindowDefaults() {
+    const day = 86400000, end = Math.floor(Date.now() / day) * day;
+    $('autonomy-exact-start').value = utcInputValue(end - 7 * day); $('autonomy-exact-end').value = utcInputValue(end);
+  }
+  // A datetime-local value read as UTC; NaN when empty or invalid.
+  function utcInputMs(value) { return value ? Date.parse(`${value}Z`) : NaN; }
+  function readAutonomyWindow() {
+    const projectId = state.projectId, startMs = utcInputMs($('autonomy-exact-start').value), endMs = utcInputMs($('autonomy-exact-end').value);
+    if (!projectId) { setGlobalAlert('Choose a project first.'); return; }
+    if (Number.isNaN(startMs) || Number.isNaN(endMs)) {
+      ++state.autonomyWindowSeq; state.autonomyWindow = { projectId, startMs: null, endMs: null, error: 'Enter both a start and an end (UTC) before reading a window.' };
+      rerenderAutonomyWindow(); return;
+    }
+    requestAutonomyWindow(projectId, startMs, endMs);
+  }
+  async function requestAutonomyWindow(projectId, startMs, endMs) {
+    const seq = ++state.autonomyWindowSeq, path = `${projectPath(projectId)}/telemetry/autonomy/window?start_ms=${startMs}&end_ms=${endMs}`;
+    let result;
+    try { result = { data: (await request(path)).data }; } catch (error) { result = { error: errorMessage(error) }; }
+    if (seq !== state.autonomyWindowSeq || projectId !== state.projectId) return;
+    state.autonomyWindow = { projectId, startMs, endMs, path, ...result }; rerenderAutonomyWindow();
+  }
+  // Renders the view again from the sources already read; the other cards are unchanged, so only the window card moves.
+  function rerenderAutonomyWindow() { if (state.currentView === 'autonomy' && lastAutonomy && lastAutonomy.projectId === state.projectId) renderAutonomy(lastAutonomy.projectId, lastAutonomy.sources, lastAutonomy.days); }
+  const secondsLabel = (value) => {
+    if (value === null || value === undefined) return '—';
+    const seconds = Number(value), parts = [[86400, 'd'], [3600, 'h'], [60, 'min']];
+    for (const [size, unit] of parts) if (seconds >= size) return `${(seconds / size).toFixed(1).replace(/\.0$/, '')} ${unit}`;
+    return `${seconds.toFixed(seconds % 1 ? 1 : 0)} s`;
+  };
+  const latencyRow = (label, who, figures) => [label, who, text((figures || {}).count), secondsLabel((figures || {}).median_seconds), secondsLabel((figures || {}).p90_seconds), secondsLabel((figures || {}).max_seconds)];
+  function renderAutonomyWindowResult(card, projectId, read) {
+    const data = read.data || {}, bounds = data.window || {}, value = data.value || {}, completed = value.completed || {}, latency = value.latency || {};
+    add(card, factList([['Window start', text(bounds.start)], ['Window end', text(bounds.end)], ['Bounds', text(bounds.bounds)], ['Request', `start_ms=${read.startMs} end_ms=${read.endMs}`]]));
+    add(card, el('h3', '', 'Completed'));
+    const origins = Object.entries(completed.by_origin || {}).map(([origin, count]) => `${origin} ${text(count)}`).join(', ');
+    add(card, factList([['Completions', text(completed.count)], ['By origin', origins || 'None'], ['Completed externally', text(completed.completed_externally)]]));
+    const days = completed.by_day || [];
+    if (days.length) add(card, dataTable(['Day (UTC)', 'Completed'], days.map(item => [text(item.day), text(item.count)])));
+    else add(card, el('p', 'muted', 'No task completed in this window.'));
+    add(card, el('h3', '', 'Latency to Done'));
+    const rows = [], notes = [];
+    if (latency.ready_to_done) {
+      [['Ready → Done (judged)', latency.ready_to_done], ['Created → Done', latency.created_to_done], ['First claim → Done', latency.first_claim_to_done]].forEach(([label, block]) => {
+        rows.push(latencyRow(label, 'All', (block || {}).all), latencyRow(label, 'Human-origin', (block || {}).human_origin));
+        if (block && block.basis) notes.push(`${label}: ${text(block.basis)}`);
+      });
+      notes.push(`Left out of Ready → Done: ${text(latency.ready_to_done.without_opened_at)} completions with no opened_at (without_opened_at).`);
+      notes.push(`Left out of First claim → Done: ${text((latency.first_claim_to_done || {}).without_claim)} completions with no work attempt (without_claim).`);
+    } else {
+      rows.push(latencyRow('Created → Done', 'All', latency.all), latencyRow('Created → Done', 'Human-origin', latency.human_origin));
+      notes.push('Ready → Done is not reported by this service version; the figure shown is Created → Done.');
+      if (latency.basis) notes.push(`Created → Done: ${text(latency.basis)}`);
+    }
+    add(card, dataTable(['Measure', 'Tasks', 'Count', 'Median', 'p90', 'Max'], rows));
+    notes.forEach(note => add(card, el('p', 'muted', note)));
+    add(card, el('h3', '', 'Requires a human'));
+    const hri = data.hri || {}, signals = data.integrator_signals || {};
+    add(card, factList([['Human-required integrator reports', `${text(signals.human_required_reports)} (a count; this read lists no reports)`], ['HRI status', text(hri.status)], ['HRI count', hri.count === null || hri.count === undefined ? 'Not available' : text(hri.count)], ['HRI lower bound', text(hri.lower_bound)], ['HRI outcome', text(hri.outcome)]]));
+    (hri.unavailable_sources || []).forEach(source => add(card, el('p', 'muted', `Unavailable: ${text(source.source)} — ${text(source.reason)}`)));
+    const episodes = data.episodes || {}, stalls = episodes.stalls || {}, parks = episodes.parks || {};
+    add(card, el('h3', '', `Stall episodes started (${text(stalls.started_in_window)})`));
+    if ((stalls.items || []).length) add(card, dataTable(['Task', 'Failed attempts', 'Started', 'Resolved'], stalls.items.map(item => [taskButton(projectId, item.task_id, item.title), text(item.failed_attempts), timeEl(item.started_at), item.resolved_at ? timeEl(item.resolved_at) : 'Not resolved'])));
+    else add(card, el('p', 'muted', 'No stall episode started in this window.'));
+    if (stalls.truncated) add(card, el('p', 'muted', 'More stall episodes exist than are listed.'));
+    add(card, el('h3', '', `Parks (${text(parks.count)})`));
+    if ((parks.items || []).length) add(card, dataTable(['Task', 'Reason', 'Parked'], parks.items.map(item => [taskButton(projectId, item.task_id, item.title), text(item.reason_code), timeEl(item.parked_at)])));
+    else add(card, el('p', 'muted', 'No subject was parked in this window.'));
+    if (parks.truncated) add(card, el('p', 'muted', 'More parks exist than are listed.'));
+    const canary = (data.reserved_exclusions || {}).canary_tasks || {};
+    add(card, el('h3', '', 'Canary tasks left out'));
+    add(card, factList(Object.entries(canary).filter(([, count]) => typeof count === 'number').map(([name, count]) => [name.replace(/_/g, ' '), text(count)])));
+  }
+  // The card for the exact-window read: a prompt before any read, then its result or its error. The inputs live
+  // outside it, so a read never rebuilds them. Only the parts shown are in the signature (`current_state` moves per read).
+  function autonomyWindowCard(projectId) {
+    const read = state.autonomyWindow && state.autonomyWindow.projectId === projectId ? state.autonomyWindow : null;
+    const data = read?.data || {}, shown = [data.window, data.value, data.integrator_signals, data.hri, data.episodes, data.reserved_exclusions];
+    return { key: 'window', sig: sig('window', read && [read.startMs, read.endMs, read.error, read.data ? shown : null]), build: () => {
+      const card = el('article', 'card report-card autonomy-card autonomy-window-card'); add(card, el('h2', '', 'Exact window'));
+      if (!read) add(card, el('p', 'muted', 'Choose a start and an end in UTC and press Read window to see the figures for exactly that window.'));
+      else if (read.error) add(card, el('p', 'inline-alert error', read.error));
+      else renderAutonomyWindowResult(card, projectId, read);
+      if (read?.path) add(card, sourceLine(['Exact-window read', read.path]));
+      return card;
+    } };
   }
   // One card of the view: its title, a note when a source it needs failed, else its content, then its sources.
   // `used` is the part of the data the card shows, so a change elsewhere leaves the card alone.
@@ -3580,6 +3679,7 @@
     const caps = autonomy.caps || [], dayItems = costDays.items || [], canaryItems = canaries.items || [];
     const noSupervisor = sources.autonomy.data && sources.costDays.data && sources.canaries.data && !caps.length && !dayItems.length && !canaryItems.length;
     reconcile($('autonomy-content'), [
+      autonomyWindowCard(projectId),
       autonomyCard('hri', `Human-required interventions, last ${days} days`, ['autonomy', 'digest'], [autonomy.human_required, autonomy.finished, (digest.hri || {}).count, (digest.hri || {}).stalled_tasks, (digest.hri || {}).stalled_queue], sources, card => {
         const hri = autonomy.human_required || {}, now = digest.hri || {}, finished = autonomy.finished || {};
         add(card, factList([['Interventions', text(hri.count)], ['Finished tasks', text(finished.count)], ['Per finished task', hri.per_finished_task === null || hri.per_finished_task === undefined ? 'No task finished in this window' : Number(hri.per_finished_task).toFixed(2)],
