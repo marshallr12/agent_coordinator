@@ -4,7 +4,7 @@
 //! computes the pinned result R of target tip X and candidate C, has the
 //! required checks run on R, and fast-forwards the target to R under push
 //! authority and a lease on X — attesting every outcome back to the service.
-//! No LLM is involved. See planning/autonomy/p4-design.md.
+//! No LLM is involved. See book/src/docs/autonomy-integrator-design.md.
 mod action_refs;
 mod attribution;
 mod checks;

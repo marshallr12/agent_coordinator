@@ -50,6 +50,14 @@
 - [Repository and hook review](docs/repository-review.md)
 - [Project scaffolding design (`adopt`)](docs/project-scaffolding-design.md)
 
+# Preserved autonomy design (not current API)
+
+- [Autonomy plan (final)](docs/autonomy-plan.md)
+- [P4 integrator design](docs/autonomy-integrator-design.md)
+- [Autonomy review: codebase](docs/autonomy-review-codebase.md)
+- [Autonomy review: development history](docs/autonomy-review-history.md)
+- [Autonomy review: service data](docs/autonomy-review-service-data.md)
+
 # Adoption review
 
 - [Self-hosting review](docs/self-hosting-review.md)
