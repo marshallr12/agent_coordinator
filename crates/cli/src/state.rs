@@ -55,6 +55,11 @@ pub struct SessionState {
     pub acknowledged: Option<OrientationVersion>,
     #[serde(default)]
     pub pending: Option<PendingMutation>,
+    /// Set once `session close` succeeds at the service. `load_required_state`
+    /// refuses a closed session; `connect` and the `mcp-client` launcher
+    /// replace it with a fresh one. Omitted from the file while false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub closed: bool,
 }
 
 impl SessionState {
@@ -82,6 +87,7 @@ impl SessionState {
             orientation: None,
             acknowledged: None,
             pending: None,
+            closed: false,
         }
     }
 

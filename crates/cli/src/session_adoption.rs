@@ -1,14 +1,14 @@
-//! Protected local session diagnostics, migration, and MCP adoption.
-use std::path::PathBuf;
+//! Protected local session diagnostics, migration, MCP adoption, and closing.
+use std::path::{Path, PathBuf};
 
 use clap::{Args, Subcommand};
-use coordinator_client::SessionAuth;
+use coordinator_client::{HttpMethod, SessionAuth};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::{
     Cli, ContextData, Failure, client_failure, config, default_workstation, parse_orientation,
-    require_success, required_session, state, validate_segment, validate_state,
+    persist_and_send, require_success, required_session, state, validate_segment, validate_state,
 };
 
 #[derive(Subcommand)]
@@ -20,6 +20,10 @@ pub enum SessionCommand {
     /// Import the exact MCP session from protected environment variables. Makes no remote writes.
     /// Stop MCP writes and resolve their pending retries before adoption; serialize both transports afterward.
     AdoptMcp(AdoptArgs),
+    /// Close this harness's own session at the service so its proof stops working.
+    /// Marks the saved session closed; complete a lost response with `retry` or by
+    /// repeating the command. `connect` then registers a fresh session.
+    Close,
 }
 
 #[derive(Args)]
@@ -139,7 +143,71 @@ pub async fn run(
         SessionCommand::Diagnose => diagnose_local(cli),
         SessionCommand::Migrate(args) => migrate(cli, context, args),
         SessionCommand::AdoptMcp(args) => adopt_mcp(cli, context, args).await,
+        SessionCommand::Close => close(cli, context).await,
     }
+}
+
+/// Closes the saved session at the service through the durable mutation
+/// journal, then marks it closed locally, and returns the service response.
+/// Never registers a session: a name without saved state is an error.
+async fn close(cli: &Cli, context: &ContextData) -> Result<Value, Failure> {
+    let (_lock, path, mut saved) = load_for_close(cli, context)?;
+    let close_path = close_path(&saved.session.id);
+    let response = persist_and_send(
+        context,
+        &path,
+        &mut saved,
+        HttpMethod::Post,
+        &close_path,
+        json!({}),
+        true,
+    )
+    .await?;
+    let body = require_success(response)?;
+    mark_closed(&path, &mut saved)?;
+    Ok(body)
+}
+
+/// Loads and locks the saved session to close, including one already marked
+/// closed, so repeating `session close` asks the service again.
+fn load_for_close(
+    cli: &Cli,
+    context: &ContextData,
+) -> Result<(state::SessionLock, PathBuf, state::SessionState), Failure> {
+    let local_session = required_session(cli)?;
+    let path = state::path_for(
+        cli.state_dir.as_deref(),
+        &context.origin,
+        &context.binding.project_id,
+        local_session,
+    )
+    .map_err(Failure::invalid)?;
+    let lock = state::lock(&path).map_err(Failure::state_access)?;
+    let missing = format!("no local state exists for session {local_session}; nothing to close");
+    let saved = state::load(&path)
+        .map_err(Failure::invalid)?
+        .ok_or_else(|| Failure::local(2, "local_session_missing", missing, false))?;
+    validate_state(context, local_session, &saved)?;
+    Ok((lock, path, saved))
+}
+
+/// The service path that closes the session `session_id`.
+fn close_path(session_id: &str) -> String {
+    format!("/api/v1/sessions/{session_id}/close")
+}
+
+/// Whether `pending` is the request that closes `saved`'s own session.
+pub(crate) fn closes_own_session(
+    saved: &state::SessionState,
+    pending: &state::PendingMutation,
+) -> bool {
+    pending.method == HttpMethod::Post && pending.path == close_path(&saved.session.id)
+}
+
+/// Records in the saved state that the service closed this session.
+pub(crate) fn mark_closed(path: &Path, saved: &mut state::SessionState) -> Result<(), Failure> {
+    saved.closed = true;
+    state::save(path, saved).map_err(Failure::invalid)
 }
 
 pub fn diagnose_local(cli: &Cli) -> Result<Value, Failure> {
@@ -519,5 +587,374 @@ mod tests {
         assert!(migrate(&cli, &context, args).is_err());
         assert!(source_path.is_file());
         assert!(destination_path.is_file());
+    }
+
+    mod close {
+        use super::*;
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::atomic::{AtomicU16, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        /// One request as the fake service received it.
+        #[derive(Clone, Debug)]
+        struct Seen {
+            method: String,
+            path: String,
+            session: String,
+            proof: String,
+            key: String,
+            body: Value,
+        }
+
+        /// A saved session `local` in a temporary state directory, bound to a
+        /// loopback fake service that records every request it receives.
+        struct Fixture {
+            directory: tempfile::TempDir,
+            context: ContextData,
+            seen: Arc<Mutex<Vec<Seen>>>,
+            /// A status the fake answers the next request with, once; 0 for none.
+            fail_next: Arc<AtomicU16>,
+        }
+
+        /// Reads one HTTP request's head and body from `stream`.
+        fn read_request(stream: &mut TcpStream) -> (String, Vec<u8>) {
+            let (mut raw, mut chunk) = (Vec::new(), [0u8; 4096]);
+            loop {
+                let n = stream.read(&mut chunk).unwrap();
+                assert!(n > 0, "request ended before its headers");
+                raw.extend_from_slice(&chunk[..n]);
+                if let Some(end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&raw[..end]).into_owned();
+                    let mut body = raw[end + 4..].to_vec();
+                    let length = header(&head, "content-length").parse().unwrap_or(0);
+                    while body.len() < length {
+                        let n = stream.read(&mut chunk).unwrap();
+                        assert!(n > 0, "request ended before its body");
+                        body.extend_from_slice(&chunk[..n]);
+                    }
+                    return (head, body);
+                }
+            }
+        }
+
+        /// The value of header `name` in a request head, or empty.
+        fn header(head: &str, name: &str) -> String {
+            head.lines()
+                .filter_map(|line| line.split_once(": "))
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.to_owned())
+                .unwrap_or_default()
+        }
+
+        /// Parses one request into what the fake service records.
+        fn record(head: &str, body: &[u8]) -> Seen {
+            let mut request = head.lines().next().unwrap().split(' ');
+            Seen {
+                method: request.next().unwrap().into(),
+                path: request.next().unwrap().into(),
+                session: header(head, "x-coordinator-session"),
+                proof: header(head, "x-coordinator-session-proof"),
+                key: header(head, "idempotency-key"),
+                body: serde_json::from_slice(body).unwrap_or(Value::Null),
+            }
+        }
+
+        /// The fake service's answer: the status in `fail_next` once when it
+        /// is non-zero, a close receipt for a session close, a registration
+        /// receipt for a session registration, and 404 otherwise.
+        fn answer(request: &Seen, fail_next: &AtomicU16) -> (u16, Value) {
+            let id = request.path.strip_prefix("/api/v1/sessions/");
+            let id = id.and_then(|rest| rest.strip_suffix("/close"));
+            let post = request.method == "POST";
+            match (fail_next.swap(0, Ordering::SeqCst), id) {
+                (0, Some(id)) if post => {
+                    (200, json!({"data":{"id":id,"session_id":id,"closed":true}}))
+                }
+                (0, None) if post && request.path == "/api/v1/sessions" => (
+                    201,
+                    json!({"data":{"session_id":request.body["session_id"]}}),
+                ),
+                (0, _) => (404, error("not_found")),
+                (status, _) => (status, error("refused")),
+            }
+        }
+
+        /// A service error envelope with `code`.
+        fn error(code: &str) -> Value {
+            json!({"error":{"code":code,"message":"refused","details":{},
+                "next_actions":[],"retryable":false}})
+        }
+
+        /// Records one request and writes the fake service's answer.
+        fn serve(mut stream: TcpStream, seen: &Mutex<Vec<Seen>>, fail_next: &AtomicU16) {
+            let (head, body) = read_request(&mut stream);
+            let request = record(&head, &body);
+            let (status, mut value) = answer(&request, fail_next);
+            seen.lock().unwrap().push(request);
+            value["request_id"] = json!("request");
+            value["server_time"] = json!("2026-01-01T00:00:00.000Z");
+            let payload = value.to_string();
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                payload.len()
+            );
+        }
+
+        /// Starts the fake service and saves session `local` (id `session-id`).
+        fn fixture() -> Fixture {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let origin = format!("http://{}", listener.local_addr().unwrap());
+            let (seen, fail_next) = (Arc::default(), Arc::new(AtomicU16::new(0)));
+            let (thread_seen, thread_fail): (Arc<Mutex<Vec<Seen>>>, _) =
+                (Arc::clone(&seen), Arc::clone(&fail_next));
+            std::thread::spawn(move || {
+                for stream in listener.incoming().flatten() {
+                    serve(stream, &thread_seen, &thread_fail);
+                }
+            });
+            let mut context = super::context();
+            context.binding.service_url = origin.clone();
+            context.origin = origin.clone();
+            context.client = CoordinatorClient::new(&origin, "fixture-token", true).unwrap();
+            let fixture = Fixture {
+                directory: tempfile::tempdir().unwrap(),
+                context,
+                seen,
+                fail_next,
+            };
+            fixture.save(&fixture.saved());
+            fixture
+        }
+
+        impl Fixture {
+            /// The saved session the fixture starts with.
+            fn saved(&self) -> state::SessionState {
+                state::SessionState::new(
+                    self.context.origin.clone(),
+                    "project".into(),
+                    "local".into(),
+                    self.context.credential_digest.clone(),
+                    SessionAuth {
+                        id: "session-id".into(),
+                        proof: "fixture-proof".into(),
+                    },
+                    "machine".into(),
+                    "harness".into(),
+                    vec!["code".into()],
+                )
+            }
+
+            /// The state file path of session `local`.
+            fn path(&self) -> PathBuf {
+                state::path_for(
+                    Some(self.directory.path()),
+                    &self.context.origin,
+                    "project",
+                    "local",
+                )
+                .unwrap()
+            }
+
+            /// Writes `saved` as session `local`'s state.
+            fn save(&self, saved: &state::SessionState) {
+                state::save(&self.path(), saved).unwrap();
+            }
+
+            /// Reads session `local`'s saved state.
+            fn load(&self) -> Option<state::SessionState> {
+                state::load(&self.path()).unwrap()
+            }
+
+            /// Parses a command line for session `local` in this state directory.
+            fn cli(&self, extra: &[&str]) -> Cli {
+                let directory = self.directory.path().to_str().unwrap();
+                let base = ["agent-coordinator", "--session", "local", "--state-dir"];
+                let arguments = base
+                    .into_iter()
+                    .chain([directory])
+                    .chain(extra.iter().copied());
+                Cli::try_parse_from(arguments).unwrap()
+            }
+
+            /// Runs `session close` for session `local`.
+            async fn close(&self) -> Result<Value, Failure> {
+                let cli = self.cli(&["session", "close"]);
+                run(&cli, &self.context, &SessionCommand::Close).await
+            }
+
+            /// The requests the fake service has received.
+            fn seen(&self) -> Vec<Seen> {
+                self.seen.lock().unwrap().clone()
+            }
+        }
+
+        /// `session close` parses and accepts no token or proof argument.
+        #[test]
+        fn close_parses_without_secret_arguments() {
+            let base = [
+                "agent-coordinator",
+                "--session",
+                "local",
+                "session",
+                "close",
+            ];
+            assert!(Cli::try_parse_from(base).is_ok());
+            for option in ["--token", "--proof", "--session-proof"] {
+                let arguments = base.into_iter().chain([option, "fixture-secret"]);
+                assert!(Cli::try_parse_from(arguments).is_err(), "{option}");
+            }
+        }
+
+        /// `session close` posts its own session's close with the session
+        /// headers, returns the service response, and marks the state closed.
+        #[tokio::test]
+        async fn close_posts_the_own_session_close_with_its_proof_and_marks_it_closed() {
+            let f = fixture();
+            let value = f.close().await.unwrap();
+            assert_eq!(
+                value["data"],
+                json!({"id":"session-id","session_id":"session-id","closed":true})
+            );
+            assert_eq!(value["request_id"], "request");
+            assert!(!value.to_string().contains("fixture-proof"));
+            assert!(!value.to_string().contains("fixture-token"));
+            let seen = f.seen();
+            assert_eq!(seen.len(), 1, "close must not register a fresh session");
+            let request = &seen[0];
+            assert_eq!(
+                (request.method.as_str(), request.path.as_str()),
+                ("POST", "/api/v1/sessions/session-id/close")
+            );
+            assert_eq!(
+                (request.session.as_str(), request.proof.as_str()),
+                ("session-id", "fixture-proof")
+            );
+            assert!(!request.key.is_empty());
+            assert_eq!(request.body, json!({}));
+            let saved = f.load().unwrap();
+            assert!(saved.closed);
+            assert!(saved.pending.is_none());
+            assert_eq!(saved.session.id, "session-id");
+        }
+
+        /// A closed session refuses a proof-presenting write without a
+        /// request, and `session close` still asks the service again.
+        #[tokio::test]
+        async fn a_closed_session_refuses_proof_commands_locally_but_closes_again() {
+            let f = fixture();
+            f.close().await.unwrap();
+            let cli = f.cli(&["retry"]);
+            let path = "/api/v1/projects/project/claims";
+            let failure = crate::mutate(&cli, &f.context, path, json!({}), true)
+                .await
+                .unwrap_err();
+            assert_eq!(failure.exit, 3);
+            assert_eq!(failure.output["error"]["code"], "session_closed");
+            assert_eq!(
+                f.seen().len(),
+                1,
+                "a closed session must not reach the service"
+            );
+            let value = f.close().await.unwrap();
+            assert_eq!(value["data"]["closed"], true);
+            let seen = f.seen();
+            assert_eq!(seen.len(), 2);
+            assert_eq!(seen[1].path, "/api/v1/sessions/session-id/close");
+            assert!(f.load().unwrap().closed);
+        }
+
+        /// A repeated close whose response is lost leaves a closed session
+        /// with a pending close, which `retry` replays with the same key.
+        #[tokio::test]
+        async fn retry_replays_a_lost_repeat_close_of_a_closed_session() {
+            let f = fixture();
+            f.close().await.unwrap();
+            f.fail_next.store(503, Ordering::SeqCst);
+            assert_eq!(f.close().await.unwrap_err().exit, 7);
+            let saved = f.load().unwrap();
+            assert!(saved.closed && saved.pending.is_some());
+            let value = crate::retry(&f.cli(&["retry"]), &f.context).await.unwrap();
+            assert_eq!(value["data"]["closed"], true);
+            let seen = f.seen();
+            assert_eq!(seen.len(), 3);
+            assert_eq!(seen[1].key, seen[2].key);
+            assert_ne!(seen[0].key, seen[1].key);
+            let saved = f.load().unwrap();
+            assert!(saved.closed && saved.pending.is_none());
+        }
+
+        /// A close whose response is lost completes, under the same key,
+        /// through `retry` or by repeating `session close`.
+        #[tokio::test]
+        async fn a_lost_close_response_completes_through_retry_or_a_repeat() {
+            for finish_with_retry in [true, false] {
+                let f = fixture();
+                f.fail_next.store(503, Ordering::SeqCst);
+                let failure = f.close().await.unwrap_err();
+                assert_eq!(failure.exit, 7);
+                let saved = f.load().unwrap();
+                assert!(!saved.closed);
+                assert!(saved.pending.is_some());
+                let value = if finish_with_retry {
+                    crate::retry(&f.cli(&["retry"]), &f.context).await.unwrap()
+                } else {
+                    f.close().await.unwrap()
+                };
+                assert_eq!(value["data"]["closed"], true);
+                let seen = f.seen();
+                assert_eq!(seen.len(), 2);
+                assert_eq!(seen[0].key, seen[1].key, "retry={finish_with_retry}");
+                assert_eq!(seen[1].path, "/api/v1/sessions/session-id/close");
+                let saved = f.load().unwrap();
+                assert!(saved.closed, "retry={finish_with_retry}");
+                assert!(saved.pending.is_none());
+            }
+        }
+
+        /// A name without saved state fails with a distinct code and never
+        /// registers or contacts the service.
+        #[tokio::test]
+        async fn close_without_saved_state_fails_without_contacting_the_service() {
+            let f = fixture();
+            std::fs::remove_file(f.path()).unwrap();
+            let failure = f.close().await.unwrap_err();
+            assert_eq!(failure.exit, 2);
+            assert_eq!(failure.output["error"]["code"], "local_session_missing");
+            assert!(f.seen().is_empty());
+            assert!(f.load().is_none(), "close must not register a session");
+        }
+
+        /// A close the service refuses leaves the saved session unmarked.
+        #[tokio::test]
+        async fn a_refused_close_keeps_the_session_open_locally() {
+            let f = fixture();
+            f.fail_next.store(401, Ordering::SeqCst);
+            let failure = f.close().await.unwrap_err();
+            assert_eq!(failure.exit, 3);
+            let saved = f.load().unwrap();
+            assert!(!saved.closed);
+            assert!(saved.pending.is_none());
+        }
+
+        /// Replacing a session closed by `session close` registers a fresh
+        /// session and clears the marker, as `connect` does.
+        #[tokio::test]
+        async fn replacing_a_closed_session_registers_a_fresh_open_one() {
+            let f = fixture();
+            f.close().await.unwrap();
+            let mut saved = f.load().unwrap();
+            let closed_id = crate::replace_closed_session(&f.context, &f.path(), &mut saved)
+                .await
+                .unwrap();
+            assert_eq!(closed_id, "session-id");
+            let saved = f.load().unwrap();
+            assert!(!saved.closed, "a fresh session must not inherit the marker");
+            assert_ne!(saved.session.id, "session-id");
+            let registration = f.seen().last().cloned().unwrap();
+            assert_eq!(registration.path, "/api/v1/sessions");
+            assert_eq!(registration.body["session_id"], saved.session.id.as_str());
+        }
     }
 }

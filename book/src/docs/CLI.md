@@ -1440,11 +1440,23 @@ launching. Other commands on a closed saved session fail with
 `authentication_required`; run `connect` again. A saved session with an
 unresolved mutation is never replaced; run `retry` first.
 
+`agent-coordinator --session LOCAL_NAME session close` closes this harness's own
+session at the service (`POST /api/v1/sessions/{id}/close` with the session
+proof), so the proof stops working, and marks the saved session closed. With
+`--json` it prints the service response. It goes through the mutation journal:
+complete a lost response with `retry` or by repeating the command. Closing again
+asks the service again and succeeds. It never registers a session; a name with
+no saved state fails with `local_session_missing` (exit `2`), and a name with an
+unresolved earlier mutation must run `retry` first. Afterwards, commands that
+present the proof fail locally with `session_closed` (exit `3`) until `connect`
+or the `mcp-client` launcher registers a fresh session. Release the session's
+work first: the service closes it regardless.
+
 `agent-coordinator sessions list` shows the open agent sessions bound to the
 bound project — every session that acknowledged its instructions or holds an
 attempt in it — most recently active first. Use it to see who is still working
 before a test, preflight or cutover. (The singular `session` command manages
-this harness's own local session state instead.)
+this harness's own session instead.)
 
 ```sh
 agent-coordinator sessions list

@@ -71,7 +71,7 @@ enum Command {
     /// `session adopt-mcp`, which adopts an MCP session.
     #[command(alias = "scaffold")]
     Adopt(adopt::AdoptArgs),
-    /// Diagnose, migrate, or adopt protected session state without renewing ownership.
+    /// Diagnose, migrate, adopt, or close this harness's protected session; none renews ownership.
     Session {
         #[command(subcommand)]
         command: session_adoption::SessionCommand,
@@ -3867,9 +3867,10 @@ pub(crate) fn session_closed(session_body: &Value) -> bool {
 
 /// Replaces a closed saved session with a fresh session identity and proof
 /// under the same local name, keeping its workstation, harness, capabilities
-/// and subagent identity, and returns the closed session's id. A closed
-/// session can never be reopened, and it cannot hold work: the service only
-/// closes idle sessions without attempts, jobs or reservations.
+/// and subagent identity, clears the local `closed` marker, and returns the
+/// closed session's id. A closed session can never be reopened. Maintenance
+/// closes only idle sessions without attempts, jobs or reservations; an
+/// explicit close or a credential rotation closes a session regardless.
 pub(crate) async fn replace_closed_session(
     context: &ContextData,
     session_path: &Path,
@@ -3887,6 +3888,7 @@ pub(crate) async fn replace_closed_session(
     let closed = std::mem::replace(&mut state.session, fresh);
     state.orientation = None;
     state.acknowledged = None;
+    state.closed = false;
     register_session(context, session_path, state).await?;
     Ok(closed.id)
 }
@@ -4019,13 +4021,15 @@ async fn request(
 }
 
 async fn retry(cli: &Cli, context: &ContextData) -> std::result::Result<Value, Failure> {
-    let (_session_lock, path, mut state) = load_required_state(cli, context)?;
+    // A closed session may still hold a repeated `session close` to replay.
+    let (_session_lock, path, mut state) = load_saved_state(cli, context)?;
     if state.pending.is_none() {
         return Err(Failure::invalid(
             "this harness session has no pending mutation",
         ));
     }
     let pending = state.pending.clone().expect("checked above");
+    let closes_session = session_adoption::closes_own_session(&state, &pending);
     let pending_path = Some(pending.path.clone());
     let job_intent = if is_job_registration(&pending.path) {
         let job_id = pending
@@ -4053,6 +4057,9 @@ async fn retry(cli: &Cli, context: &ContextData) -> std::result::Result<Value, F
     {
         state.acknowledged = state.orientation.clone();
         state::save(&path, &state).map_err(Failure::invalid)?;
+    }
+    if response.is_success() && closes_session {
+        session_adoption::mark_closed(&path, &mut state)?;
     }
     require_success(response)
 }
@@ -4180,7 +4187,30 @@ fn mutation_response_is_definitive(status: u16) -> bool {
     !(status == 429 || (300..400).contains(&status) || status >= 500)
 }
 
+/// Loads and locks this harness's saved session for a command that presents
+/// its proof, refusing one that `session close` has closed.
 fn load_required_state(
+    cli: &Cli,
+    context: &ContextData,
+) -> std::result::Result<(state::SessionLock, PathBuf, SessionState), Failure> {
+    let loaded = load_saved_state(cli, context)?;
+    if loaded.2.closed {
+        return Err(Failure::local(
+            3,
+            "session_closed",
+            format!(
+                "session {} was closed with `session close`; run connect to register a fresh session",
+                loaded.2.local_session
+            ),
+            false,
+        ));
+    }
+    Ok(loaded)
+}
+
+/// Loads and locks this harness's saved session, closed or not; fails when
+/// no state exists or it belongs to another binding, credential or name.
+fn load_saved_state(
     cli: &Cli,
     context: &ContextData,
 ) -> std::result::Result<(state::SessionLock, PathBuf, SessionState), Failure> {
