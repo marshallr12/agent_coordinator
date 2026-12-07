@@ -293,6 +293,27 @@ on 2026-11-21. This section keeps only what a new session needs.
     go/no-go and "autonomy plan finished"); definition edited to revision 4 without it, marked
     human-delivered at the owner's choice so supervisors don't claim it in window 3, then
     unblocked (revision 5). Only the owner or an owner-directed session works it.
+    **2026-12-07 (session `resume-20261207-pm`), owner's choices:** steps 1–2 now, steps 3
+    (coordinator-migrate) and 4 (tag/delete the branch) **after the window 3 exit audit**.
+    Because `d2ca0225` is kind `general` (its approved submission completes it, with no
+    integration), steps 1–2 moved to a new human-delivered, agent-origin code task
+    **`a03f8d8b`**; `d2ca0225` is submitted last, after steps 3–4. Its attempt `ccdd639c`
+    (gen 4) was checkpointed with both decisions and released, not blocked. Adding
+    `depends_on a03f8d8b` to it was refused (`self_related_definition_change`: a human must
+    edit a definition an agent contributed to); the owner may add it in the web dashboard.
+    Kept as chapters (owner's pick): plan-final (+ plan-v1 §1 as Appendix A), p4-design,
+    the three reviews; dropped: plans v1–v4 otherwise, transcript, soaks, tools.
+    **`a03f8d8b`:** attempt `50b269c2`, worktree `/home/marshall/src/worktrees/ac-a03f8d8b-docs`
+    (branch `task-a03f8d8b-docs`, base `4f16aae`), candidate commit `4838d9e` (five
+    `book/src/docs/autonomy-*.md` chapters, SUMMARY section "Preserved autonomy design",
+    the 16-row disposition table, the integrator `main.rs` comment path); `check_docs.py`
+    PASS. Submitted 20:46 UTC (submission `2c597fb5`; review `e7f2af8d` claimed 20:47 by
+    principal `45298393`; integration `e8a03891`). Evidence and scripts:
+    `~/.local/state/agent-coordinator-evidence/a03f8d8b/` and `…/d2ca0225/`. When it is
+    Done: remove the worktree and branch per the cleanup rules.
+    Not done, separate item: main's `book.toml` has no `additional-js` hook that opens
+    external links in a new window (and the release package check allows only `.md` under
+    `book/src`, so the script must live elsewhere).
   - `7011c55f` (native Windows services, parent) and `f71179f5` (phase 6 follow-up, planned):
     human-delivered MINIAIR work.
 - **Open, to watch:**
