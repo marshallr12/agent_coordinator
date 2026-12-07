@@ -2,6 +2,7 @@
 //! an in-code default, so the service starts from an empty configuration
 //! file; only the client account has no usable default, because the pipe
 //! serves nobody until the owner names it.
+use super::coordinator::launch_calls;
 use super::lifecycle::Limits;
 use super::pipe_policy::{checked_sid, pipe_path};
 use anyhow::{Result, ensure};
@@ -54,6 +55,10 @@ pub struct ServiceSettings {
     /// The publication broker's account, as SID text. Required with
     /// `publication_control_pipe`.
     pub publication_broker_sid: String,
+    /// The supervisor's launch-calls pipe below `\\.\pipe\`, to which a
+    /// launch's coordinator pipe forwards its calls. It is used only when
+    /// the `client_sid` account owns it.
+    pub launch_calls_pipe: String,
     /// Which launches the runner prepares: `any`, `implementer` or
     /// `reviewer`. An installed host runs one runner per role, each
     /// serving only its own (step 8b).
@@ -109,6 +114,7 @@ impl ServiceSettings {
             egress_broker_sid: String::new(),
             publication_control_pipe: String::new(),
             publication_broker_sid: String::new(),
+            launch_calls_pipe: launch_calls::DEFAULT_PIPE.into(),
         }
     }
 }
@@ -161,6 +167,7 @@ impl ServiceSettings {
             "windows_service.client_sid names no client account; the pipe would serve nobody"
         );
         checked_sid(&self.client_sid)?;
+        pipe_path(&self.launch_calls_pipe)?;
         self.egress()?;
         self.publication()?;
         ensure!(
@@ -330,6 +337,16 @@ mod tests {
         assert_eq!(read.table.serves, Serves::Reviewer);
         let unknown = toml::from_str::<Holder>("[table]\nnmae = 'x'");
         assert!(unknown.is_err(), "unknown entries are still refused");
+    }
+
+    #[test]
+    fn each_runner_forwards_to_the_supervisor_s_launch_calls_pipe_by_default() {
+        for settings in [ServiceSettings::default(), ServiceSettings::reviewer()] {
+            assert_eq!(settings.launch_calls_pipe, "agentc-supervisor-launch-calls");
+        }
+        let mut settings = valid();
+        settings.launch_calls_pipe = r"..\x".into();
+        assert!(settings.validate().is_err(), "not a plain pipe name");
     }
 
     #[test]

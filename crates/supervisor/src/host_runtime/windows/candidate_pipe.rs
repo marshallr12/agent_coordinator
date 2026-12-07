@@ -22,6 +22,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::Duration;
+use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent};
 
 /// How many commands of one reviewer launch run at once.
@@ -39,8 +40,10 @@ pub fn pipe_name(launch: &str) -> String {
     format!("agentc-candidate-{launch}")
 }
 
-/// What the serving threads share to learn that the launch is ending.
-struct Stop {
+/// What the serving threads share to learn that the launch is ending. A
+/// launch's coordinator pipe ([`super::launch_coordinator_pipe`]) ends its
+/// threads the same way.
+pub(super) struct Stop {
     /// A manual-reset event, so every thread's wait ends once it is set.
     event: Handle,
     asked: AtomicBool,
@@ -52,7 +55,7 @@ unsafe impl Sync for Stop {}
 
 impl Stop {
     /// An event nobody has set.
-    fn new() -> Result<Self> {
+    pub(super) fn new() -> Result<Self> {
         // SAFETY: no attributes and no name; a manual-reset event, not set.
         let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
         Ok(Self {
@@ -62,15 +65,20 @@ impl Stop {
     }
 
     /// Asks every thread to end and wakes the ones that wait.
-    fn ask(&self) -> Result<()> {
+    pub(super) fn ask(&self) -> Result<()> {
         self.asked.store(true, Ordering::SeqCst);
         // SAFETY: the event handle is live.
         check(unsafe { SetEvent(self.event.raw()) }, "SetEvent")
     }
 
     /// Whether the threads were asked to end.
-    fn asked(&self) -> bool {
+    pub(super) fn asked(&self) -> bool {
         self.asked.load(Ordering::SeqCst)
+    }
+
+    /// The event a pipe's waits end on once the threads are asked to end.
+    pub(super) fn wake(&self) -> HANDLE {
+        self.event.raw()
     }
 }
 
@@ -92,7 +100,7 @@ impl Server {
         candidate: Arc<Candidate>,
     ) -> Result<Self> {
         let stop = Arc::new(Stop::new()?);
-        let wake = Some(stop.event.raw());
+        let wake = Some(stop.wake());
         let name = pipe_name(launch);
         let pipes = Pipe::package_instances(&name, runner, package, INSTANCES, wake)
             .with_context(|| format!("create the candidate pipe {name}"))?;

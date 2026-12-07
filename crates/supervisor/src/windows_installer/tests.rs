@@ -548,6 +548,56 @@ fn another_layout_writes_its_names_directories_and_pipes() {
     );
 }
 
+/// The launch-calls pipe the supervisor and both runners are set to.
+fn launch_calls_pipes(settings: &Settings) -> [&str; 3] {
+    [
+        &settings.supervisor.launch_calls_pipe,
+        &settings.runner.launch_calls_pipe,
+        &settings.reviewer_runner.launch_calls_pipe,
+    ]
+    .map(String::as_str)
+}
+
+#[test]
+fn both_runners_forward_to_the_supervisor_s_own_launch_calls_pipe() {
+    let default = &desired().settings;
+    let text = config_text::merged(None, default).unwrap();
+    assert_eq!(
+        launch_calls_pipes(default),
+        ["agentc-supervisor-launch-calls"; 3]
+    );
+    assert!(!text.contains("launch_calls_pipe"), "a default is written");
+    let layout = Layout {
+        prefix: "agentc-t1".into(),
+        ..Layout::default()
+    };
+    let prefixed = Desired::new(layout, inputs(), "ab".repeat(32), None).unwrap();
+    let settings = &prefixed.settings;
+    assert_eq!(
+        launch_calls_pipes(settings),
+        ["agentc-t1-supervisor-launch-calls"; 3]
+    );
+    let text = config_text::merged(None, settings).unwrap();
+    assert_eq!(Settings::parse(&text).unwrap(), *settings);
+    let mut file: toml::Table = text.parse().unwrap();
+    for table in [
+        "windows_supervisor",
+        "windows_service",
+        "windows_reviewer_service",
+    ] {
+        let entries = file[table].as_table_mut().unwrap();
+        entries.insert("launch_calls_pipe".into(), "agentc-other".into());
+    }
+    let edited = toml::to_string(&file).unwrap();
+    let changed = config_text::changed(Some(&edited), settings).unwrap();
+    let expected = [
+        "windows_reviewer_service.launch_calls_pipe",
+        "windows_service.launch_calls_pipe",
+        "windows_supervisor.launch_calls_pipe",
+    ];
+    assert_eq!(changed, expected, "every one is managed");
+}
+
 #[test]
 fn a_session_that_is_not_elevated_is_refused_and_nothing_is_read() {
     let desired = desired();

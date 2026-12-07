@@ -54,6 +54,12 @@
 # The publication broker's account, as SID text. Required with
 # publication_control_pipe.
 # publication_broker_sid = ""
+# The supervisor's launch-calls pipe, below \\.\pipe\ (its
+# windows_supervisor.launch_calls_pipe). A launch prepared with a coordinator
+# pipe of its own is told that pipe's path in AGENTC_COORDINATOR_PIPE, and
+# the runner forwards each of its calls here. The pipe is used only when the
+# client_sid account owns it.
+# launch_calls_pipe = "agentc-supervisor-launch-calls"
 # Which launches this runner prepares: "any", "implementer" or "reviewer".
 # An installed host runs this runner for implementers and the one below for
 # reviewers; "any" is a single runner for both, as in development.
@@ -76,6 +82,7 @@
 # egress_broker_sid = ""
 # publication_control_pipe = ""
 # publication_broker_sid = ""
+# launch_calls_pipe = "agentc-supervisor-launch-calls"
 # serves = "reviewer"
 
 [windows_supervisor]

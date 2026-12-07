@@ -5,10 +5,10 @@
 //! only the runner and the configured client account
 //! ([`crate::service::pipe_policy::descriptor`]). A pipe that cannot be
 //! created that way is not created at all: there is no pipe with a default
-//! access list to fall back on. A reviewer launch's candidate pipe
-//! ([`Pipe::package_instances`]) is the one pipe with several instances,
-//! each made by this process under the same access list and served by its
-//! own thread.
+//! access list to fall back on. A reviewer launch's candidate pipe and a
+//! launch's coordinator pipe ([`Pipe::package_instances`]) have several
+//! instances, each made by this process under the same access list and
+//! served by its own thread.
 //!
 //! A connection is served only through a [`Session`], and a session exists
 //! only once Windows has told the pipe which account and which process

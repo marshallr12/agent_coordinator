@@ -7,12 +7,13 @@
 //! Every launch is journaled before it starts ([`super::journal`]). When the
 //! runner's input ends, the runner exits, its job handles close and Windows
 //! ends every launch it held.
-use super::broker::{Role, checked_digests};
+use super::broker::{Role, checked_digests, credential_digest};
 use super::candidate::{self, Candidate, CandidateSpec, Tuning};
 use super::candidate_pipe::{self, Server};
 use super::desktop::StationNotOurs;
 use super::egress_admission::{Admissions, BrokerRoute, EgressRoute};
 use super::journal::{CandidateRecord, Entry, Journal, Stage};
+use super::launch_coordinator_pipe::{self as coordinator_pipe, Caller, Route};
 use super::launcher::{LaunchSpec, Launcher, Prepared, Seen, job_owner};
 use super::process::Command;
 use super::reader::{PathRefused, validated_read};
@@ -22,6 +23,7 @@ use crate::candidate::capability::Runner as Readiness;
 use crate::host_runtime::Recovery;
 use crate::service::drain::Fleet;
 use crate::service::lifecycle::{Kind, Refused};
+use crate::service::pipe_policy::pipe_path;
 use crate::service::settings::Serves;
 use crate::service::startup::{Judged, Ledger, Verdict};
 use anyhow::{Context, Result, bail, ensure};
@@ -40,6 +42,56 @@ fn role_name(role: Role) -> &'static str {
         Role::Implementer => "implementer",
         Role::Reviewer => "reviewer",
     }
+}
+
+/// The variables that carry a coordinator credential, which no launch's
+/// environment may name in any case.
+const CREDENTIAL_VARIABLES: [&str; 3] = [
+    "AGENT_COORDINATOR_TOKEN",
+    "AGENT_COORDINATOR_MCP_TOKEN",
+    "AGENT_COORDINATOR_MCP_SESSION_PROOF",
+];
+
+/// Refuses to start `launch` with an `environment` that names a variable
+/// of [`CREDENTIAL_VARIABLES`], compared without regard to case as Windows
+/// compares them, or holds a value whose digest ([`credential_digest`]) is
+/// one of `known_digests`. The refusal names the variable, never its value.
+fn refuse_credentials(
+    launch: &str,
+    environment: &BTreeMap<String, String>,
+    known_digests: &[String],
+) -> Result<()> {
+    let credential = |name: &String| {
+        CREDENTIAL_VARIABLES
+            .iter()
+            .any(|v| v.eq_ignore_ascii_case(name))
+    };
+    for (name, value) in environment {
+        ensure!(
+            !credential(name),
+            "launch {launch} is not started: its environment names {name}, a coordinator \
+             credential variable"
+        );
+        ensure!(
+            !known_digests.contains(&credential_digest(value)),
+            "launch {launch} is not started: its environment's {name} holds a coordinator \
+             credential"
+        );
+    }
+    Ok(())
+}
+
+/// The caller of `launch`'s coordinator pipe when the launch asks for one
+/// (`wanted`), with its journaled `role`; a launch without a role is
+/// refused one.
+fn coordinator_caller(launch: &str, wanted: bool, role: Option<Role>) -> Result<Option<Caller>> {
+    if !wanted {
+        return Ok(None);
+    }
+    let role = role.with_context(|| {
+        format!("launch {launch} asks for a coordinator pipe and has no role; it is not prepared")
+    })?;
+    Ok(Some(Caller::new(launch, role)))
 }
 
 /// One request to the runner.
@@ -64,13 +116,19 @@ pub enum Request {
         /// The coordinator task the launch works on, journaled with it.
         #[serde(default)]
         task: Option<String>,
-        /// Digests of the coordinator credentials the launch is given,
-        /// journaled with it for the publication broker's secret scan.
+        /// Digests of the coordinator credentials the host holds for the
+        /// launch, journaled with it for the publication broker's secret
+        /// scan; a `start` whose environment holds one is refused.
         #[serde(default)]
         known_digests: Vec<String>,
         /// A reviewer launch's candidate, prepared with it.
         #[serde(default)]
         candidate: Option<Box<CandidateSpec>>,
+        /// Whether the launch gets a coordinator pipe of its own
+        /// ([`coordinator_pipe`]); it must then have a role. A request
+        /// that leaves it out asks for none.
+        #[serde(default)]
+        coordinator: bool,
     },
     /// Open a file with an inheritable handle held for the launch.
     HoldFile { launch: String, path: PathBuf },
@@ -159,8 +217,8 @@ impl Request {
 
 /// What the caller of `prepare` says a launch is for: the exact source
 /// revision, the coordinator attempt and generation, the side of the
-/// review, the task and the digests of the credentials the launch is given.
-/// Journaled; only the digests' form is checked.
+/// review, the task and the digests of the credentials the host holds for
+/// it. Journaled; at `prepare` only the digests' form is checked.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Purpose {
     source: Option<String>,
@@ -213,6 +271,11 @@ pub struct Runner {
     publication: Admissions,
     /// The launches this runner prepares, by role.
     serves: Serves,
+    /// The coordinator pipes of this run's launches that asked for one.
+    coordinators: BTreeMap<String, coordinator_pipe::Server>,
+    /// The supervisor's launch-calls pipe the coordinator pipes forward
+    /// to; `None` has them answer every call `coordinator_unavailable`.
+    launch_calls: Option<Route>,
 }
 
 /// A reviewer launch's candidate and the threads that serve its pipe.
@@ -248,7 +311,16 @@ impl Runner {
             egress: Admissions::default(),
             publication: Admissions::default(),
             serves: Serves::Any,
+            coordinators: BTreeMap::new(),
+            launch_calls: None,
         })
+    }
+
+    /// This runner, forwarding its launches' coordinator calls on `route`;
+    /// a new runner forwards them nowhere.
+    pub fn with_launch_calls(mut self, route: Option<Route>) -> Self {
+        self.launch_calls = route;
+        self
     }
 
     /// This runner, preparing only the launches `serves` admits; a new
@@ -298,8 +370,10 @@ impl Runner {
                 task,
                 known_digests,
                 candidate,
+                coordinator,
             } => {
                 checked_digests(&known_digests)?;
+                let caller = coordinator_caller(&launch, coordinator, role)?;
                 let purpose = Purpose {
                     source,
                     attempt,
@@ -308,7 +382,8 @@ impl Runner {
                     task,
                     known_digests,
                 };
-                self.prepare(&launch, spec, purpose, candidate.map(|spec| *spec))
+                let candidate = candidate.map(|spec| *spec);
+                self.prepare(&launch, spec, purpose, (candidate, caller))
             }
             Request::HoldFile { launch, path } => {
                 let handle = self.launcher.hold_file(&launch, &path)?;
@@ -387,14 +462,15 @@ impl Runner {
     }
 
     /// Prepares a launch, and a reviewer launch's candidate with it, and
-    /// journals both. An id an earlier runner journaled is refused: that
-    /// launch is judged by `recover`, never started again.
+    /// journals both; a launch `caller` names gets its coordinator pipe.
+    /// An id an earlier runner journaled is refused: that launch is judged
+    /// by `recover`, never started again.
     fn prepare(
         &mut self,
         launch: &str,
         spec: LaunchSpec,
         purpose: Purpose,
-        candidate: Option<CandidateSpec>,
+        (candidate, caller): (Option<CandidateSpec>, Option<Caller>),
     ) -> Result<Value> {
         let role = purpose.role.map(role_name);
         ensure!(
@@ -428,7 +504,7 @@ impl Runner {
             candidate: record,
             ..purpose.entry(launch, profile, &prepared)
         };
-        self.journal_or_undo(launch, &entry, candidate)?;
+        self.journal_or_undo(&entry, candidate, caller)?;
         let mut answer = serde_json::to_value(prepared)?;
         if let Some(candidate) = &entry.candidate {
             answer["candidate_package_sid"] = json!(candidate.package_sid);
@@ -502,28 +578,88 @@ impl Runner {
         }
     }
 
-    /// Journals a just prepared launch; if that fails the launch and its
-    /// candidate are undone, directories included, so nothing exists that
-    /// the journal does not name.
+    /// Starts the coordinator pipe of a just prepared launch when `caller`
+    /// asks for one, then journals the launch; if either fails the launch,
+    /// its candidate and its pipe are undone, directories included, so
+    /// nothing exists that the journal does not name.
     fn journal_or_undo(
         &mut self,
-        launch: &str,
         entry: &Entry,
         candidate: Option<Served>,
+        caller: Option<Caller>,
     ) -> Result<()> {
+        let owner = self.launcher.owner().to_owned();
+        let package = (owner.as_str(), entry.package_sid.as_str());
+        let route = self.launch_calls.as_ref();
+        let started = caller.map(|caller| coordinator_pipe::Server::start(caller, package, route));
+        let pipe = match started.transpose() {
+            Ok(pipe) => pipe,
+            Err(error) => return Err(self.undo_prepared(entry, candidate, error)),
+        };
         if let Err(error) = self.journal.save(entry) {
-            if let Some(Ok(candidate)) = candidate.map(Served::into_candidate) {
-                let _ = candidate.retire(&mut self.launcher);
+            if let Some(pipe) = pipe {
+                pipe.stop();
             }
-            let _ = self.launcher.cleanup(launch);
-            let _ = remove_directories(entry);
-            return Err(error);
+            return Err(self.undo_prepared(entry, candidate, error));
         }
+        self.keep(&entry.launch, candidate, pipe);
+        Ok(())
+    }
+
+    /// Undoes a just prepared launch that is not journaled, and its
+    /// candidate, directories included; returns `error`, the reason.
+    fn undo_prepared(
+        &mut self,
+        entry: &Entry,
+        candidate: Option<Served>,
+        error: anyhow::Error,
+    ) -> anyhow::Error {
+        if let Some(Ok(candidate)) = candidate.map(Served::into_candidate) {
+            let _ = candidate.retire(&mut self.launcher);
+        }
+        let _ = self.launcher.cleanup(&entry.launch);
+        let _ = remove_directories(entry);
+        error
+    }
+
+    /// Holds a journaled launch of this run, with its candidate and its
+    /// coordinator pipe when it has them.
+    fn keep(
+        &mut self,
+        launch: &str,
+        candidate: Option<Served>,
+        pipe: Option<coordinator_pipe::Server>,
+    ) {
         if let Some(served) = candidate {
             self.candidates.insert(launch.to_owned(), served);
         }
+        if let Some(pipe) = pipe {
+            self.coordinators.insert(launch.to_owned(), pipe);
+        }
         self.mine.insert(launch.to_owned());
-        Ok(())
+    }
+
+    /// Stops `launch`'s coordinator pipe, if this run serves one, so its
+    /// name is gone and the launch's calls go nowhere.
+    fn close_coordinator(&mut self, launch: &str) {
+        if let Some(pipe) = self.coordinators.remove(launch) {
+            pipe.stop();
+        }
+    }
+
+    /// `command` with the full path of `launch`'s coordinator pipe in
+    /// [`coordinator_pipe::VARIABLE`], when the launch has one, in place of
+    /// any variable of that name in another case.
+    fn with_coordinator_pipe(&self, launch: &str, command: &Command) -> Result<Command> {
+        let mut command = command.clone();
+        if self.coordinators.contains_key(launch) {
+            let variable = coordinator_pipe::VARIABLE;
+            let path = pipe_path(&coordinator_pipe::pipe_name(launch))?;
+            let environment = &mut command.environment;
+            environment.retain(|name, _| !name.eq_ignore_ascii_case(variable));
+            environment.insert(variable.to_owned(), path);
+        }
+        Ok(command)
     }
 
     /// Retires this run's candidate of `launch`, if it has one: its pipe's
@@ -576,14 +712,18 @@ impl Runner {
         (self.journal.load(launch)).with_context(|| format!("launch {launch} has no journal entry"))
     }
 
-    /// Starts a prepared launch once its candidate runner and, when they
-    /// are configured, the egress and publication brokers allow it. A start
-    /// that fails gives up the brokers' admissions again.
+    /// Starts a prepared launch once its environment holds no coordinator
+    /// credential ([`refuse_credentials`]) and its candidate runner and,
+    /// when they are configured, the egress and publication brokers allow
+    /// it. A launch with a coordinator pipe is told its path. A start that
+    /// fails gives up the brokers' admissions again.
     fn start(&mut self, launch: &str, command: &Command, listed: &[u64]) -> Result<Value> {
         let entry = self.entry(launch)?;
+        refuse_credentials(launch, &command.environment, &entry.known_digests)?;
         ensure!(!self.launcher.runs(launch)?, "launch {launch} already runs");
         self.refuse_broken_candidate(launch)?;
-        let command = self.egress.admit(&entry, command)?;
+        let command = self.with_coordinator_pipe(launch, command)?;
+        let command = self.egress.admit(&entry, &command)?;
         let started = self
             .publication
             .admit(&entry, &command)
@@ -645,10 +785,11 @@ impl Runner {
         }
     }
 
-    /// Empties the launch's job and journals the end once Windows reports
-    /// the job empty.
+    /// Stops the launch's coordinator pipe, empties the launch's job and
+    /// journals the end once Windows reports the job empty.
     fn terminate(&mut self, launch: &str) -> Result<Value> {
         let mut entry = self.entry(launch)?;
+        self.close_coordinator(launch);
         let quiescent = self.launcher.terminate(launch)?;
         if quiescent {
             entry.stage = Stage::Ended;
@@ -661,8 +802,11 @@ impl Runner {
     /// With `remove`, its two directories go first, and only once the
     /// launcher no longer holds the launch: a launch that could not be
     /// ended keeps its directories and its entry, and the request fails.
+    /// The launch's coordinator pipe is stopped first, before its candidate
+    /// is retired.
     fn cleanup(&mut self, launch: &str, remove: bool) -> Result<Value> {
         let entry = self.entry(launch)?;
+        self.close_coordinator(launch);
         self.retire_candidate(launch)?;
         let egress = self.egress.release(launch);
         let publication = self.publication.release(launch);
@@ -851,7 +995,9 @@ impl Fleet for Runner {
             )
     }
 
+    /// Stops the launch's coordinator pipe and ends every process of it.
     fn kill(&mut self, launch: &str) -> Result<()> {
+        self.close_coordinator(launch);
         self.launcher.kill(launch)
     }
 
@@ -1049,5 +1195,193 @@ mod tests {
         );
         assert_eq!(entry.package_sid, prepared.package_sid);
         assert_eq!(entry.stage, Stage::Prepared);
+    }
+
+    /// Whether a `prepare` request asks for a coordinator pipe.
+    fn coordinator_of(request: Request) -> bool {
+        let Request::Prepare { coordinator, .. } = request else {
+            panic!("not a prepare request");
+        };
+        coordinator
+    }
+
+    #[test]
+    fn a_coordinator_pipe_is_asked_for_only_with_a_role_and_older_requests_ask_for_none() {
+        assert!(!coordinator_of(prepare(json!({}))));
+        let asked = json!({"coordinator": true, "role": "implementer"});
+        assert!(coordinator_of(prepare(asked)));
+        // This runner also refuses a launch without a role, after the
+        // coordinator check, so the launcher is never reached.
+        let state = tempfile::tempdir().unwrap();
+        let mut runner = Runner::new(state.path())
+            .unwrap()
+            .serving(Serves::Implementer);
+        let roleless = runner.handle(prepare(json!({"coordinator": true})));
+        let refused = format!("{:#}", roleless.unwrap_err());
+        assert!(
+            refused.contains("coordinator pipe and has no role"),
+            "{refused}"
+        );
+        assert_eq!(runner.journal.load("l1"), None, "nothing was journaled");
+    }
+
+    /// An environment of the variables `pairs` names.
+    fn environment(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        let owned = pairs
+            .iter()
+            .map(|(n, v)| ((*n).to_owned(), (*v).to_owned()));
+        owned.collect()
+    }
+
+    #[test]
+    fn an_environment_naming_a_credential_variable_in_any_case_is_refused() {
+        let names = [
+            "AGENT_COORDINATOR_TOKEN",
+            "AGENT_COORDINATOR_MCP_TOKEN",
+            "AGENT_COORDINATOR_MCP_SESSION_PROOF",
+            "agent_coordinator_token",
+            "Agent_Coordinator_Mcp_Session_Proof",
+        ];
+        for name in names {
+            let given = environment(&[("PATH", "x"), (name, "value-7")]);
+            let refused = refuse_credentials("l1", &given, &[])
+                .unwrap_err()
+                .to_string();
+            assert!(refused.contains(name), "{refused}");
+            assert!(
+                !refused.contains("value-7"),
+                "the value is named: {refused}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_environment_holding_a_known_credential_is_refused_without_its_value() {
+        let known = [credential_digest("other"), credential_digest("token-a")];
+        let given = environment(&[("PATH", "x"), ("HARMLESS", "token-a")]);
+        let refused = refuse_credentials("l1", &given, &known)
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains("HARMLESS"), "{refused}");
+        assert!(
+            !refused.contains("token-a"),
+            "the value is named: {refused}"
+        );
+    }
+
+    #[test]
+    fn a_clean_environment_is_accepted() {
+        let known = [credential_digest("token-a")];
+        let given = environment(&[
+            ("PATH", "x"),
+            ("AGENT_COORDINATOR_CANDIDATE_PUSH_SOCKET", r"\\.\pipe\p"),
+            ("AGENT_COORDINATOR_TOKEN_DIR", "token-b"),
+        ]);
+        refuse_credentials("l1", &given, &known).unwrap();
+        refuse_credentials("l1", &BTreeMap::new(), &known).unwrap();
+    }
+
+    /// A launch id no other test or run uses, starting with `kind`.
+    fn unique(kind: &str) -> String {
+        format!("{kind}-{}", uuid::Uuid::new_v4().simple())
+    }
+
+    /// Has `runner` hold `launch` as prepared, with nothing made for it, its
+    /// credentials' digests `digests` journaled.
+    fn held(runner: &mut Runner, launch: &str, digests: &[String]) {
+        let prepared = Prepared {
+            package_sid: "S-1-15-2-1".into(),
+            desktop: r"s\d".into(),
+            job_owner: "runner:10:500".into(),
+        };
+        let purpose = Purpose {
+            role: Some(Role::Implementer),
+            known_digests: digests.to_vec(),
+            ..Purpose::default()
+        };
+        let entry = purpose.entry(launch, "agentc.test".into(), &prepared);
+        runner.journal.save(&entry).unwrap();
+        runner.mine.insert(launch.to_owned());
+    }
+
+    /// A `start` request for `launch` with `environment`.
+    fn start_with(launch: &str, environment: &BTreeMap<String, String>) -> Request {
+        let request = json!({"op": "start", "launch": launch, "argv": ["fixture.exe"],
+                             "directory": "w", "environment": environment, "output": "w/o.log"});
+        serde_json::from_value(request).unwrap()
+    }
+
+    #[test]
+    fn a_start_with_a_credential_in_its_environment_is_refused_before_anything_is_made() {
+        let state = tempfile::tempdir().unwrap();
+        let mut runner = Runner::new(state.path()).unwrap();
+        held(&mut runner, "l1", &[credential_digest("token-a")]);
+        for given in [[("AGENT_COORDINATOR_TOKEN", "t")], [("HOME_X", "token-a")]] {
+            let request = start_with("l1", &environment(&given));
+            let refused = format!("{:#}", runner.handle(request).unwrap_err());
+            assert!(
+                refused.contains("is not started: its environment"),
+                "{refused}"
+            );
+            let entry = runner.journal.load("l1").unwrap();
+            assert_eq!(entry.stage, Stage::Prepared, "the start was journaled");
+        }
+        let clean = start_with("l1", &environment(&[("PATH", "x")]));
+        let failed = format!("{:#}", runner.handle(clean).unwrap_err());
+        assert!(!failed.contains("its environment"), "{failed}");
+    }
+
+    /// Opens the pipe `name` as a launch would.
+    fn open_pipe(name: &str) -> std::io::Result<std::fs::File> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let mut options = std::fs::OpenOptions::new();
+        options.access_mode(crate::service::pipe_policy::CLIENT_ACCESS);
+        options.open(pipe_path(name).unwrap())
+    }
+
+    /// Gives `launch` at `runner` a coordinator pipe this account can open.
+    fn serve_coordinator(runner: &mut Runner, launch: &str) {
+        let me = super::super::token::current_user_sid().unwrap();
+        let caller = Caller::new(launch, Role::Implementer);
+        let pipe = coordinator_pipe::Server::for_account(caller, &me).unwrap();
+        runner.coordinators.insert(launch.to_owned(), pipe);
+    }
+
+    #[test]
+    fn only_a_launch_with_a_coordinator_pipe_is_told_its_path() {
+        let state = tempfile::tempdir().unwrap();
+        let mut runner = Runner::new(state.path()).unwrap();
+        let launch = unique("told");
+        serve_coordinator(&mut runner, &launch);
+        let command = Command {
+            argv: vec!["fixture.exe".into()],
+            directory: "w".into(),
+            environment: environment(&[("agentc_coordinator_pipe", "forged"), ("PATH", "x")]),
+            output: "w/o.log".into(),
+        };
+        let told = runner.with_coordinator_pipe(&launch, &command).unwrap();
+        let path = format!(r"\\.\pipe\agentc-coordinator-{launch}");
+        let expected = environment(&[("AGENTC_COORDINATOR_PIPE", path.as_str()), ("PATH", "x")]);
+        assert_eq!(told.environment, expected);
+        let other = runner.with_coordinator_pipe("other", &command).unwrap();
+        assert_eq!(other, command, "a launch without a pipe is told nothing");
+        runner.close_coordinator(&launch);
+    }
+
+    #[test]
+    fn cleanup_and_terminate_remove_the_launch_s_coordinator_pipe() {
+        let state = tempfile::tempdir().unwrap();
+        let mut runner = Runner::new(state.path()).unwrap();
+        for op in ["cleanup", "terminate"] {
+            let launch = unique(op);
+            held(&mut runner, &launch, &[]);
+            serve_coordinator(&mut runner, &launch);
+            let name = coordinator_pipe::pipe_name(&launch);
+            drop(open_pipe(&name).expect("the pipe is there before"));
+            let request = json!({"op": op, "launch": launch});
+            let _ = runner.handle(serde_json::from_value(request).unwrap());
+            let gone = open_pipe(&name).unwrap_err();
+            assert_eq!(gone.raw_os_error(), Some(2), "{op}: {gone}");
+        }
     }
 }

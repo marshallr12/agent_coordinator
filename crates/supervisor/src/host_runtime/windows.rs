@@ -31,7 +31,9 @@
 //! broker over a pipe of its own that admits only the launch's token
 //! ([`broker`]). The supervisor's launch-calls pipe admits only the two
 //! runner accounts and answers each launch call forwarded on it
-//! ([`launch_calls_pipe`]).
+//! ([`launch_calls_pipe`]). A launch reaches it only through a coordinator
+//! pipe of its own, which its runner serves to the launch's token alone and
+//! forwards from ([`launch_coordinator_pipe`]).
 //!
 //! [`WindowsHost`] is the [`HostRuntime`] over one [`launcher::Launcher`].
 //! No provider harness is supported on Windows yet, so what a launch runs
@@ -53,6 +55,7 @@ pub mod installer;
 pub mod job;
 pub mod journal;
 pub mod launch_calls_pipe;
+pub mod launch_coordinator_pipe;
 pub mod launcher;
 pub mod pipe;
 pub mod pipe_client;

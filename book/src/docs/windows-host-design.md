@@ -2163,8 +2163,8 @@ coordinator client and the CLI processes it starts, as in step 8a.
 - *A coordinator pipe per launch.* At `prepare` the role's runner creates a
   pipe for the launch. Its access list admits the runner's account carrying
   exactly that launch's package, as the reviewer's candidate pipe does. The
-  pipe's name reaches the launch in its environment; no secret does. The
-  runner removes the pipe at cleanup.
+  pipe's path reaches the launch in `AGENTC_COORDINATOR_PIPE`; no secret
+  does. The runner removes the pipe at cleanup.
 - *The runner forwards; the supervisor calls.* The runner passes each
   request on to a new supervisor pipe, which only the two runner accounts
   may open. It names the launch from its own journal, never from the

@@ -20,6 +20,7 @@
 //! to [`MAX_WAIT_MS`] whatever the service is doing ([`admitted`]), and the
 //! client asks again.
 use super::egress_admission::{BrokerRoute, EgressRoute};
+use super::launch_coordinator_pipe::Route;
 use super::pipe::{Accepted, Line, Pipe, Session};
 use super::runner::{Request, Runner, answer};
 use super::scm::{self, Host};
@@ -85,12 +86,20 @@ fn open(
     let mut runner = Runner::new(&settings.state_dir)?
         .serving(settings.serves)
         .with_egress(egress_route(settings)?)
-        .with_publication(publication_route(settings)?);
+        .with_publication(publication_route(settings)?)
+        .with_launch_calls(Some(launch_calls_route(settings)?));
     let settled = startup::settle(&mut runner)?;
     for line in settled.lines() {
         log.line(&line);
     }
     Ok((pipe, runner))
+}
+
+/// The supervisor's launch-calls pipe the settings name, which the
+/// launches' coordinator pipes forward to; the client account, the
+/// supervisor's, must own it.
+fn launch_calls_route(settings: &ServiceSettings) -> Result<Route> {
+    Route::new(&settings.launch_calls_pipe, &settings.client_sid)
 }
 
 /// The egress broker the settings name, which every launch must then be

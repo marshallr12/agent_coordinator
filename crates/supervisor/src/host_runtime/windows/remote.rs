@@ -234,7 +234,10 @@ impl<P: Planner, L: Link> HostRuntime for RemoteHost<P, L> {
     /// coordinator credentials the planner names for the launch go with it
     /// as `known_digests`, which the runner journals and the publication
     /// broker's secret scan refuses; a launch whose planner names none
-    /// sends no such field.
+    /// sends no such field. Every launch asks for a coordinator pipe of its
+    /// own (`coordinator`), through which its runner forwards its calls to
+    /// this supervisor's launch-calls pipe; while no coordinator loop
+    /// serves that pipe, each call is answered `coordinator_unavailable`.
     fn prepare(&mut self, launch: &Launch) -> Result<StartIntent> {
         let (spec, command) = self.planner.plan(launch)?;
         let digests = self.credential_digests(launch)?;
@@ -242,6 +245,7 @@ impl<P: Planner, L: Link> HostRuntime for RemoteHost<P, L> {
         request["spec"] = serde_json::to_value(&spec)?;
         request["role"] = json!(Role::Implementer);
         request["task"] = json!(launch.suggestion.task);
+        request["coordinator"] = json!(true);
         if !digests.is_empty() {
             request["known_digests"] = json!(digests);
         }
@@ -510,6 +514,7 @@ mod tests {
         assert_eq!(asked[0]["spec"]["less_privileged"], true);
         assert_eq!(asked[0]["role"], "implementer");
         assert_eq!(asked[0]["task"], launch.suggestion.task);
+        assert_eq!(asked[0]["coordinator"], true, "a coordinator pipe");
         for unknown in ["attempt", "generation"] {
             assert!(asked[0].get(unknown).is_none(), "{unknown} was sent");
         }
