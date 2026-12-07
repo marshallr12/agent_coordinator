@@ -69,9 +69,9 @@ on 2026-11-21. This section keeps only what a new session needs.
   artifact `2a53b11a` (pinned); local copies in `rollout-6f22005/dashboard-demo-20261207/`. Attempt
   `de84f9b2` resubmitted (submission `3a5a6281`, named reviewer subagent
   `rollout-reviewer-40f6fb6c-2`, session `d3dbff21`); review activity `538ee31c` **approved
-  17:21:58 UTC, task Done**. Advisory findings: artifact `fdcb5979`'s `target_note` is still wrong
-  (main had `3744182` and `a54785b`, migration `0052`, undeployed; the correction is only in the
-  submissions); future dashboard demos should also capture a full-window screenshot with the
+  17:21:58 UTC, task Done**. Advisory findings: artifact `fdcb5979`'s `target_note` is wrong
+  (main had `3744182` and `a54785b`, migration `0052`, undeployed); corrigendum artifact
+  `5a55e073` (pinned, on the task) records the correction; future dashboard demos should also capture a full-window screenshot with the
   address bar. A task-only artifact (no job) is `artifacts reserve` then `artifacts upload`;
   `artifacts publish` refuses without a producer `job_id`.
 - **Review of this session's submissions:** oracle-1's contained reviewer claims within seconds
@@ -289,7 +289,10 @@ on 2026-11-21. This section keeps only what a new session needs.
       refuses an unknown applied migration), not the binaries alone. Not done: no rollout
       task, no release run, no host or production access.
     - `daa42f71` (Windows phase 6d) is Done; follow-up `f71179f5` is planned (MINIAIR work).
-  - `d2ca0225`: blocked on the owner confirming the autonomy plan is finished.
+  - `d2ca0225`: **ready, human-delivered (2026-12-07).** The owner removed its start gate (P6
+    go/no-go and "autonomy plan finished"); definition edited to revision 4 without it, marked
+    human-delivered at the owner's choice so supervisors don't claim it in window 3, then
+    unblocked (revision 5). Only the owner or an owner-directed session works it.
   - `7011c55f` (native Windows services, parent) and `f71179f5` (phase 6 follow-up, planned):
     human-delivered MINIAIR work.
 - **Open, to watch:**
