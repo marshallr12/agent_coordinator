@@ -1860,7 +1860,9 @@ after this list, in the two installed rounds.
   running, with exactly `SeChangeNotifyPrivilege` and
   `SeImpersonatePrivilege`.
 - Decided, not built: step 8c is to put each role's coordinator credential
-  where only that role's runner can open it.
+  where only that role's runner can open it. Replaced by
+  [step 8c's decision](#step-8c-coordinator-credentials-for-launches-decided-2026-12-07):
+  the supervisor holds both roles' credentials and no runner account does.
 - Built (`7a21674`): each runner has its own protected state directory,
   launch journal, pipe (admitting only the supervisor) and configuration
   table (`[windows_service]` with `serves = "implementer"`,
@@ -2028,7 +2030,14 @@ The canaries were then removed, the keys while the runners still ran.
 `uninstall` removed the five services and both trees, found no launch
 profile, and exited 1 with exactly the five service profiles pending. The
 after baseline equalled the before baseline, the five loaded profiles
-included. They are removed by `uninstall` after the owner's next restart.
+included. After the owner's restart, on 2026-12-07, a second `uninstall`
+with the same build removed the five profiles: exit 0, nothing pending or
+left, and no agentc service, profile folder, listed profile or tree
+afterwards (coordinator artifact `012b8ba6-8796-4b53-9258-8ba9f59d2045`,
+pinned, SHA-256
+`84e15c8d6d1a24c663887303083665518a3156568771a668196ffd71db188097`: the
+kit's script, its log and the installer's report, packed by registered job
+`771f2ecc-d7d6-4386-bcec-d2517385557f` under step 8c's task).
 
 What this round shows, and what it leaves:
 
@@ -2080,6 +2089,117 @@ the archive. It was packed by registered job
 the owner's account name is replaced with `OWNER` (`SANITIZED.txt` lists
 the two files that changed), then downloaded again and its hash checked.
 The kit's logs give MiniAir's local time with its offset (UTC-5).
+
+#### Step 8c: coordinator credentials for launches (decided 2026-12-07)
+
+Task `97bead44-4224-48e5-8f6a-3ba49063d2c0`, on MiniAir.
+
+**The owner's decisions.** Each was put to the owner with a recommendation,
+and each recommendation was accepted:
+
+1. *Who holds a launch's attempt.* The service binds an attempt to the
+   principal, the session and the credential that claimed it, so only a
+   call made with all three can renew, checkpoint or submit it. The
+   supervisor therefore stores one coordinator credential per role and
+   claims each launch with its role's credential, as the Linux loop claims
+   with the implementer's. The implementer's is the supervised write
+   credential step 8a installed as the supervisor's own; the reviewer's is a
+   supervised read credential.
+2. *No launch holds a token.* A launch reaches the coordinator only through
+   a coordinator pipe of its own, which admits its package alone. The host
+   makes each call with the role's credential, in the launch's own
+   coordinator session.
+3. *A reviewer launch gets read operations only.* Verdicts stay with the
+   host (step 8d), as on Linux.
+4. *The candidate row is a reviewer row.* An implementer launch has no
+   candidate context, on Windows or on Linux: the builds and tests it runs
+   share its package, so they can use its coordinator pipe. What limits them
+   is the publication broker's scan for known credentials and the egress
+   allowlist. For the implementer, criterion 2's candidate row is recorded
+   as not applicable, and the criterion as only in part.
+5. *Acceptance comes from installed runs.* Owner-attended runs on MiniAir:
+   the installed probe round, extended, and a run with the coordinator.
+   Native development tests do not count.
+6. *When it stops working.* At a launch's close the runner removes its pipe
+   and the supervisor closes the launch's coordinator session at the
+   service, whose proof is then refused too. The role's credential stays
+   valid until it is revoked on the coordinator, as step 8a's does; no
+   launch ever held it.
+7. *Where the credentials are stored.* `supervisor\coordinator\credentials.toml`
+   stays where step 8a put it and becomes the implementer's credential.
+   `supervisor\coordinator\reviewer\credentials.toml` is new, installed from
+   `--reviewer-credential-source` and optional until the loop makes reviewer
+   launches.
+
+**A correction to step 8b's reasoning.** Step 8b's *credential separation*
+reason says that on Linux each role's harness uses its own coordinator
+credential from its own role home. The Linux code does not do that. Root's
+loop uses the implementer's credential as its own client and copies it into
+each implementer run (`host_runtime/linux.rs`). A reviewer launch gets no
+coordinator credential, and root records verdicts with a separate write
+principal (`run_loop/live_review.rs`). No supervisor code reads the read-only
+reviewer credential the deploy README installs. Decision 1 replaces step
+8b's "each role's credential where only that role's runner can open it".
+Launches run as their runner's account, and with this decision no runner
+account holds a coordinator credential. So
+[the threat model](#threat-model-and-authority)'s rule, that a launch never runs as an
+account holding coordinator credentials, stays true. The two runner
+accounts keep step 8b's other reasons.
+
+**Who can open each credential.**
+
+| Credential | File | Can open it | Cannot |
+|---|---|---|---|
+| Implementer, supervised write | `supervisor\coordinator\credentials.toml` | SYSTEM and Administrators (full control), the supervisor (read) | both runners, both brokers, every launch |
+| Reviewer, supervised read | `supervisor\coordinator\reviewer\credentials.toml` | SYSTEM and Administrators (full control), the supervisor (read) | both runners, both brokers, every launch |
+
+Both are protected files, created with their access list from the first
+byte. `windows-host install`, `status` and `uninstall` manage both, and
+never print them. Inside the supervisor a token reaches only its own
+coordinator client and the CLI processes it starts, as in step 8a.
+
+**The design.**
+
+- *A coordinator pipe per launch.* At `prepare` the role's runner creates a
+  pipe for the launch. Its access list admits the runner's account carrying
+  exactly that launch's package, as the reviewer's candidate pipe does. The
+  pipe's name reaches the launch in its environment; no secret does. The
+  runner removes the pipe at cleanup.
+- *The runner forwards; the supervisor calls.* The runner passes each
+  request on to a new supervisor pipe, which only the two runner accounts
+  may open. It names the launch from its own journal, never from the
+  request, and the role from what the runner serves. The supervisor answers
+  only for a launch its loop holds in that role. It makes the call with that
+  role's credential in the launch's session and returns the result's data.
+  The supervisor's pipes face service accounts only, as its authority pipe
+  does for the publication broker ([broker contracts](#local-broker-contracts)).
+- *Operations.* In this step a launch may read its own task, and an
+  implementer launch may checkpoint its own attempt. Submission and the
+  reviewer's verdict come with the harness driver (step 8d).
+- *Closing.* After its release the supervisor closes the launch's session
+  with the CLI's new `session close`.
+- *Known credentials.* `Planner::coordinator_credentials` names both role
+  credentials for every launch. The publication broker then refuses a
+  candidate that carries either token, though no launch is given one.
+- *Leaks.* The runner refuses a `start` whose environment names a
+  coordinator token variable or holds a known credential. The probe round
+  scans what it writes for the credentials' digests.
+
+**What shows each row of criterion 2.**
+
+| Row | Shown by |
+|---|---|
+| The harness uses its role's operations | Implementer: a coordinator-mode installed run whose fixture reads its task and checkpoints through its pipe. Reviewer: the installed probe round, whose supervisor answers without a coordinator. A reviewer read against the service is left for step 8d. |
+| The same launch's candidate is refused | Reviewer launches only: in the installed probe round, the candidate opening its reviewer's pipe gets error 5 |
+| Another launch of the same role is refused | The probe round, both roles (a second reviewer launch is added): error 5 |
+| The other role's launch is refused | The probe round: error 5 |
+| A closed launch is refused | The probe round: after one launch closes, its pipe is gone (error 2), with its earlier open as the control. The coordinator run: the closed session's proof is refused. |
+
+**Status.** Decided, not built. This step closes only the coordinator half
+of the step 7d row for `check_claude_token`, `check_candidate_token` and
+reviewer isolation. Whether a candidate reaches the provider credential its
+harness holds is step 8d's half, so the row and the parent's criterion 4
+stay *In part* after this step.
 
 ## Local broker contracts
 
