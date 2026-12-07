@@ -309,8 +309,14 @@ on 2026-11-21. This section keeps only what a new session needs.
     the 16-row disposition table, the integrator `main.rs` comment path); `check_docs.py`
     PASS. Submitted 20:46 UTC (submission `2c597fb5`; review `e7f2af8d` claimed 20:47 by
     principal `45298393`; integration `e8a03891`). Evidence and scripts:
-    `~/.local/state/agent-coordinator-evidence/a03f8d8b/` and `…/d2ca0225/`. When it is
-    Done: remove the worktree and branch per the cleanup rules.
+    `~/.local/state/agent-coordinator-evidence/a03f8d8b/` and `…/d2ca0225/`.
+    **`a03f8d8b` Done 2026-12-07 21:32 UTC:** review approved 21:22 UTC (oracle-1 host
+    reviewer `45298393`; it noted 3 workspace test failures that fail identically on base
+    `4f16aae`, unnamed in its summary); the integrator fast-forwarded main to `4838d9e`.
+    Worktree `ac-a03f8d8b-docs` removed and local branch `task-a03f8d8b-docs` deleted
+    (guarded); no remote task branch existed; candidate ref
+    `refs/agent-coordinator/candidates/50b269c2-…` left on the remote. **Next for `d2ca0225`
+    (after 12-14 15:13 UTC, owner's word):** steps 3–4, then its general submission.
     Not done, separate item: main's `book.toml` has no `additional-js` hook that opens
     external links in a new window (and the release package check allows only `.md` under
     `book/src`, so the script must live elsewhere).
