@@ -804,7 +804,7 @@
   $('agent-sessions-back').addEventListener('click', () => openProjectSettings(state.projectId));
   $('agent-sessions-window').addEventListener('change', () => loadAgentSessions());
   // Host, harness and activity narrow the sessions already loaded; they make no request.
-  ['host', 'harness', 'activity'].forEach(name => $(`agent-sessions-${name}`).addEventListener('change', () => { if (state.agentSessionsPage) renderAgentSessions(state.agentSessionsPage); }));
+  ['host', 'harness', 'activity', 'client-build'].forEach(name => $(`agent-sessions-${name}`).addEventListener('change', () => { if (state.agentSessionsPage) renderAgentSessions(state.agentSessionsPage); }));
   $('refresh-agent-sessions').addEventListener('click', () => loadAgentSessions());
   $('project-review-button').addEventListener('click', async () => {
     const projectId = state.projectId;
@@ -3796,6 +3796,10 @@
   }
   // The activity filter's tests on a session; "expired" matches a session holding a lapsed lease.
   const SESSION_ACTIVITY = { holding: session => (session.held_attempts || []).length > 0, idle: session => !(session.held_attempts || []).length, expired: session => (session.held_attempts || []).some(attempt => attempt.lease_expired) };
+  // The client-build filter: sessions whose build differs from the service's, or that reported none. The status is the
+  // service's own read-time answer; the page never recomputes it.
+  const SESSION_CLIENT_BUILD = { differs: session => session.client_build_status === 'differs', unknown: session => session.client_build_status === 'unknown' };
+  const CLIENT_DIFFERS_NOTE = 'upgrade before its next connect, claim or code submission';
   // Fills a filter select with "All" plus the distinct values found in the loaded sessions; a chosen value
   // that is no longer loaded falls back to "All".
   function fillSessionFilter(name, allLabel, values) {
@@ -3811,8 +3815,9 @@
     const items = page.items || [], now = Date.parse(page.generated_at) || Date.now();
     fillSessionFilter('host', 'All hosts', items.map(session => session.workstation_id));
     fillSessionFilter('harness', 'All harnesses', items.map(session => session.harness));
-    const host = $('agent-sessions-host').value, harness = $('agent-sessions-harness').value, activity = SESSION_ACTIVITY[$('agent-sessions-activity').value];
-    const shown = items.filter(session => (!host || text(session.workstation_id) === host) && (!harness || text(session.harness) === harness) && (!activity || activity(session)));
+    const host = $('agent-sessions-host').value, harness = $('agent-sessions-harness').value, activity = SESSION_ACTIVITY[$('agent-sessions-activity').value], clientBuild = SESSION_CLIENT_BUILD[$('agent-sessions-client-build').value];
+    const shown = items.filter(session => (!host || text(session.workstation_id) === host) && (!harness || text(session.harness) === harness) && (!activity || activity(session)) && (!clientBuild || clientBuild(session)));
+    renderBuildSummary(page);
     renderComponentBuilds(page);
     reconcile($('agent-sessions-list'), shown.map(session => { const age = sessionAges(session, now); return { key: session.session_id, sig: sig(session, age), build: () => agentSessionCard(session, age) }; }));
     setText($('agent-sessions-count'), `Showing ${shown.length} of ${items.length} loaded session${items.length === 1 ? '' : 's'}`); show($('agent-sessions-count'), items.length > 0);
@@ -3821,6 +3826,14 @@
     else if (!shown.length) setState($('agent-sessions-state'), ['No loaded sessions match these filters.', note].filter(Boolean).join(' '));
     else if (note) setState($('agent-sessions-state'), note);
     else show($('agent-sessions-state'), false);
+  }
+  // The line above the cards naming how many loaded sessions differ from the service's build and on which
+  // workstations. Informational: only the CLI refuses a differing build, at its next connect, claim or code submission.
+  function renderBuildSummary(page) {
+    const differing = (page.items || []).filter(SESSION_CLIENT_BUILD.differs), node = $('agent-sessions-build-summary');
+    const hosts = [...new Set(differing.map(session => text(session.workstation_id)).filter(Boolean))].sort();
+    setText(node, differing.length ? `${differing.length} loaded session${differing.length === 1 ? '' : 's'} run${differing.length === 1 ? 's' : ''} a client build that differs from the service (${hosts.join(', ') || 'no workstation named'}). Each must upgrade before its next connect, claim or code submission.` : '');
+    show(node, differing.length > 0);
   }
   // A reported client build: component, version and short commit with a dirty marker; the full commit,
   // repository, target and report time are in the title. A commit the build could not name reads "unknown commit".
@@ -3842,13 +3855,14 @@
     show(section, Boolean(integrator) || hosts.length > 0);
     if (list.dataset.sig === key) return;
     list.dataset.sig = key; clear(list);
-    const line = (label, build, when, whenLabel) => {
+    const line = (label, build, when, whenLabel, status) => {
       const item = add(list, el('li', 'component-build'));
       add(item, el('strong', '', `${label}: `)); add(item, build ? clientBuildEl(build) : el('span', 'muted', 'No build reported'));
+      if (status === 'differs') add(item, el('span', 'muted', ' · differs from the service (informational: only the CLI refuses)'));
       if (when) add(item, timeEl(when, 'muted', ` · ${whenLabel} `));
     };
-    if (integrator) line('Integrator', integrator.build, integrator.last_seen_at, 'last seen');
-    hosts.forEach(host => line(`Supervisor ${text(host.host)}`, host.build, host.reported_at, 'reported'));
+    if (integrator) line('Integrator', integrator.build, integrator.last_seen_at, 'last seen', integrator.client_build_status);
+    hosts.forEach(host => line(`Supervisor ${text(host.host)}`, host.build, host.reported_at, 'reported', host.client_build_status));
   }
   // A span of milliseconds as "N min", "N h" or "N d".
   function spanText(ms) {
@@ -3873,6 +3887,7 @@
     add(header, el('span', `status-badge ${held.length ? 'report-open' : 'report-resolved'}`, held.length ? `Holds ${held.length} attempt${held.length === 1 ? '' : 's'}` : 'Idle'));
     const ageNote = age.activity ? ` (${age.activity})` : '';
     add(card, factList([['Agent', agentKind(session)], ['Workstation', session.workstation_id], ['Session', session.session_id], ['Started', timeEl(session.started_at)], ['Last activity', session.last_activity_at ? timeEl(session.last_activity_at, '', '', ageNote) : ''], ['Client build', clientBuildFact(session)]]));
+    if (session.client_build_status === 'differs') add(card, el('p', 'agent-session-build-differs')).append(el('span', 'status-badge report-needs-human', 'Client differs from service'), ` ${CLIENT_DIFFERS_NOTE}`);
     if (age.quiet) add(card, el('p', 'muted agent-session-quiet', `No recorded activity for ${age.quiet}`));
     add(card, heldAttemptList(held, age.heartbeats));
     return card;

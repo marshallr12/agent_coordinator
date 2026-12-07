@@ -63,6 +63,52 @@ pub fn service_client_compatibility() -> serde_json::Value {
     })
 }
 
+/// Whether a client's reported build (the served `client_build` object, or
+/// null) is the exact build the service's `compatible_client` names: `matches`,
+/// `differs`, or `unknown` when no build was reported (older clients, MCP-
+/// registered sessions). This is the build part of the CLI's exact-match rule:
+/// version, source commit and repository equal, a supported target, a clean
+/// build, and a well-formed contract.
+pub fn client_build_status_against(
+    build: &serde_json::Value,
+    compatible_client: &serde_json::Value,
+) -> &'static str {
+    use serde_json::Value;
+    if !build.is_object() {
+        return "unknown";
+    }
+    fn text<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+        value.get(key)?.as_str()
+    }
+    let version = text(compatible_client, "version");
+    let commit = text(compatible_client, "source_commit");
+    let repository = text(compatible_client, "source_repository");
+    let well_formed = commit
+        .is_some_and(|v| v.len() == 40 && v.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        && repository
+            .is_some_and(|v| v.starts_with("https://") && !v.contains('@') && !v.contains('?'))
+        && version.is_some_and(|v| !v.is_empty());
+    let supported = compatible_client
+        .get("supported_targets")
+        .and_then(Value::as_array)
+        .zip(text(build, "target"))
+        .is_some_and(|(targets, target)| targets.iter().any(|item| item.as_str() == Some(target)));
+    let same = text(build, "version") == version
+        && text(build, "commit") == commit
+        && text(build, "repository") == repository;
+    let clean = build.get("dirty").and_then(Value::as_bool) == Some(false);
+    if well_formed && same && supported && clean {
+        "matches"
+    } else {
+        "differs"
+    }
+}
+
+/// `client_build_status_against` the running service's own contract.
+pub fn client_build_status(build: &serde_json::Value) -> &'static str {
+    client_build_status_against(build, &service_client_compatibility()["compatible_client"])
+}
+
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -386,5 +432,67 @@ mod timestamp_tests {
         for bad in ["", "now", "-1", "1.5", "2026-11-01", "2026-11-01 00:00:00"] {
             assert_eq!(parse_timestamp(bad), None, "{bad}");
         }
+    }
+}
+
+#[cfg(test)]
+mod client_build_status_tests {
+    use super::{client_build_status, client_build_status_against};
+    use serde_json::{Value, json};
+
+    const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    fn contract() -> Value {
+        json!({"version":"0.1.2","source_commit":COMMIT,"source_repository":"https://example.test/r.git","supported_targets":["linux-x86_64","windows-x86_64"]})
+    }
+
+    fn build() -> Value {
+        json!({"component":"agent-coordinator","version":"0.1.2","commit":COMMIT,"repository":"https://example.test/r.git","dirty":false,"target":"linux-x86_64","reported_at":"2026-01-01T00:00:00Z"})
+    }
+
+    #[test]
+    fn matches_only_the_exact_clean_supported_build() {
+        assert_eq!(
+            client_build_status_against(&build(), &contract()),
+            "matches"
+        );
+        for (key, value) in [
+            ("version", json!("0.1.3")),
+            ("commit", json!("fedcba9876543210fedcba9876543210fedcba98")),
+            ("repository", json!("https://example.test/other.git")),
+            ("target", json!("linux-riscv64")),
+            ("dirty", json!(true)),
+            ("dirty", Value::Null),
+        ] {
+            let mut changed = build();
+            changed[key] = value;
+            assert_eq!(
+                client_build_status_against(&changed, &contract()),
+                "differs",
+                "{key}"
+            );
+        }
+        let mut missing = build();
+        missing.as_object_mut().unwrap().remove("target");
+        assert_eq!(
+            client_build_status_against(&missing, &contract()),
+            "differs"
+        );
+    }
+
+    #[test]
+    fn a_missing_build_is_unknown_and_a_malformed_contract_never_matches() {
+        for none in [Value::Null, json!("x"), json!([])] {
+            assert_eq!(client_build_status_against(&none, &contract()), "unknown");
+        }
+        let mut unknown_commit = contract();
+        unknown_commit["source_commit"] = json!("unknown");
+        let mut same = build();
+        same["commit"] = json!("unknown");
+        assert_eq!(
+            client_build_status_against(&same, &unknown_commit),
+            "differs"
+        );
+        assert_eq!(client_build_status(&Value::Null), "unknown");
     }
 }

@@ -898,7 +898,7 @@ async fn the_integrator_queue_heartbeat_records_the_integrator_build() {
     let (_, v) = f.list(&f.admin, &p, "").await;
     assert_eq!(
         v["data"]["integrator"],
-        json!({"last_seen_at":null,"build":null})
+        json!({"last_seen_at":null,"client_build_status":"unknown","client_build_status_informational":true,"build":null})
     );
     assert_eq!(v["data"]["supervisor_hosts"], json!([]));
 
@@ -927,7 +927,7 @@ async fn the_integrator_queue_heartbeat_records_the_integrator_build() {
     let (_, v) = f.list(&f.admin, &p, "").await;
     assert_eq!(
         v["data"]["integrator"],
-        json!({"last_seen_at":null,"build":null})
+        json!({"last_seen_at":null,"client_build_status":"unknown","client_build_status_informational":true,"build":null})
     );
 
     read(queue.clone(), Some(value)).await;
@@ -954,4 +954,136 @@ async fn the_integrator_queue_heartbeat_records_the_integrator_build() {
     let (_, v) = f.list(&f.admin, &p, "").await;
     assert_eq!(v["data"]["integrator"]["build"]["commit"], COMMIT_B);
     assert_eq!(v["data"]["integrator"]["build"]["dirty"], true);
+}
+
+/// The header of a build with the service's own identity, each field
+/// replaceable: `(version, commit, repository, dirty, target)`.
+fn service_header(component: &str, change: impl FnOnce(&mut [String; 5])) -> String {
+    let compatible = &coordinator_core::service_client_compatibility()["compatible_client"];
+    let field = |key: &str| compatible[key].as_str().unwrap().to_owned();
+    let mut parts = [
+        field("version"),
+        field("source_commit"),
+        field("source_repository"),
+        "false".to_owned(),
+        "linux-x86_64".to_owned(),
+    ];
+    change(&mut parts);
+    let [version, commit, repository, dirty, target] = parts;
+    format!(
+        "{component}/{version} commit={commit} repository={repository} dirty={dirty} target={target}"
+    )
+}
+
+/// Each session's `client_build_status` is `matches` only for the service's
+/// exact version, commit and repository on a supported, clean target;
+/// `differs` for any other reported build; `unknown` with none.
+/// `differing_sessions` counts the differing ones and the integrator and
+/// supervisor-host builds carry the status without being counted.
+#[tokio::test]
+async fn client_build_status_flags_sessions_that_differ_from_the_service() {
+    let compatible = &coordinator_core::service_client_compatibility()["compatible_client"];
+    assert!(
+        coordinator_core::client_build_status(&json!({
+            "version": compatible["version"], "commit": compatible["source_commit"],
+            "repository": compatible["source_repository"], "dirty": false, "target": "linux-x86_64",
+        })) == "matches",
+        "build the workspace from a git checkout with an https origin: {compatible}"
+    );
+    let f = Fixture::new().await;
+    let p = f.project("build-status").await;
+    let owner = f.agent("status").await;
+    let cases: Vec<(&str, Option<String>, &str)> = vec![
+        (
+            "matching",
+            Some(service_header("agent-coordinator", |_| {})),
+            "matches",
+        ),
+        ("unreported", None, "unknown"),
+        (
+            "version",
+            Some(service_header("agent-coordinator", |b| {
+                b[0] = "9.9.9".into()
+            })),
+            "differs",
+        ),
+        (
+            "commit",
+            Some(service_header("agent-coordinator", |b| {
+                b[1] = COMMIT_B.into()
+            })),
+            "differs",
+        ),
+        (
+            "repository",
+            Some(service_header("agent-coordinator", |b| {
+                b[2] = "https://example.test/other.git".into()
+            })),
+            "differs",
+        ),
+        (
+            "dirty",
+            Some(service_header("agent-coordinator", |b| {
+                b[3] = "true".into()
+            })),
+            "differs",
+        ),
+        (
+            "target",
+            Some(service_header("agent-coordinator", |b| {
+                b[4] = "linux-riscv64".into()
+            })),
+            "differs",
+        ),
+    ];
+    let mut sessions = Vec::new();
+    for (name, header, expected) in &cases {
+        let (s, v, c) = register(&f, &owner, None, header.as_deref(), None).await;
+        assert_eq!(s, StatusCode::OK, "{name}: {v}");
+        f.ack(&c, &p).await;
+        sessions.push((name, c, *expected));
+    }
+    let (s, v) = f.list(&f.admin, &p, "").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    for (name, c, expected) in &sessions {
+        assert_eq!(
+            item(&v, &c.session)["client_build_status"],
+            *expected,
+            "{name}"
+        );
+    }
+    assert_eq!(v["data"]["differing_sessions"], 5);
+    assert_eq!(
+        v["data"]["service_build"],
+        coordinator_core::build_identity()
+    );
+
+    // The integrator and supervisor hosts carry the same status, marked
+    // informational, and never change the count.
+    f.exec(
+        "UPDATE projects SET integrator_build_json=? WHERE id=?",
+        &[
+            &json!({"component":"agentc-integrator","version":"9.9.9","commit":COMMIT_B,"repository":"https://example.test/r.git","dirty":false,"target":"linux-x86_64"}).to_string(),
+            &p,
+        ],
+        &[],
+    )
+    .await;
+    f.exec(
+        "INSERT INTO host_caps(project_id, host, reported_by, reported_at, supervisor_build_json) VALUES(?, 'h-same', ?, 1, ?)",
+        &[&p, &owner.principal, &json!({"component":"agentc-supervisor","version":compatible["version"],"commit":compatible["source_commit"],"repository":compatible["source_repository"],"dirty":false,"target":"linux-x86_64"}).to_string()],
+        &[],
+    )
+    .await;
+    let (s, v) = f.list(&f.admin, &p, "").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["data"]["integrator"]["client_build_status"], "differs");
+    assert_eq!(
+        v["data"]["integrator"]["client_build_status_informational"],
+        true
+    );
+    let hosts = v["data"]["supervisor_hosts"].as_array().unwrap();
+    assert_eq!(hosts[0]["client_build_status"], "matches");
+    assert_eq!(hosts[0]["client_build_status_informational"], true);
+    assert_eq!(v["data"]["differing_sessions"], 5);
 }

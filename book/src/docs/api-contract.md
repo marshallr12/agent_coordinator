@@ -189,6 +189,25 @@ heartbeat and reported) and `supervisor_hosts` (`[{host, reported_at, build}]`
 ordered by host, `build` `null` when the host reported none). A build is what
 the client says about itself; it is not authenticated.
 
+Read-time build status. Each item also carries `client_build_status`:
+`matches` when its recorded build equals the service's version, source commit
+and source repository (`service_build`, the same identity as
+`client_compatibility.compatible_client`), has a supported target and is clean;
+`differs` when any of those fails; `unknown` when no build was recorded (older
+clients, MCP-registered sessions). It is the build part of the CLI's
+exact-match rule (`coordinator_core::client_build_status`, which the CLI tests
+check against `compatibility_value`), computed on each read from stored data:
+no request field, column or protocol change. The list adds top-level
+`service_build` (the service's `build_identity()`) and `differing_sessions`
+(the count of listed items whose status is `differs`), and the `integrator` and
+each `supervisor_hosts` entry carry the same `client_build_status` with
+`client_build_status_informational: true`, never counted in
+`differing_sessions`. The status is informational: only the CLI refuses a
+differing build (at connect, claim and code submission), and the console shows
+a "Client differs from service" badge, a summary naming the count and
+workstations, and a client-build filter (all, differs, unknown) on the loaded
+sessions.
+
 ```json
 {"project_id": "…", "active_within_hours": 24, "generated_at": "…",
  "truncated": false,

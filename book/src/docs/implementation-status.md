@@ -370,7 +370,11 @@ defined by [PLAN.md](../PLAN.md); this document records current behavior.
   build commit in an `X-Coordinator-Client-Build` header that the service records
   per session, for the integrator heartbeat and per supervisor host, and the
   connected-sessions page shows (`client_build`, `integrator`, `supervisor_hosts`;
-  see the [API contract](api-contract.md#reported-client-builds)), and
+  see the [API contract](api-contract.md#reported-client-builds)), with a
+  read-time `client_build_status` (`matches`, `differs` or `unknown`) per
+  session, `service_build` and `differing_sessions`, the same informational
+  status on the integrator and supervisor hosts, and a "Client differs from
+  service" badge, summary line and client-build filter in the console, and
   `GET .../telemetry/autonomy` counts finished tasks, human-required
   interventions, review outcomes and parked tasks from the service's own
   records, and `GET .../telemetry/autonomy/window` answers the same question for

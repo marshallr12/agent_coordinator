@@ -92,20 +92,20 @@ async function recoveryRoute(pathname, request, response) {
 const reviewerCommit = '0123456789abcdef0123456789abcdef01234567', workerCommit = 'fedcba9876543210fedcba9876543210fedcba98';
 // The integrator and supervisor hosts report their own builds; one host reported none.
 const componentBuilds = {
-  integrator: { last_seen_at: '2026-10-05T10:04:00Z', build: { component: 'agentc-integrator', version: '0.1.2', commit: reviewerCommit, repository: 'https://example.test/agent-coordinator.git', dirty: false, target: 'linux-x86_64' } },
+  integrator: { last_seen_at: '2026-10-05T10:04:00Z', client_build_status: 'matches', client_build_status_informational: true, build: { component: 'agentc-integrator', version: '0.1.2', commit: reviewerCommit, repository: 'https://example.test/agent-coordinator.git', dirty: false, target: 'linux-x86_64' } },
   supervisor_hosts: [
-    { host: 'host-a', reported_at: '2026-10-05T10:03:00Z', build: { component: 'agentc-supervisor', version: '0.1.2', commit: 'unknown', repository: 'unknown', dirty: true, target: 'linux-x86_64' } },
-    { host: 'host-b', reported_at: '2026-10-05T10:02:00Z', build: null },
+    { host: 'host-a', reported_at: '2026-10-05T10:03:00Z', client_build_status: 'differs', client_build_status_informational: true, build: { component: 'agentc-supervisor', version: '0.1.2', commit: 'unknown', repository: 'unknown', dirty: true, target: 'linux-x86_64' } },
+    { host: 'host-b', reported_at: '2026-10-05T10:02:00Z', client_build_status: 'unknown', client_build_status_informational: true, build: null },
   ],
 };
 const agentSessions = [
-  { session_id: 'session-reviewer', principal: { id: 'p-builder', name: 'builder-agent', kind: 'agent' }, harness: 'claude-code', workstation_id: 'ws-laptop', capabilities: [], subagent: { name: 'reviewer-1', parent_session_id: 'session-parent' }, credential_id: 'cred-1', started_at: '2026-10-05T08:00:00Z', last_activity_at: '2026-10-05T10:00:00Z',
+  { session_id: 'session-reviewer', principal: { id: 'p-builder', name: 'builder-agent', kind: 'agent' }, harness: 'claude-code', workstation_id: 'ws-laptop', capabilities: [], subagent: { name: 'reviewer-1', parent_session_id: 'session-parent' }, client_build_status: 'matches', credential_id: 'cred-1', started_at: '2026-10-05T08:00:00Z', last_activity_at: '2026-10-05T10:00:00Z',
     client_build: { component: 'agent-coordinator', version: '0.1.2', commit: reviewerCommit, repository: 'https://example.test/agent-coordinator.git', dirty: false, target: 'linux-x86_64', reported_at: '2026-10-05T09:59:00Z' },
     held_attempts: [{ attempt_id: 'attempt-review', task_id: 'review-task-id', task_title: 'Review the fixture change', generation: 1, mode: 'work', activity_kind: 'agent_review', subject_task_id: task.id, expires_at: '2026-10-05T11:00:00Z', last_heartbeat_at: '2026-10-05T10:00:00Z', lease_expired: false }] },
-  { session_id: 'session-worker', principal: { id: 'p-cli', name: 'cli-agent', kind: 'agent' }, harness: 'agent-coordinator-cli', workstation_id: 'ws-build-server-with-a-very-long-identifier-that-must-wrap', capabilities: [], subagent: null, credential_id: 'cred-2', started_at: '2026-10-05T07:00:00Z', last_activity_at: '2026-10-05T09:30:00Z',
+  { session_id: 'session-worker', principal: { id: 'p-cli', name: 'cli-agent', kind: 'agent' }, harness: 'agent-coordinator-cli', workstation_id: 'ws-build-server-with-a-very-long-identifier-that-must-wrap', capabilities: [], subagent: null, client_build_status: 'differs', credential_id: 'cred-2', started_at: '2026-10-05T07:00:00Z', last_activity_at: '2026-10-05T09:30:00Z',
     client_build: { component: 'agent-coordinator', version: '0.1.2', commit: workerCommit, repository: 'https://example.test/agent-coordinator.git', dirty: true, target: 'linux-aarch64', reported_at: '2026-10-05T09:29:00Z' },
     held_attempts: [{ attempt_id: 'attempt-work', task_id: task.id, task_title: task.title, generation: 2, mode: 'work', activity_kind: null, subject_task_id: null, expires_at: '2026-10-05T10:30:00Z', last_heartbeat_at: '2026-10-05T09:30:00Z', lease_expired: true }] },
-  { session_id: 'session-idle', principal: { id: 'p-idle', name: 'idle-agent', kind: 'agent' }, harness: 'agent-coordinator-cli', workstation_id: 'ws-idle', capabilities: [], subagent: null, credential_id: 'cred-3', started_at: '2026-10-04T07:00:00Z', last_activity_at: '2026-10-04T08:00:00Z', client_build: null, held_attempts: [] },
+  { session_id: 'session-idle', principal: { id: 'p-idle', name: 'idle-agent', kind: 'agent' }, harness: 'agent-coordinator-cli', workstation_id: 'ws-idle', capabilities: [], subagent: null, client_build_status: 'unknown', credential_id: 'cred-3', started_at: '2026-10-04T07:00:00Z', last_activity_at: '2026-10-04T08:00:00Z', client_build: null, held_attempts: [] },
 ];
 const agentSessionQueries = [];
 let agentSessionsMode = 'normal';
@@ -171,7 +171,7 @@ function agentSessionsRoute(url, response) {
   if (agentSessionsMode === 'fail') return refuse(response, 503, 'unavailable', 'Sessions are temporarily unavailable.');
   const hours = url.searchParams.get('active_within_hours');
   const items = agentSessionsMode === 'empty' ? [] : agentSessions.filter((session) => hours === '0' || session.held_attempts.length);
-  return json(response, { project_id: 'fixture-project', active_within_hours: Number(hours), generated_at: '2026-10-05T10:05:00Z', items, truncated: false, ...componentBuilds });
+  return json(response, { project_id: 'fixture-project', active_within_hours: Number(hours), generated_at: '2026-10-05T10:05:00Z', items, truncated: false, service_build: { version: '0.1.2', source_commit: reviewerCommit, source_repository: 'https://example.test/agent-coordinator.git', target_os: 'linux', target_arch: 'x86_64', dirty: false }, differing_sessions: items.filter((session) => session.client_build_status === 'differs').length, ...componentBuilds });
 }
 
 // Resolves one open report; a resolved one is refused as the service does.
@@ -561,6 +561,7 @@ async function checkAgentSessions(page) {
   assert((await evaluate("document.querySelector('[data-session-id=\"session-idle\"]').textContent")).includes('Holds no attempts'), 'Idle session does not say it holds nothing.');
   await checkClientBuilds(page);
   await checkAgentSessionFilters(page);
+  await checkClientBuildStatus(page);
   await chooseSessionWindow(page, '1');
   const before = agentSessionQueries.length;
   await evaluate("document.querySelector('#refresh-agent-sessions').click()");
@@ -657,6 +658,39 @@ async function checkAgentSessionFilters({ evaluate, waitPage }) {
   assert(idle.includes('(26 h ago)') && idle.includes('No recorded activity for 26 h') && !idle.includes('heartbeat'), 'Idle card shows the wrong ages.');
   const wording = await evaluate("document.querySelector('#agent-sessions-view').textContent");
   assert(!/\b(dead|died|crashed|stopped|killed)\b/i.test(wording), 'The sessions page claims a session or process stopped.');
+}
+
+// The "Client differs from service" badge (words, not colour alone) with its upgrade note on a differing session only,
+// the summary line naming the count and workstations, and the client-build filter, which makes no request.
+async function checkClientBuildStatus({ evaluate, waitPage }) {
+  const cards = "Array.from(document.querySelectorAll('#agent-sessions-list .agent-session-card')).map(card => card.dataset.sessionId).sort().join(',')";
+  const choose = async (value) => {
+    const before = agentSessionQueries.length;
+    await evaluate(`(() => { const select = document.querySelector('#agent-sessions-client-build'); select.value = ${JSON.stringify(value)}; select.dispatchEvent(new Event('change', { bubbles: true })); })()`);
+    assert(agentSessionQueries.length === before, 'Changing the client-build filter sent a request.');
+  };
+  const badge = (id) => evaluate(`(() => { const card = document.querySelector('[data-session-id="${id}"]'); const node = card?.querySelector('.agent-session-build-differs'); return node ? { text: node.textContent, badge: node.querySelector('.status-badge')?.textContent } : null; })()`);
+  await waitPage(`${cards} === 'session-idle,session-reviewer,session-worker'`, 'all sessions before the client-build filter');
+  const worker = await badge('session-worker');
+  assert(worker && worker.badge === 'Client differs from service' && worker.text === 'Client differs from service upgrade before its next connect, claim or code submission', `Differing session lacks its text badge and note: ${JSON.stringify(worker)}`);
+  assert(await badge('session-reviewer') === null && await badge('session-idle') === null, 'A matching or unreported session shows the differing badge.');
+  const summary = await evaluate("(() => { const node = document.querySelector('#agent-sessions-build-summary'); return { hidden: node.hidden, text: node.textContent }; })()");
+  assert(!summary.hidden && summary.text.startsWith('1 loaded session runs a client build that differs from the service (ws-build-server-with-a-very-long-identifier-that-must-wrap)') && summary.text.includes('upgrade before its next connect, claim or code submission'), `Summary line is wrong: ${JSON.stringify(summary)}`);
+  assert(await evaluate("document.querySelector('label[for=\"agent-sessions-client-build\"]').textContent.startsWith('Client build')"), 'The client-build filter lacks a visible label.');
+  assert(await evaluate("Array.from(document.querySelectorAll('#agent-sessions-client-build option')).map(option => option.value + ':' + option.textContent).join('|')") === ':All|differs:Differs from service|unknown:Not reported', 'Client-build options changed.');
+  await choose('differs');
+  await waitPage(`${cards} === 'session-worker'`, 'differs filter');
+  assert(await evaluate("document.querySelector('#agent-sessions-count').textContent") === 'Showing 1 of 3 loaded sessions', 'Count did not follow the client-build filter.');
+  await choose('unknown');
+  await waitPage(`${cards} === 'session-idle'`, 'unknown filter');
+  assert(await evaluate("document.querySelector('#agent-sessions-build-summary').textContent.startsWith('1 loaded session runs')"), 'The summary changed with the filter.');
+  await evaluate("(() => { const select = document.querySelector('#agent-sessions-host'); select.value = 'ws-laptop'; select.dispatchEvent(new Event('change', { bubbles: true })); })()");
+  await waitPage("document.querySelector('#agent-sessions-state').textContent.includes('No loaded sessions match these filters.')", 'client-build filter combined with the host filter');
+  await evaluate("(() => { const select = document.querySelector('#agent-sessions-host'); select.value = ''; select.dispatchEvent(new Event('change', { bubbles: true })); })()");
+  await choose('');
+  await waitPage(`${cards} === 'session-idle,session-reviewer,session-worker'`, 'client-build filter cleared');
+  const lines = await evaluate("[...document.querySelectorAll('#agent-sessions-builds-list li')].map((li) => li.textContent)");
+  assert(!lines[0].includes('differs from the service') && lines[1].includes('differs from the service (informational: only the CLI refuses)') && !lines[2].includes('differs from the service'), `Component lines do not carry the informational status: ${JSON.stringify(lines)}`);
 }
 
 // The empty-window message and a server error both show in the state line.
@@ -1506,7 +1540,7 @@ async function main() {
     assert(await evaluate('window.getSelection().toString()') === 'synthetic-token-for-clipboard-test', 'Token fallback did not select the complete synthetic token.');
     await checkAgentActorControls(ui, serverPort);
     await checkReloadedResolutionLabel(ui, serverPort);
-    console.log('PASS: headless Chrome verified task kind prefill and revision-checked saves in both directions, project navigation, the confirmed integration owner setting (held-integration refusal included), integrator reports listing, paging (with a failed-page retry) and resolution (privilege allow/deny, already-resolved refusal, and the project label after a reload with a pending resolution), connected agent sessions (held review and work attempts, the lapsed-lease marker, activity windows, host/harness/activity filters that combine with each other and the window without a request, relative and absolute activity and heartbeat times, client builds per session with a dirty marker and an unreported note, integrator and supervisor-host builds, refresh, empty and error states), human-only owner and resolve controls, dedicated archived-task view, queue exclusion, task lifecycle controls and deletion safeguards, keyboard focus, queue/completed-task separation, task-name search in the queue, completed and archived views, pagination, task attachments with safe uncertain-upload retry and download, binding download, task-detail and issued-token copy/fallback, per-state CLI inspection and resume commands with shell quoting and copy/fallback, completion action gating, human-review dialog, service-verified recovery dialog (fetched SHA instead of attestations), lifecycle reasons with replacement links in both directions, the human-only external-completion control (eligibility, roster-prefilled checks, request body, refusal codes), saved blockers, and keyboard/hover/emulated-touch help.');
+    console.log('PASS: headless Chrome verified task kind prefill and revision-checked saves in both directions, project navigation, the confirmed integration owner setting (held-integration refusal included), integrator reports listing, paging (with a failed-page retry) and resolution (privilege allow/deny, already-resolved refusal, and the project label after a reload with a pending resolution), connected agent sessions (held review and work attempts, the lapsed-lease marker, activity windows, host/harness/activity filters that combine with each other and the window without a request, relative and absolute activity and heartbeat times, client builds per session with a dirty marker and an unreported note, integrator and supervisor-host builds, the "Client differs from service" badge, summary line and client-build filter, refresh, empty and error states), human-only owner and resolve controls, dedicated archived-task view, queue exclusion, task lifecycle controls and deletion safeguards, keyboard focus, queue/completed-task separation, task-name search in the queue, completed and archived views, pagination, task attachments with safe uncertain-upload retry and download, binding download, task-detail and issued-token copy/fallback, per-state CLI inspection and resume commands with shell quoting and copy/fallback, completion action gating, human-review dialog, service-verified recovery dialog (fetched SHA instead of attestations), lifecycle reasons with replacement links in both directions, the human-only external-completion control (eligibility, roster-prefilled checks, request body, refusal codes), saved blockers, and keyboard/hover/emulated-touch help.');
   } finally {
     socket?.close();
     if (chrome.pid && chrome.exitCode === null && process.platform === 'win32') {

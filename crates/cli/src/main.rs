@@ -4626,6 +4626,75 @@ mod tests {
         );
     }
 
+    /// The service's session list flags a client with
+    /// `coordinator_core::client_build_status_against`; the CLI refuses with
+    /// `compatibility_value`. On the same build and contract they agree, so a
+    /// flagged session is one whose CLI would be refused.
+    #[test]
+    fn client_build_status_agrees_with_the_cli_exact_match_rule() {
+        let build =
+            coordinator_core::ClientBuild::current(coordinator_core::client_build::COMPONENT_CLI)
+                .to_json();
+        let mut contracts = vec![coordinator_core::service_client_compatibility()];
+        let local = contracts[0]["compatible_client"].clone();
+        let target = format!(
+            "{}-{}",
+            coordinator_core::BUILD_TARGET_OS,
+            coordinator_core::BUILD_TARGET_ARCH
+        );
+        // The exact local identity on a supported target, then one field at a time changed.
+        let exact = json!({
+            "version": build["version"], "source_commit": build["commit"],
+            "source_repository": build["repository"], "supported_targets": [target],
+        });
+        for (key, value) in [
+            ("", Value::Null),
+            ("version", json!("9.9.9")),
+            (
+                "source_commit",
+                json!("ffffffffffffffffffffffffffffffffffffffff"),
+            ),
+            ("source_repository", json!("https://example.test/other.git")),
+            ("source_repository", json!("http://example.test/r.git")),
+            ("supported_targets", json!(["plan9-mips"])),
+            ("supported_targets", json!([])),
+            ("source_commit", json!("unknown")),
+        ] {
+            let mut compatible = exact.clone();
+            if !key.is_empty() {
+                compatible[key] = value;
+            }
+            contracts.push(json!({
+                "required_protocol_versions": ["v1"],
+                "required_capabilities": ["durable_candidate_submission_fields"],
+                "compatible_client": compatible,
+            }));
+        }
+        let mut dirty = build.clone();
+        dirty["dirty"] = json!(true);
+        let mut checked = 0;
+        for contract in &contracts {
+            let info = json!({"data":{"version":env!("CARGO_PKG_VERSION"),"client_compatibility":contract}});
+            let accepted = compatibility_value(&info).is_ok();
+            let status = coordinator_core::client_build_status_against(
+                &build,
+                &contract["compatible_client"],
+            );
+            assert_eq!(accepted, status == "matches", "{contract}");
+            assert_ne!(
+                coordinator_core::client_build_status_against(
+                    &dirty,
+                    &contract["compatible_client"]
+                ),
+                "matches",
+                "a dirty build never matches: {contract}"
+            );
+            checked += 1;
+        }
+        assert_eq!(checked, 9);
+        assert_eq!(local["version"], env!("CARGO_PKG_VERSION"));
+    }
+
     #[test]
     fn compatibility_reports_legacy_and_missing_capability_contracts_actionably() {
         let legacy = compatibility_value(&json!({"data":{"version":"0.1.0"}})).unwrap_err();

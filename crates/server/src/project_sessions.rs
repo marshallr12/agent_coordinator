@@ -191,9 +191,19 @@ fn subagent_value(row: &SqliteRow) -> Value {
     }
 }
 
+/// A served build's status against the service's own build, computed at read
+/// time: `matches`, `differs` or `unknown` (no reported build).
+fn build_status(build: &Value) -> &'static str {
+    coordinator_core::client_build_status(build)
+}
+
 /// Serializes one session row with its held attempts; never includes the
 /// session proof hash or the credential token hash.
 fn session_value(row: &SqliteRow, held: Vec<Value>) -> Result<Value, AppError> {
+    let client_build = crate::client_build::served(
+        row.get("client_build_json"),
+        row.get::<Option<i64>, _>("client_build_at").map(timestamp),
+    );
     Ok(json!({
         "session_id": row.get::<String, _>("id"),
         "principal": {
@@ -205,10 +215,8 @@ fn session_value(row: &SqliteRow, held: Vec<Value>) -> Result<Value, AppError> {
         "workstation_id": row.get::<String, _>("workstation_id"),
         "capabilities": serde_json::from_str::<Value>(row.get("capabilities"))?,
         "subagent": subagent_value(row),
-        "client_build": crate::client_build::served(
-            row.get("client_build_json"),
-            row.get::<Option<i64>, _>("client_build_at").map(timestamp),
-        ),
+        "client_build_status": build_status(&client_build),
+        "client_build": client_build,
         "credential_id": row.get::<String, _>("credential_id"),
         "started_at": timestamp(row.get("created_at")),
         "last_activity_at": timestamp(row.get("last_activity_at")),
@@ -239,9 +247,12 @@ async fn integrator_value(c: &mut SqliteConnection, p: &str) -> Result<Value, Ap
             .bind(p)
             .fetch_one(&mut *c)
             .await?;
+    let build = crate::client_build::served(row.get("integrator_build_json"), None);
     Ok(json!({
         "last_seen_at": row.get::<Option<i64>, _>("integrator_last_seen").map(timestamp),
-        "build": crate::client_build::served(row.get("integrator_build_json"), None),
+        "client_build_status": build_status(&build),
+        "client_build_status_informational": true,
+        "build": build,
     }))
 }
 
@@ -255,10 +266,13 @@ async fn supervisor_hosts(c: &mut SqliteConnection, p: &str) -> Result<Vec<Value
     Ok(rows
         .iter()
         .map(|row| {
+            let build = crate::client_build::served(row.get("supervisor_build_json"), None);
             json!({
                 "host": row.get::<String, _>("host"),
                 "reported_at": timestamp(row.get("reported_at")),
-                "build": crate::client_build::served(row.get("supervisor_build_json"), None),
+                "client_build_status": build_status(&build),
+                "client_build_status_informational": true,
+                "build": build,
             })
         })
         .collect())
@@ -283,9 +297,14 @@ async fn list_sessions(
     let items = session_items(&mut c, &p, now, &rows).await?;
     let integrator = integrator_value(&mut c, &p).await?;
     let supervisor_hosts = supervisor_hosts(&mut c, &p).await?;
+    let differing = items
+        .iter()
+        .filter(|item| item["client_build_status"] == "differs")
+        .count();
     Ok(response(json!({
         "project_id": p, "active_within_hours": hours, "generated_at": timestamp(now),
         "items": items, "truncated": truncated,
+        "service_build": coordinator_core::build_identity(), "differing_sessions": differing,
         "integrator": integrator, "supervisor_hosts": supervisor_hosts,
     })))
 }
