@@ -5,7 +5,7 @@ use super::access::{ADMINISTRATORS, AccessList, FULL, SYSTEM};
 use super::config_text;
 use super::control::{RunState, Services, start_line};
 use super::install::{Host, Machine};
-use super::model::{Desired, Layout, Recovery, Role, ServiceSpec, StartType};
+use super::model::{Desired, KeySpec, Layout, Recovery, Role, ServiceSpec, StartType};
 use super::observed::{KeySource, PathState, ProfileState, ServiceState};
 use super::plan::Action;
 use super::release::Releases;
@@ -20,7 +20,7 @@ use std::time::Duration;
 pub struct FakeHost {
     /// Whether the session is elevated.
     pub elevated: bool,
-    /// Every directory and the key and credential files.
+    /// Every directory, the key file and the credential files.
     pub paths: BTreeMap<String, PathState>,
     /// Text files by path.
     pub texts: BTreeMap<String, String>,
@@ -162,7 +162,12 @@ impl FakeHost {
             }
             Action::WriteConfig { .. } => return self.write_config(desired),
             Action::InstallKey => return self.install_key(desired),
-            Action::InstallCredential => return self.install_credential(desired),
+            Action::InstallCredential => {
+                return self.install_credential(desired.credential.as_ref(), desired);
+            }
+            Action::InstallReviewerCredential => {
+                return self.install_credential(desired.reviewer_credential.as_ref(), desired);
+            }
             Action::InstallCli => return self.install_cli(desired),
             other => bail!("{other:?} is a service change"),
         }
@@ -186,10 +191,11 @@ impl FakeHost {
         Ok(())
     }
 
-    /// Copies the credential: the file appears with its access list, and
-    /// this run's file is now the installed one.
-    fn install_credential(&mut self, desired: &Desired) -> Result<()> {
-        let spec = desired.credential.as_ref().context("no credential")?;
+    /// Copies the credential `spec`, the implementer's or the reviewer's:
+    /// the file appears with its access list, and this run's file is now
+    /// the installed one.
+    fn install_credential(&mut self, spec: Option<&KeySpec>, desired: &Desired) -> Result<()> {
+        let spec = spec.context("no such credential in the model")?;
         let source = spec.source.clone().context("no credential file")?;
         self.secure(desired, &spec.path.clone())?;
         let installed = KeySource::Readable { installed: true };

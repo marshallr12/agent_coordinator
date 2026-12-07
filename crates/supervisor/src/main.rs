@@ -178,10 +178,10 @@ enum HostCommand {
     /// Register the four services, stopped, each under its own virtual
     /// account; make the state tree; write the configuration; and copy the
     /// push App's key, if one is given, and a coordinator's CLI and
-    /// credential, if a coordinator is given. Only what differs from an
+    /// credentials, if a coordinator is given. Only what differs from an
     /// installed host is changed, so a second run changes nothing. What it
     /// is told is recorded, so a later run needs no arguments.
-    Install(InstallArgs),
+    Install(Box<InstallArgs>),
     /// Report what `install` would change, and what each running service's
     /// token holds. It changes nothing and exits non-zero unless the
     /// machine is an installed host.
@@ -311,6 +311,12 @@ struct CoordinatorArgs {
     /// account can read.
     #[arg(long)]
     coordinator_credential_source: Option<String>,
+    /// The reviewer's coordinator credential file, a supervised read
+    /// credential as downloaded. It is copied, never moved or shown, to a
+    /// directory only the supervisor's account can read. Optional; only on
+    /// a host with a coordinator.
+    #[arg(long)]
+    reviewer_credential_source: Option<String>,
     /// The pinned coordinator CLI (`agent-coordinator.exe`). It is copied
     /// beside the binary and its SHA-256 recorded; the installer never
     /// runs it.
@@ -326,6 +332,7 @@ struct CoordinatorArgs {
         "coordinator_url",
         "coordinator_project",
         "coordinator_credential_source",
+        "reviewer_credential_source",
         "coordinator_cli_source",
         "coordinator_fixture",
     ])]
@@ -340,6 +347,7 @@ impl CoordinatorArgs {
             url: self.coordinator_url.clone(),
             project: self.coordinator_project.clone(),
             credential_source: self.coordinator_credential_source.clone(),
+            reviewer_credential_source: self.reviewer_credential_source.clone(),
             cli_source: self.coordinator_cli_source.clone(),
             fixture: self.coordinator_fixture.clone(),
             off: self.no_coordinator,
@@ -873,6 +881,15 @@ mod tests {
         assert_eq!(given.fixture.unwrap(), [r"C:\fixture.exe", "--exit"]);
         assert!(coordinator(&["--no-coordinator"]).unwrap().off);
         let both = ["--no-coordinator", "--coordinator-project", "p"];
+        assert!(coordinator(&both).is_err());
+        let reviewer = coordinator(&["--reviewer-credential-source", r"C:\reviewer.toml"]);
+        let reviewer = reviewer.unwrap().reviewer_credential_source;
+        assert_eq!(reviewer.as_deref(), Some(r"C:\reviewer.toml"));
+        let both = [
+            "--no-coordinator",
+            "--reviewer-credential-source",
+            r"C:\reviewer.toml",
+        ];
         assert!(coordinator(&both).is_err());
         // A fixture takes everything after it, so a second fixture flag is
         // part of the first command; `Inputs::validate` refuses the stand-in

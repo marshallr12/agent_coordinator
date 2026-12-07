@@ -2,13 +2,14 @@
 //! services, and the single runner a host from before step 8b had, removes
 //! both trees, and removes what Windows kept for the services' accounts.
 //! The coordinator CLI goes with the program directory, and the
-//! coordinator's directory and credential with the state root.
+//! coordinator's directories and credentials with the state root.
 //!
 //! Every step looks at the host as it is, so a second run, or one after a
 //! restart, does only what is left. Nothing is removed through a link and
-//! no ownership is taken, but of one tree: the coordinator CLI's session
-//! state, which the CLI locks to the supervisor's account, is given to the
-//! administrators first. What cannot be removed is reported. A tree that
+//! no ownership is taken, but of the coordinator CLI's session state, the
+//! implementer's and the reviewer's: the CLI locks each to the supervisor's
+//! account, and each is given to the administrators first. What cannot be
+//! removed is reported. A tree that
 //! holds anything the installer did not make there is refused before
 //! anything changes, so a mistaken `--program-dir` removes nothing.
 //!
@@ -192,27 +193,58 @@ fn collect_profiles(value: &serde_json::Value, names: &mut Vec<String>) {
 }
 
 /// The notes about the secrets the host had: removing the push App's key
-/// file does not remove the key from the App, and removing the coordinator
-/// credential file does not revoke its token.
+/// file does not remove the key from the App, and removing a coordinator
+/// credential file, the implementer's or the reviewer's, does not revoke
+/// its token. A secret counts as had when the manifest records it or its
+/// file is there.
 fn notes(host: &dyn Machine, layout: &Layout) -> Result<Vec<String>> {
     let inputs = manifest_inputs(host, layout)?;
-    let recorded = |had: fn(&Inputs) -> bool| inputs.as_ref().is_some_and(had);
-    let had_key = recorded(|i| i.push_key) || host.path(&layout.key())? != PathState::Missing;
-    let had_credential = recorded(|i| i.coordinator_credential)
-        || host.path(&layout.credential())? != PathState::Missing;
+    let mut notes = Vec::new();
+    for (recorded, path, note) in secret_notes(layout) {
+        let had = inputs.as_ref().is_some_and(recorded);
+        if had || host.path(&path)? != PathState::Missing {
+            notes.push(note);
+        }
+    }
+    Ok(notes)
+}
+
+/// One secret uninstall notes: whether the manifest records it, where its
+/// file is, and the note.
+type SecretNote = (fn(&Inputs) -> bool, String, String);
+
+/// Each secret uninstall notes: the push App's key, the implementer's
+/// coordinator credential and the reviewer's.
+fn secret_notes(layout: &Layout) -> [SecretNote; 3] {
     let root = &layout.state_root;
     let key = format!(
         "the push App's key file is removed with {root}, but the key stays registered with the \
          push App until you delete it in the App's settings on GitHub"
     );
-    let credential = format!(
-        "the coordinator credential file is removed with {root}, but its token stays valid \
-         until it is revoked on the coordinator"
-    );
-    Ok([(had_key, key), (had_credential, credential)]
-        .into_iter()
-        .filter_map(|(had, note)| had.then_some(note))
-        .collect())
+    let implementer = token_note(root, "the coordinator credential file");
+    let reviewer = token_note(root, "the reviewer's coordinator credential file");
+    [
+        (|i| i.push_key, layout.key(), key),
+        (
+            |i| i.coordinator_credential,
+            layout.credential(),
+            implementer,
+        ),
+        (
+            |i| i.reviewer_credential,
+            layout.reviewer_credential(),
+            reviewer,
+        ),
+    ]
+}
+
+/// The note that the coordinator credential file `what` goes with the
+/// state root `root` while its token stays valid.
+fn token_note(root: &str, what: &str) -> String {
+    format!(
+        "{what} is removed with {root}, but its token stays valid until it is revoked on the \
+         coordinator"
+    )
 }
 
 /// The inputs the manifest records, when the installer's directory is a
@@ -268,22 +300,34 @@ fn remove_services(
     Ok(())
 }
 
-/// Takes back the coordinator CLI's session state, which the CLI locks to
-/// the supervisor's account, so the state root can be removed. It runs
-/// after the services are gone, whatever the manifest says of the
-/// coordinator. The state is found by listing the coordinator's directory,
-/// since its own descriptor cannot be read before it is taken.
+/// Takes back the coordinator CLI's session state, the implementer's and
+/// the reviewer's, which the CLI locks to the supervisor's account, so the
+/// state root can be removed. It runs after the services are gone, whatever
+/// the manifest says of the coordinator.
 fn reclaim_cli_state(
     host: &mut dyn Machine,
     layout: &Layout,
     report: &mut UninstallReport,
 ) -> Result<()> {
-    let directory = layout.coordinator_dir();
-    if !matches!(host.path(&directory)?, PathState::Directory { .. }) {
+    for directory in [layout.coordinator_dir(), layout.reviewer_coordinator_dir()] {
+        reclaim_state_in(host, &directory, report)?;
+    }
+    Ok(())
+}
+
+/// Takes back the CLI's `state` directory inside `directory`, when both are
+/// there. The state is found by listing `directory`, since its own
+/// descriptor cannot be read before it is taken.
+fn reclaim_state_in(
+    host: &mut dyn Machine,
+    directory: &str,
+    report: &mut UninstallReport,
+) -> Result<()> {
+    if !matches!(host.path(directory)?, PathState::Directory { .. }) {
         return Ok(());
     }
     if !host
-        .entries(&directory)?
+        .entries(directory)?
         .iter()
         .any(|e| e.eq_ignore_ascii_case("state"))
     {

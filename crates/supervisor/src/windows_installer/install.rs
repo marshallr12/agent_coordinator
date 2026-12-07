@@ -61,8 +61,9 @@ pub trait Machine: Host {
     /// Gives the tree at `path` to the administrators, with an access list
     /// of the system and administrators only, never through a link, and
     /// returns each path that could not be taken with why. Only `uninstall`
-    /// calls it, and only on the coordinator CLI's session state, which the
-    /// CLI locks to the supervisor's account.
+    /// calls it, and only on the coordinator CLI's session state, the
+    /// implementer's and the reviewer's, which the CLI locks to the
+    /// supervisor's account.
     fn reclaim_tree(&mut self, path: &str) -> Result<Vec<String>>;
     /// Deletes the registered service `name`; one that is not registered,
     /// or is already marked for deletion, is done.
@@ -184,8 +185,8 @@ fn open(desired: &Desired, seen: &Observed, path: &str) -> bool {
 }
 
 /// Reads the binary's and the CLI's digests, the configuration, the
-/// manifest and the key's and the credential's state, each only from a
-/// directory that may be used.
+/// manifest and the secret files' state, each only from a directory that
+/// may be used.
 fn observe_files(host: &dyn Host, desired: &Desired, seen: &mut Observed) -> Result<()> {
     let layout = &desired.layout;
     if open(desired, seen, &layout.program_dir) {
@@ -200,10 +201,20 @@ fn observe_files(host: &dyn Host, desired: &Desired, seen: &mut Observed) -> Res
         seen.releases = host.text(&layout.releases())?;
         seen.update_open = host.text(&layout.update_record())?.is_some();
     }
+    observe_secrets(host, desired, seen)
+}
+
+/// Reads the state of the key, the implementer's credential and the
+/// reviewer's, each only from its own directory when that may be used.
+fn observe_secrets(host: &dyn Host, desired: &Desired, seen: &mut Observed) -> Result<()> {
+    let layout = &desired.layout;
     let (key, credential) = (desired.key.as_ref(), desired.credential.as_ref());
     seen.key_source = observe_secret(host, desired, seen, key, &layout.key_dir())?;
     let directory = layout.coordinator_dir();
     seen.credential_source = observe_secret(host, desired, seen, credential, &directory)?;
+    let reviewer = desired.reviewer_credential.as_ref();
+    let directory = layout.reviewer_coordinator_dir();
+    seen.reviewer_credential_source = observe_secret(host, desired, seen, reviewer, &directory)?;
     Ok(())
 }
 
@@ -285,6 +296,7 @@ pub fn install_from(
     let desired = Desired::new(layout, inputs, binary_sha256, overrides.key_source.clone())?;
     let desired = desired.with_sources(
         sources.credential_source.clone(),
+        sources.reviewer_credential_source.clone(),
         sources.cli_source.clone(),
     );
     install(host, &desired, journal)

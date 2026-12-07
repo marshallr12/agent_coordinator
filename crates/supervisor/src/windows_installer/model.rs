@@ -2,7 +2,7 @@
 //! state tree with its access lists, a generated configuration, the record
 //! of what the owner asked for and, when there is a push App, its key; and,
 //! when the supervisor takes its work from a coordinator project, the
-//! coordinator's CLI and credential ([`super::coordinator`]).
+//! coordinator's CLI and credentials ([`super::coordinator`]).
 //!
 //! Everything is derived from a [`Layout`] (where things go) and the
 //! owner's [`Inputs`] (what has no default). Paths are Windows paths kept
@@ -306,9 +306,14 @@ pub struct Inputs {
     /// The command every coordinator launch runs.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub coordinator_fixture: Vec<String>,
-    /// Whether the coordinator credential is installed.
+    /// Whether the coordinator credential, the implementer's, is installed.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub coordinator_credential: bool,
+    /// Whether the reviewer's coordinator credential is installed. It is
+    /// left out of the manifest while it is not, so the manifest of a host
+    /// without one names no reviewer entry.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub reviewer_credential: bool,
     /// The SHA-256, in hex, of the coordinator CLI an install copied;
     /// `status` reports an installed CLI that differs.
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -458,7 +463,7 @@ pub struct DirectorySpec {
 }
 
 /// A secret file the installer copies and never shows: the push App's key,
-/// or the coordinator credential.
+/// or a coordinator credential, the implementer's or the reviewer's.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeySpec {
     /// Where the file is installed.
@@ -491,8 +496,11 @@ pub struct Desired {
     pub manifest: String,
     /// The key, when there is a push App.
     pub key: Option<KeySpec>,
-    /// The coordinator credential, when there is a coordinator.
+    /// The coordinator credential, the implementer's, when there is a
+    /// coordinator.
     pub credential: Option<KeySpec>,
+    /// The reviewer's coordinator credential, when one is installed.
+    pub reviewer_credential: Option<KeySpec>,
     /// The coordinator CLI, when there is a coordinator.
     pub cli: Option<CliSpec>,
 }
@@ -517,6 +525,7 @@ impl Desired {
             services: Role::ALL.map(|role| service(&layout, &inputs, role)).into(),
             key: key(&layout, &inputs, &sids, key_source),
             credential: coordinator::credential(&layout, &inputs, &sids),
+            reviewer_credential: coordinator::reviewer_credential(&layout, &inputs, &sids),
             cli: coordinator::cli(&layout, &inputs),
             manifest: inputs.manifest()?,
             commit: coordinator_core::BUILD_SOURCE_COMMIT.to_owned(),
@@ -527,12 +536,20 @@ impl Desired {
         })
     }
 
-    /// This model with the files this run copies the coordinator credential
-    /// and CLI from, each when one was given. They are paths: the model
-    /// never holds the credential.
-    pub fn with_sources(mut self, credential: Option<String>, cli: Option<String>) -> Self {
+    /// This model with the files this run copies the coordinator credential,
+    /// the reviewer's credential and the CLI from, each when one was given.
+    /// They are paths: the model never holds a credential.
+    pub fn with_sources(
+        mut self,
+        credential: Option<String>,
+        reviewer_credential: Option<String>,
+        cli: Option<String>,
+    ) -> Self {
         if let Some(spec) = &mut self.credential {
             spec.source = credential;
+        }
+        if let Some(spec) = &mut self.reviewer_credential {
+            spec.source = reviewer_credential;
         }
         if let Some(spec) = &mut self.cli {
             spec.source = cli;
@@ -545,11 +562,14 @@ impl Desired {
         self.directories.iter().find(|d| d.path == path)
     }
 
-    /// The secret file installed at `path`, the key or the credential, if
-    /// the model has one there.
+    /// The secret file installed at `path`, the key or one of the
+    /// credentials, if the model has one there.
     pub fn secret(&self, path: &str) -> Option<&KeySpec> {
-        let mut both = self.key.iter().chain(&self.credential);
-        both.find(|spec| spec.path == path)
+        let credentials = self.credential.iter().chain(&self.reviewer_credential);
+        self.key
+            .iter()
+            .chain(credentials)
+            .find(|spec| spec.path == path)
     }
 
     /// The release being installed.
@@ -620,8 +640,8 @@ fn probe_root(path: String, sid: &str) -> DirectorySpec {
 /// own directory, which it needs to set that directory's access list again
 /// at every start. Users may read the program directory; nothing else is
 /// granted to anyone. The key's directory, and the coordinator's protected
-/// directory and launch root ([`coordinator::directories`]), come last and
-/// only when they are used.
+/// directory, launch root and reviewer directory
+/// ([`coordinator::directories`]), come last and only when they are used.
 fn directories(layout: &Layout, inputs: &Inputs, sids: &Sids) -> Vec<DirectorySpec> {
     let (runner, supervisor) = (sids.runner.as_str(), sids.supervisor.as_str());
     let reviewer = sids.reviewer_runner.as_str();

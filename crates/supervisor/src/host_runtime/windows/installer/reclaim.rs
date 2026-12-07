@@ -5,9 +5,10 @@
 //! directory whose access list it sets to its owner and the system alone,
 //! with nothing inherited. Run by the supervisor service, that owner is the
 //! service's account, so an elevated administrator can neither list nor
-//! delete what it holds. This is the one place the installer takes
-//! ownership: of that tree only, entry by entry from the top, never through
-//! a link. Each entry is given to the administrators, then its access list
+//! delete what it holds. `uninstall` reclaims such a directory for the
+//! implementer's coordinator state and for the reviewer's. This is the one
+//! place the installer takes ownership: of those trees only, entry by entry
+//! from the top, never through a link. Each entry is given to the administrators, then its access list
 //! is set to the system and administrators alone, after which the ordinary
 //! removal works.
 use super::super::state_directory::set_access_list;
