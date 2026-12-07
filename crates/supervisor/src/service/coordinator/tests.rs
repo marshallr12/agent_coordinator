@@ -257,9 +257,9 @@ fn the_attempt_state_is_read_from_the_task_and_once_more_when_unreadable() {
 fn a_release_checkpoints_the_summary_then_releases() {
     let dir = tempfile::tempdir().unwrap();
     let mut work = work(&dir, FakeApi::default(), FakeCli::default());
-    work.release(&launch(), &lease(), "fixture exited 0")
-        .unwrap();
-    assert_eq!(work.cli.commands(), ["checkpoint", "release"]);
+    let launch = launch();
+    work.release(&launch, &lease(), "fixture exited 0").unwrap();
+    assert_eq!(work.cli.commands(), ["checkpoint", "release", "session"]);
     let calls = work.cli.calls.borrow();
     let expected = ["checkpoint", "--attempt=a1", "--generation=2", "--input=-"];
     assert_eq!(calls[0].1, expected);
@@ -267,8 +267,16 @@ fn a_release_checkpoints_the_summary_then_releases() {
     assert_eq!(checkpoint["summary"], "fixture exited 0");
     let release: Value = serde_json::from_str(&calls[1].2).unwrap();
     assert_eq!(release, json!({"summary": "fixture exited 0"}));
+    // The launch's own session is closed once its attempt is released.
+    assert_eq!(calls[2].0, launch.session_id.to_string());
+    assert_eq!(calls[2].1, ["session", "close"]);
     drop(calls);
-    assert_eq!(events(&work), ["checkpoint", "release"]);
+    assert_eq!(events(&work), ["checkpoint", "release", "session_close"]);
+    let closed = &work.ledger.events()[2];
+    assert_eq!(
+        (&closed["close"], &closed["ok"]),
+        (&json!("closed"), &json!(true))
+    );
 }
 
 #[test]
@@ -280,7 +288,7 @@ fn a_refused_checkpoint_still_releases_and_a_conflict_counts_as_released() {
     ]);
     let mut work = work(&dir, FakeApi::default(), cli);
     work.release(&launch(), &lease(), "drained").unwrap();
-    assert_eq!(work.cli.commands(), ["checkpoint", "release"]);
+    assert_eq!(work.cli.commands(), ["checkpoint", "release", "session"]);
     let ledger = work.ledger.events();
     assert_eq!(
         (ledger[0]["ok"].clone(), ledger[1]["ended"].clone()),
@@ -289,12 +297,81 @@ fn a_refused_checkpoint_still_releases_and_a_conflict_counts_as_released() {
 }
 
 #[test]
-fn any_other_release_failure_is_an_error() {
+fn any_other_release_failure_is_an_error_and_keeps_the_session_for_the_next_try() {
     let dir = tempfile::tempdir().unwrap();
     let cli = FakeCli::answering(vec![ok(json!({})), refused(7, "transport_failure")]);
     let mut work = work(&dir, FakeApi::default(), cli);
     assert!(work.release(&launch(), &lease(), "x").is_err());
     assert_eq!(events(&work), ["checkpoint"]);
+    assert_eq!(work.cli.commands(), ["checkpoint", "release"]);
+}
+
+/// Releases with a CLI whose `session close` runs answer `closes` in turn,
+/// returning what the release returned, the commands run and the ledger's
+/// session-close event.
+fn closed_with(closes: Vec<CliOutput>) -> (Result<()>, Vec<String>, Value) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut answers = vec![ok(json!({})), ok(json!({}))];
+    answers.extend(closes);
+    let mut work = work(&dir, FakeApi::default(), FakeCli::answering(answers));
+    let released = work.release(&launch(), &lease(), "fixture exited 0");
+    let ledger = work.ledger.events();
+    let close = ledger.iter().find(|e| e["event"] == "session_close");
+    (
+        released,
+        work.cli.commands(),
+        close.cloned().unwrap_or_default(),
+    )
+}
+
+#[test]
+fn a_session_close_that_fails_is_recorded_and_leaves_the_release_standing() {
+    let token = "leaked-token-value";
+    let quoted = format!("could not close with {token}");
+    let body = json!({"error": {"code": "session_closed", "message": quoted}});
+    let failure = CliOutput {
+        stderr: quoted.into_bytes(),
+        ..refused(3, "session_closed")
+    };
+    let failure = CliOutput {
+        stdout: serde_json::to_vec(&body).unwrap(),
+        ..failure
+    };
+    let (released, commands, close) = closed_with(vec![failure]);
+    released.unwrap();
+    assert_eq!(commands, ["checkpoint", "release", "session"]);
+    assert_eq!(
+        (&close["close"], &close["ok"]),
+        (&json!("failed"), &json!(false))
+    );
+    assert!(!close.to_string().contains(token), "{close}");
+}
+
+#[test]
+fn a_session_with_no_saved_state_has_nothing_to_close() {
+    let (released, commands, close) = closed_with(vec![refused(2, "local_session_missing")]);
+    released.unwrap();
+    assert_eq!(commands, ["checkpoint", "release", "session"]);
+    let outcome = (&close["close"], &close["ok"]);
+    assert_eq!(outcome, (&json!("nothing_to_close"), &json!(true)));
+    let (_, _, usage) = closed_with(vec![refused(2, "invalid_arguments")]);
+    assert_eq!(
+        usage["close"], "failed",
+        "exit 2 alone is not a missing session"
+    );
+}
+
+#[test]
+fn a_close_whose_response_was_lost_is_asked_once_more() {
+    let lost = || refused(7, "transport_failure");
+    let (released, commands, close) = closed_with(vec![lost(), ok(json!({}))]);
+    released.unwrap();
+    assert_eq!(commands, ["checkpoint", "release", "session", "session"]);
+    assert_eq!(close["close"], "closed");
+    let (released, commands, close) = closed_with(vec![lost(), lost()]);
+    released.unwrap();
+    assert_eq!(commands.len(), 4, "asked twice, never more");
+    assert_eq!(close["close"], "failed");
 }
 
 #[test]
@@ -383,6 +460,106 @@ fn a_cli_child_gets_the_global_arguments_and_only_the_kept_variables_and_credent
     };
     assert!(names.iter().all(allowed), "{names:?}");
     assert!(names.contains(&"AGENT_COORDINATOR_ORIGIN".to_owned()));
+}
+
+/// Settings for `https://agents.example.com` whose protected directory is
+/// `dir`, holding an implementer credential with token `implementer-token`.
+fn with_implementer(dir: &tempfile::TempDir) -> CoordinatorSettings {
+    let settings = CoordinatorSettings {
+        service_url: "https://agents.example.com".into(),
+        project_id: "p1".into(),
+        directory: dir.path().to_owned(),
+        ..CoordinatorSettings::default()
+    };
+    std::fs::write(settings.credentials(), credential("implementer-token")).unwrap();
+    settings
+}
+
+/// A credentials file holding `token` for `https://agents.example.com`.
+fn credential(token: &str) -> String {
+    format!("[[credentials]]\norigin = \"https://agents.example.com\"\ntoken = \"{token}\"\n")
+}
+
+#[test]
+fn the_reviewer_credential_and_its_cli_state_live_below_reviewer() {
+    let settings = CoordinatorSettings::default();
+    let reviewer = settings.directory.join("reviewer");
+    assert_eq!(
+        settings.reviewer_credentials(),
+        reviewer.join("credentials.toml")
+    );
+    assert_eq!(settings.reviewer_state(), reviewer.join("state"));
+}
+
+#[test]
+fn without_a_reviewer_credential_there_is_no_reviewer_access() {
+    let dir = tempfile::tempdir().unwrap();
+    let settings = with_implementer(&dir);
+    let access = Access::open(&settings).unwrap();
+    assert!(access.reviewer_api().unwrap().is_none());
+    assert!(access.reviewer_cli(&settings).is_none());
+    assert_eq!(access.known_credentials(), ["implementer-token"]);
+}
+
+#[test]
+fn a_reviewer_credential_gets_its_own_cli_state_and_gate_and_is_never_shown() {
+    let dir = tempfile::tempdir().unwrap();
+    let settings = with_implementer(&dir);
+    std::fs::create_dir(dir.path().join("reviewer")).unwrap();
+    std::fs::write(
+        settings.reviewer_credentials(),
+        credential("reviewer-token"),
+    )
+    .unwrap();
+    let access = Access::open(&settings).unwrap();
+    assert!(access.reviewer_api().unwrap().is_some());
+    let reviewer = access.reviewer_cli(&settings).unwrap();
+    let command = reviewer.command("s1", &["show".to_owned()]);
+    let arg = |prefix: &str| {
+        let args = command.get_args().map(|a| a.to_string_lossy().into_owned());
+        args.into_iter().find(|a| a.starts_with(prefix)).unwrap()
+    };
+    let state = format!("--state-dir={}", settings.reviewer_state().display());
+    assert_eq!(arg("--state-dir="), state);
+    let binding = format!("--repo-config={}", settings.binding_file().display());
+    assert_eq!(arg("--repo-config="), binding);
+    let token = command
+        .get_envs()
+        .find(|(k, _)| *k == "AGENT_COORDINATOR_TOKEN");
+    let token = token.and_then(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()));
+    assert_eq!(token.as_deref(), Some("reviewer-token"));
+    let implementer = access.cli(&settings);
+    assert!(implementer.shares_gate_with(&access.cli(&settings)));
+    assert!(implementer.shares_gate_with(&implementer.clone()));
+    assert!(!implementer.shares_gate_with(&reviewer));
+    let known = access.known_credentials();
+    assert_eq!(known, ["implementer-token", "reviewer-token"]);
+    for shown in [format!("{access:?}"), format!("{reviewer:?}")] {
+        assert!(!shown.contains("-token"), "{shown}");
+    }
+}
+
+#[test]
+fn a_reviewer_credential_that_cannot_be_used_refuses_without_quoting_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let settings = with_implementer(&dir);
+    std::fs::create_dir_all(settings.reviewer_credentials()).unwrap();
+    let unreadable = format!("{:#}", Access::open(&settings).unwrap_err());
+    assert!(unreadable.contains("reviewer"), "{unreadable}");
+    std::fs::remove_dir(settings.reviewer_credentials()).unwrap();
+    std::fs::write(
+        settings.reviewer_credentials(),
+        "token = \"leaked-value\" [",
+    )
+    .unwrap();
+    let malformed = format!("{:#}", Access::open(&settings).unwrap_err());
+    assert!(!malformed.contains("leaked-value"), "{malformed}");
+    let other = "[[credentials]]\norigin = \"https://other.example.com\"\ntoken = \"t\"\n";
+    std::fs::write(settings.reviewer_credentials(), other).unwrap();
+    assert!(
+        Access::open(&settings).is_err(),
+        "no credential for the origin"
+    );
 }
 
 #[test]

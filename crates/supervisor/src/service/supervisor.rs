@@ -17,6 +17,7 @@
 //! run a fixture until a provider harness driver exists.
 use super::authority::{ACTIVE, Authority, Held};
 use super::coordinator::CoordinatorSettings;
+use super::coordinator::launch_calls::{self, Callers, Live, LiveLaunch};
 use super::lifecycle::Signal;
 use super::pipe_policy::{checked_sid, pipe_path};
 use super::probe::ProbeSettings;
@@ -50,12 +51,12 @@ pub struct SupervisorSettings {
     /// The runner service's account, as SID text. A pipe it does not own is
     /// never used. Empty: the service refuses to start.
     pub runner_sid: String,
-    /// The reviewer runner service's pipe, below `\\.\pipe\`. Validated,
-    /// and otherwise not used yet: the supervisor talks only to
-    /// `runner_pipe`.
+    /// The reviewer runner service's pipe, below `\\.\pipe\`. Only the role
+    /// probe launches through it; the loop's launches go to `runner_pipe`.
     pub reviewer_runner_pipe: String,
     /// The reviewer runner service's account, as SID text. Empty: there is
-    /// no reviewer runner. Validated when set, and otherwise not used yet.
+    /// no reviewer runner. When set, the role probe launches through it and
+    /// the launch-calls pipe serves it.
     pub reviewer_runner_sid: String,
     /// Seconds between status reports while the service is stopping.
     pub status_interval_seconds: u64,
@@ -66,6 +67,11 @@ pub struct SupervisorSettings {
     /// authority pipe serves. Empty: the pipe is not served, and a broker
     /// that asks is refused every push.
     pub publication_broker_sid: String,
+    /// The pipe on which the supervisor answers forwarded launch
+    /// coordinator calls ([`launch_calls`]), below `\\.\pipe\`. It is
+    /// served while a coordinator is enabled, to `runner_sid` and
+    /// `reviewer_runner_sid` only.
+    pub launch_calls_pipe: String,
     /// The acceptance stand-in; off by default.
     pub stand_in: StandInSettings,
     /// Work from a coordinator project; off by default. Never on together
@@ -88,6 +94,7 @@ impl Default for SupervisorSettings {
             status_interval_seconds: 3,
             authority_pipe: "agentc-supervisor-authority".into(),
             publication_broker_sid: String::new(),
+            launch_calls_pipe: launch_calls::DEFAULT_PIPE.into(),
             stand_in: StandInSettings::default(),
             coordinator: CoordinatorSettings::default(),
             probe: ProbeSettings::default(),
@@ -106,6 +113,11 @@ impl SupervisorSettings {
             "windows_supervisor.status_interval_seconds must be at least 1"
         );
         pipe_path(&self.authority_pipe)?;
+        pipe_path(&self.launch_calls_pipe)?;
+        ensure!(
+            self.launch_calls_pipe != self.authority_pipe,
+            "windows_supervisor.launch_calls_pipe is the authority pipe"
+        );
         if !self.publication_broker_sid.is_empty() {
             checked_sid(&self.publication_broker_sid)?;
         }
@@ -176,6 +188,13 @@ impl SupervisorSettings {
     pub fn reviewer_runner(&self) -> Option<(&str, &str)> {
         let sid = Some(self.reviewer_runner_sid.as_str()).filter(|sid| !sid.is_empty())?;
         Some((self.reviewer_runner_pipe.as_str(), sid))
+    }
+
+    /// The runner accounts the launch-calls pipe serves: the implementer
+    /// runner's and, when one is named, the reviewer runner's.
+    pub fn launch_callers(&self) -> Result<Callers> {
+        let reviewer = self.reviewer_runner().map(|(_, sid)| sid);
+        Callers::new(&self.runner_sid, reviewer)
     }
 }
 
@@ -280,6 +299,9 @@ pub struct LoopDriver<H: HostRuntime, W: Work, P: Pace> {
     /// Where the launches it holds attempts for are recorded, for the
     /// publication broker's questions; `None` records nothing.
     authority: Option<Arc<Authority>>,
+    /// Where the same launches are recorded for their own coordinator
+    /// calls; `None` records nothing.
+    live: Option<Arc<Live>>,
 }
 
 impl<H: HostRuntime, W: Work, P: Pace> LoopDriver<H, W, P> {
@@ -292,6 +314,7 @@ impl<H: HostRuntime, W: Work, P: Pace> LoopDriver<H, W, P> {
             pace,
             signal,
             authority: None,
+            live: None,
         }
     }
 
@@ -302,17 +325,51 @@ impl<H: HostRuntime, W: Work, P: Pace> LoopDriver<H, W, P> {
         self
     }
 
+    /// This driver, recording in `live` each launch, its session and its
+    /// lease from its claim until just before its release. Every launch
+    /// of the loop is an implementer's.
+    pub fn with_live(mut self, live: Arc<Live>) -> Self {
+        self.live = Some(live);
+        self
+    }
+
     /// Records that `launch` works for `lease`'s attempt.
     fn hold(&self, launch: &Launch, lease: &Lease) {
-        let Some(authority) = &self.authority else {
-            return;
-        };
-        let held = Held {
-            task: launch.suggestion.task.clone(),
-            attempt: lease.attempt.clone(),
-            generation: lease.generation,
-        };
-        authority.hold(&launch.session_id.to_string(), held);
+        let id = launch.session_id.to_string();
+        if let Some(live) = &self.live {
+            let held = LiveLaunch {
+                role: launch_calls::Role::Implementer,
+                task: launch.suggestion.task.clone(),
+                session: id.clone(),
+                lease: lease.clone(),
+            };
+            live.hold(&id, held);
+        }
+        if let Some(authority) = &self.authority {
+            authority.hold(&id, held(launch, lease));
+        }
+    }
+
+    /// Forgets `launch` in both records, so nothing more is published or
+    /// called for it.
+    fn forget(&self, launch: &Launch) {
+        let id = launch.session_id.to_string();
+        if let Some(authority) = &self.authority {
+            authority.forget(&id);
+        }
+        if let Some(live) = &self.live {
+            live.forget(&id);
+        }
+    }
+}
+
+/// What the authority record holds for `launch` working for `lease`'s
+/// attempt.
+fn held(launch: &Launch, lease: &Lease) -> Held {
+    Held {
+        task: launch.suggestion.task.clone(),
+        attempt: lease.attempt.clone(),
+        generation: lease.generation,
     }
 }
 
@@ -378,12 +435,10 @@ impl<H: HostRuntime, W: Work, P: Pace> Driver for LoopDriver<H, W, P> {
         self.work.attempt_state(launch, lease)
     }
 
-    /// Forgets the launch's attempt first, so nothing is published for it
-    /// once its release is under way, then releases it.
+    /// Forgets the launch's attempt first, so nothing is published or
+    /// called for it once its release is under way, then releases it.
     fn release(&mut self, launch: &Launch, lease: &Lease, summary: &str) -> Result<()> {
-        if let Some(authority) = &self.authority {
-            authority.forget(&launch.session_id.to_string());
-        }
+        self.forget(launch);
         self.work.release(launch, lease, summary)
     }
 
@@ -703,6 +758,56 @@ mod tests {
         authority.hold(&id, held);
         let reread = authority.judge(&id, "item-a");
         assert!(matches!(&reread, Verdict::Refused(why) if why.contains("released")));
+    }
+
+    #[test]
+    fn a_launch_may_call_the_coordinator_from_its_claim_until_its_release_begins() {
+        use super::super::coordinator::launch_calls::LiveLaunches;
+        let (dir, config) = fixture(&["item-a"]);
+        let live = Arc::new(Live::default());
+        let mut driver = driver(dir.path(), Behaviour::Exits, None).with_live(live.clone());
+        let suggestion = crate::run_loop::Suggestion {
+            task: "item-a".into(),
+            revision: 1,
+            title: String::new(),
+        };
+        let launch = Launch::plan(&config, "local", suggestion);
+        let id = launch.session_id.to_string();
+        assert_eq!(live.live(&id), None, "nothing is held before the claim");
+        let lease = driver.claim(&launch).unwrap();
+        let held = live.live(&id).unwrap();
+        assert_eq!(held.role, launch_calls::Role::Implementer);
+        assert_eq!(
+            (held.task.as_str(), held.session.as_str()),
+            ("item-a", id.as_str())
+        );
+        assert_eq!(held.lease, lease);
+        let renewed = driver.renew(&launch, &lease).unwrap();
+        assert_eq!(live.live(&id).unwrap().lease, renewed);
+        driver.release(&launch, &renewed, "done").unwrap();
+        assert_eq!(live.live(&id), None, "forgotten once its release began");
+    }
+
+    #[test]
+    fn the_launch_calls_pipe_has_a_default_of_its_own_and_serves_both_runners() {
+        let mut settings = SupervisorSettings {
+            runner_sid: "S-1-5-80-1".into(),
+            ..SupervisorSettings::default()
+        };
+        assert_eq!(settings.launch_calls_pipe, "agentc-supervisor-launch-calls");
+        settings.validate().unwrap();
+        assert_eq!(
+            settings.launch_callers().unwrap().accounts(),
+            ["S-1-5-80-1"]
+        );
+        settings.reviewer_runner_sid = "S-1-5-80-2".into();
+        let callers = settings.launch_callers().unwrap();
+        assert_eq!(callers.accounts(), ["S-1-5-80-1", "S-1-5-80-2"]);
+        settings.launch_calls_pipe = settings.authority_pipe.clone();
+        let error = settings.validate().unwrap_err().to_string();
+        assert!(error.contains("is the authority pipe"), "{error}");
+        settings.launch_calls_pipe = r"..\x".into();
+        assert!(settings.validate().is_err());
     }
 
     #[test]

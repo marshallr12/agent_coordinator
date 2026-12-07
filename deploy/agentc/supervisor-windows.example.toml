@@ -89,11 +89,12 @@
 # that account does not own is never used, and while this is empty the
 # service refuses to start.
 # runner_sid = ""
-# The reviewer runner service's pipe, below \\.\pipe\ (checked at start, not
-# used yet).
+# The reviewer runner service's pipe, below \\.\pipe\ (only the role probe
+# launches through it).
 # reviewer_runner_pipe = "agentc-runner-reviewer"
-# The reviewer runner service's account, as SID text; checked at start when
-# set and not used yet. Empty: there is no reviewer runner.
+# The reviewer runner service's account, as SID text. Empty: there is no
+# reviewer runner. When set, the role probe launches through it and the
+# launch-calls pipe serves it.
 # reviewer_runner_sid = ""
 # Seconds between status reports while the service is stopping.
 # status_interval_seconds = 3
@@ -104,6 +105,10 @@
 # authority pipe serves. Empty: the pipe is not served, so a broker that asks
 # is refused every push.
 # publication_broker_sid = ""
+# The pipe on which the supervisor answers forwarded launch coordinator
+# calls; below \\.\pipe\. Served only while the coordinator is enabled, and
+# only to runner_sid and reviewer_runner_sid.
+# launch_calls_pipe = "agentc-supervisor-launch-calls"
 
 # The acceptance stand-in. It replaces the coordinator with a directory of
 # queued items and a ledger, for machine acceptance only. While it and the
@@ -133,8 +138,10 @@
 # The pinned coordinator CLI the supervisor runs for claims and releases.
 # cli = 'C:\Program Files\agentc\agent-coordinator.exe'
 # The protected directory (the supervisor's account, the system and
-# administrators only) holding credentials.toml, which windows-host install
-# imports, the binding the service writes and the CLI's session state.
+# administrators only) holding the implementer's credentials.toml, which
+# windows-host install imports, the binding the service writes, the CLI's
+# session state and, below reviewer, the optional reviewer credential and
+# its CLI's session state.
 # directory = 'C:\ProgramData\agentc\supervisor\coordinator'
 # The command every launch runs, as an argument vector. No default; required
 # when enabled.

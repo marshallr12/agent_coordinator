@@ -201,7 +201,8 @@ impl<P: Planner, L: Link> RemoteHost<P, L> {
         }
     }
 
-    /// The digests of the coordinator credentials the plan gives `launch`,
+    /// The digests of the coordinator credentials the planner names for
+    /// `launch` (those the host holds, which the launch must never carry),
     /// in order and without repeats, as the runner accepts them. An empty
     /// credential, or more credentials than a grant may carry, refuses the
     /// launch rather than leaving one out of the secret scan.
@@ -230,10 +231,10 @@ impl<P: Planner, L: Link> HostRuntime for RemoteHost<P, L> {
     /// publication broker. A [`Launch`] carries no coordinator attempt or
     /// generation, so none is sent: the supervisor's own authority record
     /// ([`crate::service::authority`]) holds them. The digests of the
-    /// coordinator credentials the plan gives the launch go with it as
-    /// `known_digests`, which the runner journals and the publication
-    /// broker's secret scan refuses; a launch given none sends no such
-    /// field.
+    /// coordinator credentials the planner names for the launch go with it
+    /// as `known_digests`, which the runner journals and the publication
+    /// broker's secret scan refuses; a launch whose planner names none
+    /// sends no such field.
     fn prepare(&mut self, launch: &Launch) -> Result<StartIntent> {
         let (spec, command) = self.planner.plan(launch)?;
         let digests = self.credential_digests(launch)?;

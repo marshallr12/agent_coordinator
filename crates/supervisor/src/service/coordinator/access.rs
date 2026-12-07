@@ -1,20 +1,28 @@
-//! The supervisor service's coordinator access: its credential, read from
-//! the protected directory; an HTTP client for reads ([`ServiceApi`]); and
-//! the pinned CLI for changes ([`ProcessCli`]).
+//! The supervisor service's coordinator access: one credential per launch
+//! role, read from the protected directory; an HTTP client for reads
+//! ([`ServiceApi`]); and the pinned CLI for changes ([`ProcessCli`]).
 //!
-//! The token is never printed. [`Secret`]'s `Debug` hides it, an unreadable
-//! credential file is reported without its text, and the token reaches the
+//! The implementer's credential is `credentials.toml`; the reviewer's,
+//! which is optional, is `reviewer\credentials.toml`
+//! ([`CoordinatorSettings::reviewer_credentials`]). No launch is given
+//! either: the host makes each call on a launch's behalf.
+//!
+//! A token is never printed. [`Secret`]'s `Debug` hides it, an unreadable
+//! credential file is reported without its text, and a token reaches the
 //! CLI only as `AGENT_COORDINATOR_TOKEN` in the environment of a child of
 //! the supervisor's own account, which the CLI prefers to any credential
-//! file. The CLI's session proofs and mutation journals go to the
-//! protected directory's `state`, through `--state-dir`.
+//! file. The CLI's session proofs and mutation journals go to the role's
+//! own state directory, through `--state-dir`. The CLI does not lock a
+//! session's saved state across processes, so every CLI of one role runs
+//! one at a time ([`ProcessCli::run`]).
 use super::{Api, Cli, CliOutput, CoordinatorSettings};
 use anyhow::{Context, Result, anyhow};
 use coordinator_client::CoordinatorClient;
 use serde_json::Value;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex, PoisonError};
 
 /// The variables the CLI reads its credential from.
 const TOKEN: &str = "AGENT_COORDINATOR_TOKEN";
@@ -33,43 +41,114 @@ impl std::fmt::Debug for Secret {
     }
 }
 
-/// The supervisor's coordinator credential.
+/// One role's coordinator credential, and the gate its CLI runs pass
+/// through one at a time.
 #[derive(Debug)]
-pub struct Access {
+struct Credential {
     origin: String,
     token: Secret,
+    gate: Arc<Mutex<()>>,
 }
 
-impl Access {
-    /// Reads the credential for `settings.service_url` from the protected
-    /// directory and writes the binding file the CLI reads there.
-    pub fn open(settings: &CoordinatorSettings) -> Result<Self> {
-        let path = settings.credentials();
-        let text = std::fs::read_to_string(&path)
+impl Credential {
+    /// The credential for `origin` in the file at `path`; an error that
+    /// names the file but never quotes it when it cannot be read or holds
+    /// no such credential.
+    fn read(path: &Path, origin: &str) -> Result<Self> {
+        let text = std::fs::read_to_string(path)
             .map_err(|error| anyhow!("read {}: {}", path.display(), error.kind()))?;
-        let (origin, token) =
-            crate::shadow::credential_from(&text, &path, &settings.service_url, false)?;
-        write_binding(settings)?;
+        let (origin, token) = crate::shadow::credential_from(&text, path, origin, false)?;
         Ok(Self {
             origin,
             token: Secret(token),
+            gate: Arc::default(),
         })
     }
 
-    /// A client for the coordinator's reads.
-    pub fn api(&self) -> Result<ServiceApi> {
-        ServiceApi::new(&self.origin, &self.token.0)
+    /// The credential in the optional file at `path`: `None` when the file
+    /// does not exist, an error when it exists and cannot be used.
+    fn optional(path: &Path, origin: &str) -> Result<Option<Self>> {
+        match std::fs::symlink_metadata(path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            _ => Self::read(path, origin).map(Some),
+        }
     }
 
-    /// The CLI of `settings`, run with this credential.
-    pub fn cli(&self, settings: &CoordinatorSettings) -> ProcessCli {
+    /// The CLI `program`, run with this credential, keeping its state in
+    /// `state` and pointed at the binding `binding`.
+    fn cli(&self, program: &Path, state: PathBuf, binding: PathBuf) -> ProcessCli {
         ProcessCli {
-            program: settings.cli.clone(),
-            state: settings.state(),
-            binding: settings.binding_file(),
+            program: program.to_owned(),
+            state,
+            binding,
             origin: self.origin.clone(),
             token: self.token.clone(),
+            gate: self.gate.clone(),
         }
+    }
+}
+
+/// The supervisor's coordinator credentials: the implementer's, and the
+/// reviewer's when one is installed.
+#[derive(Debug)]
+pub struct Access {
+    implementer: Credential,
+    reviewer: Option<Credential>,
+}
+
+impl Access {
+    /// Reads the credentials for `settings.service_url` from the protected
+    /// directory and writes the binding file the CLI reads there. A missing
+    /// reviewer credential means no reviewer access; one that cannot be
+    /// read or holds no credential for the origin refuses, as the
+    /// implementer's does.
+    pub fn open(settings: &CoordinatorSettings) -> Result<Self> {
+        let origin = &settings.service_url;
+        let implementer = Credential::read(&settings.credentials(), origin)?;
+        let reviewer = Credential::optional(&settings.reviewer_credentials(), origin)?;
+        write_binding(settings)?;
+        Ok(Self {
+            implementer,
+            reviewer,
+        })
+    }
+
+    /// A client for the coordinator's reads with the implementer's
+    /// credential.
+    pub fn api(&self) -> Result<ServiceApi> {
+        ServiceApi::new(&self.implementer.origin, &self.implementer.token.0)
+    }
+
+    /// The CLI of `settings`, run with the implementer's credential. Every
+    /// CLI this returns shares one gate.
+    pub fn cli(&self, settings: &CoordinatorSettings) -> ProcessCli {
+        let (state, binding) = (settings.state(), settings.binding_file());
+        self.implementer.cli(&settings.cli, state, binding)
+    }
+
+    /// A client for the coordinator's reads with the reviewer's credential;
+    /// `None` when no reviewer credential is installed.
+    pub fn reviewer_api(&self) -> Result<Option<ServiceApi>> {
+        let Some(reviewer) = &self.reviewer else {
+            return Ok(None);
+        };
+        ServiceApi::new(&reviewer.origin, &reviewer.token.0).map(Some)
+    }
+
+    /// The CLI of `settings`, run with the reviewer's credential and its own
+    /// state directory; `None` when no reviewer credential is installed.
+    pub fn reviewer_cli(&self, settings: &CoordinatorSettings) -> Option<ProcessCli> {
+        let reviewer = self.reviewer.as_ref()?;
+        let (state, binding) = (settings.reviewer_state(), settings.binding_file());
+        Some(reviewer.cli(&settings.cli, state, binding))
+    }
+
+    /// The token text of every credential the host holds, the implementer's
+    /// first. A launch must never carry one of them, so each launch's
+    /// `prepare` names their digests to the publication broker's scan.
+    pub fn known_credentials(&self) -> Vec<String> {
+        let held = std::iter::once(&self.implementer).chain(&self.reviewer);
+        held.map(|credential| credential.token.0.clone()).collect()
     }
 }
 
@@ -110,14 +189,16 @@ impl Api for ServiceApi {
     }
 }
 
-/// The pinned coordinator CLI, run as a child of the supervisor.
-#[derive(Debug)]
+/// The pinned coordinator CLI, run as a child of the supervisor. A clone
+/// shares the original's gate.
+#[derive(Debug, Clone)]
 pub struct ProcessCli {
     program: PathBuf,
     state: PathBuf,
     binding: PathBuf,
     origin: String,
     token: Secret,
+    gate: Arc<Mutex<()>>,
 }
 
 impl ProcessCli {
@@ -143,12 +224,21 @@ impl ProcessCli {
         no_window(&mut command);
         command
     }
+
+    /// Whether this CLI and `other` wait for each other's runs.
+    #[cfg(test)]
+    pub(super) fn shares_gate_with(&self, other: &ProcessCli) -> bool {
+        Arc::ptr_eq(&self.gate, &other.gate)
+    }
 }
 
 impl Cli for ProcessCli {
     /// Runs the CLI to its end; `input` is written whole, then standard
-    /// input is closed.
+    /// input is closed. It waits first for any other run through the same
+    /// gate to end, so the loop and a launch's own call never change one
+    /// session's saved state at once.
     fn run(&self, session: &str, args: &[String], input: &[u8]) -> Result<CliOutput> {
+        let _one_at_a_time = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
         let shown = self.program.display();
         let mut child =
             (self.command(session, args).spawn()).with_context(|| format!("start {shown}"))?;
