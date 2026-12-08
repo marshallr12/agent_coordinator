@@ -76,16 +76,25 @@ fn output(code: i32, body: Value, stderr: &str) -> CliOutput {
     }
 }
 
+/// A CLI answering its first runs with `answers`, in order.
+fn queued(answers: impl IntoIterator<Item = CliOutput>) -> FakeCli {
+    FakeCli {
+        answers: Mutex::new(answers.into_iter().collect()),
+        ..FakeCli::default()
+    }
+}
+
+/// A CLI run whose response is lost: exit 7, a transport failure.
+fn lost() -> CliOutput {
+    output(7, json!({"error": {"code": "transport_failure"}}), "")
+}
+
 /// A CLI that refuses with the service's `code`, quoting the token and a
 /// path in its message and standard error.
 fn refusing(code: &str) -> FakeCli {
     let message = format!("refused for {TOKEN} at {PATH}");
     let body = json!({"error": {"code": code, "message": message}});
-    let answers = VecDeque::from([output(5, body, &message)]);
-    FakeCli {
-        answers: Mutex::new(answers),
-        ..FakeCli::default()
-    }
+    queued([output(5, body, &message)])
 }
 
 /// A lease of attempt `a1` at generation 3.
@@ -150,6 +159,21 @@ fn wire(answer: &Answer) -> String {
         "{text}"
     );
     text
+}
+
+/// The answer to implementer launch `l1`'s checkpoint saying `x`, made
+/// through `cli`, and the runs of `cli`.
+fn checkpointed(cli: FakeCli) -> (Answer, Vec<(String, Vec<String>, String)>) {
+    let (judge, runs) = judging(cli, false);
+    let answer = judge.answer(&forward("l1", Role::Implementer, checkpoint("x")));
+    let runs = runs.lock().unwrap().clone();
+    (answer, runs)
+}
+
+/// Asserts that `judge` answers `call` with `refusal`.
+fn assert_refused(judge: &Judge, call: &Forward, refusal: Refusal) {
+    let answer = judge.answer(call);
+    assert_eq!(answer.refusal(), Some(refusal), "{}", wire(&answer));
 }
 
 #[test]
@@ -223,30 +247,36 @@ fn an_implementer_checkpoints_its_own_attempt_in_its_own_session() {
 
 #[test]
 fn a_checkpoint_whose_response_was_lost_is_sent_once_more_unchanged() {
-    let lost = || output(7, json!({"error": {"code": "transport_failure"}}), "");
-    let once = FakeCli {
-        answers: Mutex::new(VecDeque::from([lost()])),
-        ..FakeCli::default()
-    };
-    let (judge, runs) = judging(once, false);
-    let answer = judge.answer(&forward("l1", Role::Implementer, checkpoint("x")));
+    let (answer, runs) = checkpointed(queued([lost()]));
     assert_eq!(
         answer,
         Answer::Data(json!({"saved": true})),
         "{}",
         wire(&answer)
     );
-    let runs = runs.lock().unwrap().clone();
     assert_eq!(runs.len(), 2);
     assert_eq!(runs[0], runs[1], "the same session, arguments and input");
-    let twice = FakeCli {
-        answers: Mutex::new(VecDeque::from([lost(), lost()])),
-        ..FakeCli::default()
-    };
-    let (judge, runs) = judging(twice, false);
-    let answer = judge.answer(&forward("l1", Role::Implementer, checkpoint("x")));
+    let (answer, runs) = checkpointed(queued([lost(), lost()]));
     assert_eq!(answer.refusal(), Some(Refusal::CoordinatorRefused));
-    assert_eq!(runs.lock().unwrap().len(), 2, "never more than twice");
+    assert_eq!(runs.len(), 2, "never more than twice");
+}
+
+#[test]
+fn a_cli_success_that_is_no_object_holding_data_is_answered_coordinator_unavailable() {
+    for body in [
+        json!([1]),
+        json!("ok"),
+        json!(7),
+        json!(true),
+        json!(null),
+        json!({}),
+    ] {
+        let (answer, _) = checkpointed(queued([output(0, body.clone(), "")]));
+        let unavailable = Answer::refused(Refusal::CoordinatorUnavailable);
+        assert_eq!(answer, unavailable, "{body}");
+    }
+    let (answer, _) = checkpointed(queued([output(0, json!({"data": null}), "")]));
+    assert_eq!(answer, Answer::Data(Value::Null));
 }
 
 #[test]
@@ -265,24 +295,11 @@ fn a_reviewer_may_not_checkpoint_and_runs_nothing() {
 #[test]
 fn a_launch_not_held_or_named_in_another_role_is_refused_unasked() {
     let (judge, runs) = judging(FakeCli::default(), false);
-    let refusals = [
-        (
-            forward("l9", Role::Implementer, Request::Task {}),
-            Refusal::NotHeld,
-        ),
-        (
-            forward("l1", Role::Reviewer, Request::Task {}),
-            Refusal::WrongRole,
-        ),
-        (
-            forward("l2", Role::Implementer, checkpoint("x")),
-            Refusal::WrongRole,
-        ),
-    ];
-    for (call, refusal) in refusals {
-        let answer = judge.answer(&call);
-        assert_eq!(answer.refusal(), Some(refusal), "{}", wire(&answer));
-    }
+    let task = |launch, role| forward(launch, role, Request::Task {});
+    assert_refused(&judge, &task("l9", Role::Implementer), Refusal::NotHeld);
+    assert_refused(&judge, &task("l1", Role::Reviewer), Refusal::WrongRole);
+    let saving = forward("l2", Role::Implementer, checkpoint("x"));
+    assert_refused(&judge, &saving, Refusal::WrongRole);
     assert!(runs.lock().unwrap().is_empty());
 }
 
@@ -320,10 +337,21 @@ fn a_summary_that_is_empty_or_too_long_is_refused_before_the_cli_runs() {
     );
 }
 
+/// A judge of `live()`'s launches whose implementer reads all fail,
+/// quoting the token and a path.
+fn reading_broken() -> Judge {
+    let broken = Arc::new(FakeApi {
+        name: "implementer",
+        broken: true,
+        asked: Mutex::default(),
+    });
+    let access = RoleAccess::new(broken, Box::new(FakeCli::default()));
+    Judge::new("p1", live()).with_role(Role::Implementer, access)
+}
+
 #[test]
 fn a_coordinator_failure_answers_a_code_and_never_the_token_or_a_path() {
-    let (judge, _) = judging(refusing("lease_expired"), false);
-    let answer = judge.answer(&forward("l1", Role::Implementer, checkpoint("x")));
+    let (answer, _) = checkpointed(refusing("lease_expired"));
     let text = wire(&answer);
     assert_eq!(
         answer.refusal(),
@@ -331,22 +359,11 @@ fn a_coordinator_failure_answers_a_code_and_never_the_token_or_a_path() {
         "{text}"
     );
     assert!(text.contains("(lease_expired)"), "{text}");
-    let (judge, _) = judging(refusing(&format!("token {TOKEN}")), false);
-    let answer = judge.answer(&forward("l1", Role::Implementer, checkpoint("x")));
-    assert_eq!(
-        answer,
-        Answer::refused(Refusal::CoordinatorRefused),
-        "{}",
-        wire(&answer)
-    );
-    let broken = Arc::new(FakeApi {
-        name: "implementer",
-        broken: true,
-        asked: Mutex::default(),
-    });
-    let access = RoleAccess::new(broken, Box::new(FakeCli::default()));
-    let judge = Judge::new("p1", live()).with_role(Role::Implementer, access);
-    let answer = judge.answer(&forward("l1", Role::Implementer, Request::Task {}));
+    let (answer, _) = checkpointed(refusing(&format!("token {TOKEN}")));
+    let refused = Answer::refused(Refusal::CoordinatorRefused);
+    assert_eq!(answer, refused, "{}", wire(&answer));
+    let read = forward("l1", Role::Implementer, Request::Task {});
+    let answer = reading_broken().answer(&read);
     let unavailable = Some(Refusal::CoordinatorUnavailable);
     assert_eq!(answer.refusal(), unavailable, "{}", wire(&answer));
 }
@@ -362,29 +379,51 @@ impl Answerer for Echo {
     }
 }
 
+/// The forward line of implementer launch `l1`'s task read.
+const TASK_LINE: &[u8] = br#"{"launch":"l1","role":"implementer","request":{"op":"task"}}"#;
+
+/// A forward line from an implementer launch whose id alone is longer
+/// than [`MAX_LINE`].
+fn too_long_line() -> Vec<u8> {
+    let launch = "l".repeat(MAX_LINE);
+    let long = json!({"launch": launch, "role": "implementer", "request": {"op": "task"}});
+    long.to_string().into_bytes()
+}
+
 #[test]
 fn a_runner_speaks_only_for_its_own_roles_launches() {
     let echo = Echo::default();
-    let line = br#"{"launch":"l1","role":"implementer","request":{"op":"task"}}"#;
-    let answered = respond(&echo, Some(Role::Implementer), line);
+    let answered = respond(&echo, Some(Role::Implementer), TASK_LINE);
     assert_eq!(answered.to_json(), json!({"ok": true, "data": "l1"}));
     for caller in [Some(Role::Reviewer), None] {
-        let answer = respond(&echo, caller, line);
+        let answer = respond(&echo, caller, TASK_LINE);
         assert_eq!(answer.refusal(), Some(Refusal::WrongRole), "{caller:?}");
     }
     let malformed = respond(&echo, Some(Role::Implementer), b"{\"launch\":\"l1\"}");
     let expected = json!({"ok": false, "error": "bad_request",
                           "message": "the request is not one the host answers"});
     assert_eq!(malformed.to_json(), expected);
-    let launch = "l".repeat(MAX_LINE);
-    let long = json!({"launch": launch, "role": "implementer", "request": {"op": "task"}});
-    let too_long = respond(&echo, Some(Role::Implementer), long.to_string().as_bytes());
+    let too_long = respond(&echo, Some(Role::Implementer), &too_long_line());
     assert_eq!(too_long.refusal(), Some(Refusal::BadRequest));
-    assert_eq!(
-        *echo.0.lock().unwrap(),
-        1,
-        "only the matching call was answered"
-    );
+    let answered = *echo.0.lock().unwrap();
+    assert_eq!(answered, 1, "only the matching call was answered");
+}
+
+/// An answerer that panics on every call.
+struct Panics;
+
+impl Answerer for Panics {
+    fn answer(&self, _forward: &Forward) -> Answer {
+        panic!("answering panics")
+    }
+}
+
+#[test]
+fn a_call_whose_answering_panics_is_answered_coordinator_unavailable() {
+    let answer = respond(&Panics, Some(Role::Implementer), TASK_LINE);
+    let expected = json!({"ok": false, "error": "coordinator_unavailable",
+                          "message": "the coordinator could not be asked"});
+    assert_eq!(answer.to_json(), expected);
 }
 
 #[test]

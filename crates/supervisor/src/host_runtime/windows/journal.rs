@@ -55,8 +55,9 @@ pub struct Entry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task: Option<String>,
     /// SHA-256 digests of the coordinator credentials the caller says the
-    /// launch was given, which the publication broker's secret scan
-    /// refuses. Absent when there are none and in older entries.
+    /// launch must never carry: those the host holds, of which no launch is
+    /// given one. The publication broker's secret scan refuses them. Absent
+    /// when there are none and in older entries.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub known_digests: Vec<String>,
     /// The root process of the last start and its creation time.

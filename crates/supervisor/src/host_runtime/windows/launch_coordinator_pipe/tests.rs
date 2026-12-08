@@ -351,3 +351,144 @@ fn the_runner_s_account_without_the_launch_s_package_is_written_nothing() {
     assert!(answer.is_empty(), "{}", String::from_utf8_lossy(&answer));
     server.stop();
 }
+
+/// An unrouted coordinator pipe `name` for implementer launch `impl-1`,
+/// made for this account alone.
+fn unrouted(name: &str) -> Server {
+    let me = me();
+    let make = |wake| Ok(vec![Pipe::create(name, &me, &me, Some(wake))?]);
+    let caller = Caller::new("impl-1", broker::Role::Implementer);
+    Server::with_pipes(make, caller, Arc::new(Unrouted)).unwrap()
+}
+
+/// How long stopping takes once a launch has written far more lines than
+/// the pipe holds and never read an answer.
+fn stop_after_a_flood() -> Duration {
+    let name = unique("flood");
+    let server = unrouted(&name);
+    let mut launch = open(&name).unwrap();
+    std::thread::spawn(move || {
+        let _ = launch.write_all(&b"x\n".repeat(400_000));
+        std::thread::sleep(Duration::from_secs(15));
+    });
+    std::thread::sleep(Duration::from_secs(1));
+    let started = Instant::now();
+    server.stop();
+    started.elapsed()
+}
+
+/// How long stopping takes once a launch has read the answer to each of
+/// its lines.
+fn stop_after_reading() -> Duration {
+    let name = unique("reading");
+    let server = unrouted(&name);
+    let mut launch = BufReader::new(open(&name).unwrap());
+    for _ in 0..100 {
+        launch.get_mut().write_all(b"x\n").unwrap();
+        launch.read_line(&mut String::new()).unwrap();
+    }
+    let started = Instant::now();
+    server.stop();
+    started.elapsed()
+}
+
+#[test]
+fn a_launch_that_never_reads_its_answers_does_not_hold_the_stop() {
+    let read = stop_after_reading();
+    assert!(read < Duration::from_secs(1), "stop was held {read:?}");
+    let unread = stop_after_a_flood();
+    assert!(unread < Duration::from_secs(1), "stop was held {unread:?}");
+}
+
+/// Serves the pipe `name` first to a client that holds its one instance
+/// until `free_at` after `started`, then waits up to two seconds for
+/// another client's request; whether one came.
+fn held_supervisor(name: &str, started: Instant, free_at: Duration) -> JoinHandle<bool> {
+    let mut pipe = owned_pipe(name);
+    std::thread::spawn(move || {
+        let held = pipe.accept(Duration::from_secs(2)).unwrap();
+        assert!(matches!(held, Accepted::Client(_)), "the holder never came");
+        std::thread::sleep((started + free_at).saturating_duration_since(Instant::now()));
+        drop(held);
+        let Ok(Accepted::Client(mut next)) = pipe.accept(Duration::from_secs(2)) else {
+            return false;
+        };
+        matches!(next.read_line(Duration::from_secs(1)), Ok(Line::Request(_)))
+    })
+}
+
+/// [`held_supervisor`] on the pipe `name` with its holder connected: the
+/// supervisor's thread, and the holder to drop once the test is done.
+fn busy_supervisor(
+    name: &str,
+    started: Instant,
+    free_at: Duration,
+) -> (JoinHandle<bool>, std::fs::File) {
+    let server = held_supervisor(name, started, free_at);
+    let mut holder = open(name).unwrap();
+    holder.write_all(b"{\"op\":\"hold\"}\n").unwrap();
+    (server, holder)
+}
+
+/// Whether the supervisor receives a forward made while another client
+/// holds its pipe's one instance for 600 ms, when the launch ends at
+/// `ends` (never when `None`).
+fn received_while_busy(ends: Option<Duration>) -> bool {
+    let (name, started) = (unique("busy"), Instant::now());
+    let (server, holder) = busy_supervisor(&name, started, Duration::from_millis(600));
+    let route = Route::new(&name, &me()).unwrap();
+    let forward = Caller::new("impl-1", broker::Role::Implementer).forward(Request::Task {});
+    let stop = || ends.is_some_and(|at| started.elapsed() > at);
+    let _ = route.forward(&forward, &stop);
+    drop(holder);
+    server.join().unwrap()
+}
+
+/// Whether the supervisor receives a request asked while another client
+/// holds its pipe's one instance for 600 ms, when the ask is given up at
+/// `given_up_at` (never when `None`): late enough that the wait for the
+/// instance during which it frees has already begun.
+fn asked_while_busy(given_up_at: Option<Duration>) -> bool {
+    let (name, started) = (unique("asked"), Instant::now());
+    let (server, holder) = busy_supervisor(&name, started, Duration::from_millis(600));
+    let given_up = Arc::new(AtomicBool::new(false));
+    if let Some(at) = given_up_at {
+        let flag = given_up.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(at.saturating_sub(started.elapsed()));
+            flag.store(true, Ordering::SeqCst);
+        });
+    }
+    let (owner, deadline) = (me(), started + Duration::from_secs(5));
+    let _ = ask_supervisor((&name, &owner), &json!({}), deadline, &given_up);
+    drop(holder);
+    server.join().unwrap()
+}
+
+#[test]
+fn an_ask_given_up_while_it_waits_for_the_busy_instance_is_never_sent() {
+    assert!(asked_while_busy(None), "the request was not sent");
+    let given_up = asked_while_busy(Some(Duration::from_millis(550)));
+    assert!(!given_up, "a request given up was sent");
+}
+
+#[test]
+fn an_ask_already_given_up_does_not_wait_for_a_busy_instance() {
+    let (name, started) = (unique("waits"), Instant::now());
+    let (server, holder) = busy_supervisor(&name, started, Duration::from_millis(1500));
+    let (owner, deadline) = (me(), started + Duration::from_secs(5));
+    let given_up = AtomicBool::new(true);
+    let refused = ask_supervisor((&name, &owner), &json!({}), deadline, &given_up);
+    let took = started.elapsed();
+    assert!(refused.is_err(), "a request given up was answered");
+    assert!(took < Duration::from_millis(1000), "it waited {took:?}");
+    assert!(!server.join().unwrap(), "a request given up was sent");
+    drop(holder);
+}
+
+#[test]
+fn a_forward_given_up_while_the_supervisor_is_busy_is_never_sent() {
+    assert!(received_while_busy(None), "the forward was not sent");
+    let ended = received_while_busy(Some(Duration::from_millis(300)));
+    assert!(!ended, "a forward given up was sent");
+}

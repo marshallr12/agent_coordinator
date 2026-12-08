@@ -524,42 +524,40 @@ mod tests {
         assert_eq!(command.argv, ["probe.exe"]);
     }
 
-    #[test]
-    fn every_coordinator_launch_names_both_role_credentials_the_host_holds() {
-        let dir = tempfile::tempdir().unwrap();
+    /// A credentials file holding `token` for the test's service.
+    fn credential(token: &str) -> String {
+        format!("[[credentials]]\norigin = \"https://agents.example.com\"\ntoken = \"{token}\"\n")
+    }
+
+    /// Coordinator settings below `dir` holding both role credentials,
+    /// `implementer-token` and `reviewer-token`.
+    fn holding_both(dir: &Path) -> CoordinatorSettings {
         let settings = CoordinatorSettings {
             service_url: "https://agents.example.com".into(),
             project_id: "p1".into(),
-            directory: dir.path().to_owned(),
+            directory: dir.to_owned(),
             ..CoordinatorSettings::default()
         };
-        let credential = |token: &str| {
-            format!(
-                "[[credentials]]\norigin = \"https://agents.example.com\"\ntoken = \"{token}\"\n"
-            )
-        };
         std::fs::write(settings.credentials(), credential("implementer-token")).unwrap();
-        std::fs::create_dir(dir.path().join("reviewer")).unwrap();
-        std::fs::write(
-            settings.reviewer_credentials(),
-            credential("reviewer-token"),
-        )
-        .unwrap();
+        std::fs::create_dir(dir.join("reviewer")).unwrap();
+        let reviewer = credential("reviewer-token");
+        std::fs::write(settings.reviewer_credentials(), reviewer).unwrap();
+        settings
+    }
+
+    #[test]
+    fn every_coordinator_launch_names_both_role_credentials_the_host_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = holding_both(dir.path());
         let access = Access::open(&settings).unwrap();
         let fixture = Fixture::coordinator(&settings).holding(access.known_credentials());
         for launch in [launch(), launch()] {
             let named = fixture.coordinator_credentials(&launch).unwrap();
             assert_eq!(named, ["implementer-token", "reviewer-token"]);
         }
-        assert!(
-            fixture
-                .plan(&launch())
-                .unwrap()
-                .1
-                .environment
-                .values()
-                .all(|v| { !v.contains("implementer-token") && !v.contains("reviewer-token") })
-        );
+        let environment = fixture.plan(&launch()).unwrap().1.environment;
+        let holds = |v: &String| v.contains("implementer-token") || v.contains("reviewer-token");
+        assert!(!environment.values().any(holds));
     }
 
     #[test]

@@ -61,14 +61,9 @@ fn refuse_credentials(
     environment: &BTreeMap<String, String>,
     known_digests: &[String],
 ) -> Result<()> {
-    let credential = |name: &String| {
-        CREDENTIAL_VARIABLES
-            .iter()
-            .any(|v| v.eq_ignore_ascii_case(name))
-    };
     for (name, value) in environment {
         ensure!(
-            !credential(name),
+            !names_credential(name),
             "launch {launch} is not started: its environment names {name}, a coordinator \
              credential variable"
         );
@@ -79,6 +74,12 @@ fn refuse_credentials(
         );
     }
     Ok(())
+}
+
+/// Whether `name` is one of [`CREDENTIAL_VARIABLES`], compared without
+/// regard to case as Windows compares variable names.
+fn names_credential(name: &str) -> bool {
+    (CREDENTIAL_VARIABLES.iter()).any(|v| v.eq_ignore_ascii_case(name))
 }
 
 /// The caller of `launch`'s coordinator pipe when the launch asks for one
@@ -588,11 +589,7 @@ impl Runner {
         candidate: Option<Served>,
         caller: Option<Caller>,
     ) -> Result<()> {
-        let owner = self.launcher.owner().to_owned();
-        let package = (owner.as_str(), entry.package_sid.as_str());
-        let route = self.launch_calls.as_ref();
-        let started = caller.map(|caller| coordinator_pipe::Server::start(caller, package, route));
-        let pipe = match started.transpose() {
+        let pipe = match self.start_coordinator(entry, caller) {
             Ok(pipe) => pipe,
             Err(error) => return Err(self.undo_prepared(entry, candidate, error)),
         };
@@ -604,6 +601,20 @@ impl Runner {
         }
         self.keep(&entry.launch, candidate, pipe);
         Ok(())
+    }
+
+    /// The coordinator pipe of the just prepared launch `entry` describes,
+    /// for the runner's account and the launch's package, started when
+    /// `caller` asks for one.
+    fn start_coordinator(
+        &self,
+        entry: &Entry,
+        caller: Option<Caller>,
+    ) -> Result<Option<coordinator_pipe::Server>> {
+        let package = (self.launcher.owner(), entry.package_sid.as_str());
+        let route = self.launch_calls.as_ref();
+        let started = caller.map(|caller| coordinator_pipe::Server::start(caller, package, route));
+        started.transpose()
     }
 
     /// Undoes a just prepared launch that is not journaled, and its
@@ -1368,18 +1379,28 @@ mod tests {
         runner.close_coordinator(&launch);
     }
 
+    /// Has `runner` end `launch` by `op`: a `cleanup` or `terminate`
+    /// request, or the drain's `kill`. What came of it is not looked at.
+    fn end_by(runner: &mut Runner, op: &str, launch: &str) {
+        if op == "kill" {
+            let _ = Fleet::kill(runner, launch);
+            return;
+        }
+        let request = json!({"op": op, "launch": launch});
+        let _ = runner.handle(serde_json::from_value(request).unwrap());
+    }
+
     #[test]
-    fn cleanup_and_terminate_remove_the_launch_s_coordinator_pipe() {
+    fn cleanup_terminate_and_kill_remove_the_launch_s_coordinator_pipe() {
         let state = tempfile::tempdir().unwrap();
         let mut runner = Runner::new(state.path()).unwrap();
-        for op in ["cleanup", "terminate"] {
+        for op in ["cleanup", "terminate", "kill"] {
             let launch = unique(op);
             held(&mut runner, &launch, &[]);
             serve_coordinator(&mut runner, &launch);
             let name = coordinator_pipe::pipe_name(&launch);
             drop(open_pipe(&name).expect("the pipe is there before"));
-            let request = json!({"op": op, "launch": launch});
-            let _ = runner.handle(serde_json::from_value(request).unwrap());
+            end_by(&mut runner, op, &launch);
             let gone = open_pipe(&name).unwrap_err();
             assert_eq!(gone.raw_os_error(), Some(2), "{op}: {gone}");
         }

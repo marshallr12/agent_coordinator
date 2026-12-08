@@ -37,7 +37,7 @@ use anyhow::{Context, Result, bail};
 use serde_json::Value;
 use std::os::windows::io::AsRawHandle;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -144,17 +144,8 @@ impl Forwarder for Route {
     fn forward(&self, forward: &Forward, stop: &dyn Fn() -> bool) -> Result<Value> {
         let request = serde_json::to_value(forward)?;
         let deadline = Instant::now() + self.patience;
-        let (pipe, owner) = (self.pipe.clone(), self.supervisor.clone());
-        let given_up = Arc::new(AtomicBool::new(false));
         let (sender, receiver) = mpsc::channel();
-        let thread = std::thread::spawn({
-            let given_up = given_up.clone();
-            move || {
-                let asked = ask_supervisor((&pipe, &owner), &request, deadline, &given_up);
-                let _ = sender.send(asked);
-            }
-        });
-        let worker = Worker { thread, given_up };
+        let worker = Worker::ask(self, request, deadline, sender);
         await_answer(&receiver, &worker, deadline, stop)
     }
 }
@@ -176,6 +167,24 @@ struct Worker {
 }
 
 impl Worker {
+    /// Starts a thread that sends `request` to `route`'s supervisor, trying
+    /// until `deadline`, and sends what came of it on `sender`.
+    fn ask(
+        route: &Route,
+        request: Value,
+        deadline: Instant,
+        sender: Sender<Result<Value>>,
+    ) -> Self {
+        let (pipe, owner) = (route.pipe.clone(), route.supervisor.clone());
+        let given_up = Arc::new(AtomicBool::new(false));
+        let flag = given_up.clone();
+        let thread = std::thread::spawn(move || {
+            let asked = ask_supervisor((&pipe, &owner), &request, deadline, &flag);
+            let _ = sender.send(asked);
+        });
+        Self { thread, given_up }
+    }
+
     /// Tells the thread to give up and cancels its blocking pipe I/O
     /// until it ends or [`CANCEL_PATIENCE`] passes; a thread still running
     /// then ends by itself once the supervisor answers or goes.
@@ -211,7 +220,8 @@ fn await_answer(
 }
 
 /// Sends `request` on a new connection to the pipe `pipe`, which `owner`
-/// must own, and reads one answer. The connection closes when this
+/// must own, and reads one answer. A forward given up before its
+/// connection is made is never sent. The connection closes when this
 /// returns, as the supervisor's pipe expects once its answer is read.
 fn ask_supervisor(
     (pipe, owner): (&str, &str),
@@ -220,23 +230,29 @@ fn ask_supervisor(
     given_up: &AtomicBool,
 ) -> Result<Value> {
     let mut client = reach(pipe, owner, deadline, given_up)?;
+    still_wanted(given_up)?;
     client.ask(request)
 }
 
 /// A connection to the pipe `pipe`, owned by `owner`. While every instance
-/// is busy it is tried again until `deadline` or until the forward is given
-/// up; any other failure ends the try at once.
+/// is busy it is tried again until `deadline`; any other failure ends the
+/// try at once, and a forward given up is not tried again.
 fn reach(pipe: &str, owner: &str, deadline: Instant, given_up: &AtomicBool) -> Result<Client> {
     loop {
+        still_wanted(given_up)?;
         match Client::connect_within(pipe, owner, BUSY_SLICE) {
-            Err(error) if busy(&error) && !given_up.load(Ordering::SeqCst) => {
-                if Instant::now() >= deadline {
-                    return Err(error);
-                }
-            }
+            Err(error) if busy(&error) && Instant::now() < deadline => {}
             reached => return reached,
         }
     }
+}
+
+/// An error once the forward is given up, so nothing more is done for it.
+fn still_wanted(given_up: &AtomicBool) -> Result<()> {
+    if given_up.load(Ordering::SeqCst) {
+        bail!("the forward was given up");
+    }
+    Ok(())
 }
 
 /// Whether `error` says every instance of the pipe is serving a client.
@@ -391,7 +407,10 @@ fn serve(mut pipe: Pipe, caller: &Caller, forwarder: &dyn Forwarder, stop: &Stop
 
 /// Answers each line the client sends until it leaves, stays silent past
 /// [`LINE_PATIENCE`] or the launch ends; an answer made while the launch
-/// ends is not written. The session's end disconnects the client.
+/// ends is not written. Each answer is written through the session's
+/// writing direction, which the wake event ends: a launch that leaves its
+/// answers unread cannot hold [`Server::stop`] for the write's patience.
+/// The session's end disconnects the client.
 fn exchange(
     mut session: Session<'_>,
     caller: &Caller,
@@ -403,7 +422,7 @@ fn exchange(
         if stop() {
             break;
         }
-        session.write_all(&answer)?;
+        session.split().1.write_all(&answer)?;
     }
     Ok(())
 }

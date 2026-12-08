@@ -16,7 +16,9 @@
 //! other for long. A client that sends no complete line within
 //! [`LINE_PATIENCE`] gets no answer; a line longer than
 //! [`launch_calls::MAX_LINE`] is refused unparsed, after [`Session`] has
-//! buffered it (up to its own limit). No call is made on a guess.
+//! buffered it (up to its own limit). No call is made on a guess. A call
+//! whose answering panics is answered `coordinator_unavailable`, and the
+//! server goes on to the next connection ([`launch_calls::respond`]).
 use super::pipe::{Accepted, Line, Pipe, Received, Session};
 use crate::service::coordinator::launch_calls::{self, Answerer, Callers};
 use anyhow::{Context, Result};
@@ -211,6 +213,47 @@ mod tests {
         assert_eq!(echo.0.load(Ordering::SeqCst), 0);
         done.store(true, Ordering::SeqCst);
         server.join().unwrap();
+    }
+
+    /// An answerer whose first answer panics and whose later answers are
+    /// each call's launch.
+    #[derive(Default)]
+    struct PanicsOnce(AtomicBool);
+
+    impl Answerer for PanicsOnce {
+        fn answer(&self, forward: &Forward) -> Answer {
+            if !self.0.swap(true, Ordering::SeqCst) {
+                panic!("the first answer panics");
+            }
+            Answer::Data(json!(forward.launch))
+        }
+    }
+
+    #[test]
+    fn a_call_whose_answer_panics_is_refused_and_the_pipe_answers_the_next() {
+        let (name, done) = (unique(), Arc::new(AtomicBool::new(false)));
+        let callers = Callers::new(&me(), None).unwrap();
+        let answerer = Arc::new(PanicsOnce::default());
+        let server = serving(&name, callers, answerer, done.clone());
+        let refused = ask(&name, &task_from("implementer")).unwrap();
+        assert_eq!(refused["error"], "coordinator_unavailable", "{refused}");
+        let answered = ask(&name, &task_from("implementer")).unwrap();
+        assert_eq!(answered, json!({"ok": true, "data": "l1"}));
+        done.store(true, Ordering::SeqCst);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn windows_takes_a_pipe_name_in_another_case_for_the_same_pipe() {
+        let name = unique();
+        let callers = || Callers::new("S-1-5-80-1-2-3-4-5", None).unwrap();
+        let server = |name: &str| {
+            let echo = Arc::new(Echo::default());
+            LaunchCallsServer::new(name, &me(), callers(), echo, None)
+        };
+        let _first = server(&name).unwrap();
+        assert!(server(&format!("{name}-other")).is_ok(), "another name");
+        assert!(server(&name.to_uppercase()).is_err(), "the same name");
     }
 
     /// An answerer whose every answer's data is this many bytes of text.

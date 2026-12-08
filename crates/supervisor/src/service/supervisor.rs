@@ -112,15 +112,57 @@ impl SupervisorSettings {
             self.status_interval_seconds >= 1,
             "windows_supervisor.status_interval_seconds must be at least 1"
         );
-        pipe_path(&self.authority_pipe)?;
-        pipe_path(&self.launch_calls_pipe)?;
-        ensure!(
-            self.launch_calls_pipe != self.authority_pipe,
-            "windows_supervisor.launch_calls_pipe is the authority pipe"
-        );
+        self.validate_pipes()?;
         if !self.publication_broker_sid.is_empty() {
             checked_sid(&self.publication_broker_sid)?;
         }
+        self.validate_sources()
+    }
+
+    /// The supervisor's named pipes in a fixed order, each with its
+    /// setting's name and what the pipe is.
+    fn pipes(&self) -> [(&'static str, &'static str, &str); 4] {
+        [
+            (
+                "runner_pipe",
+                "implementer runner's pipe",
+                &self.runner_pipe,
+            ),
+            (
+                "reviewer_runner_pipe",
+                "reviewer runner's pipe",
+                &self.reviewer_runner_pipe,
+            ),
+            ("authority_pipe", "authority pipe", &self.authority_pipe),
+            (
+                "launch_calls_pipe",
+                "launch-calls pipe",
+                &self.launch_calls_pipe,
+            ),
+        ]
+    }
+
+    /// Refuses a pipe setting that cannot name a pipe, and any two of
+    /// [`Self::pipes`] that name one pipe. Windows compares pipe names
+    /// ignoring case, and [`pipe_path`] admits only ASCII names, so two
+    /// names that differ only in ASCII case are one pipe.
+    fn validate_pipes(&self) -> Result<()> {
+        let pipes = self.pipes();
+        for (index, &(setting, _, name)) in pipes.iter().enumerate() {
+            pipe_path(name)?;
+            for &(_, what, earlier) in &pipes[..index] {
+                ensure!(
+                    !name.eq_ignore_ascii_case(earlier),
+                    "windows_supervisor.{setting} is the {what} (pipe names ignore case)"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Refuses the stand-in and a coordinator together, then the probe's,
+    /// the stand-in's and the coordinator's own settings.
+    fn validate_sources(&self) -> Result<()> {
         ensure!(
             !(self.stand_in.enabled && self.coordinator.enabled),
             "windows_supervisor.stand_in and windows_supervisor.coordinator are both enabled; \
@@ -149,31 +191,25 @@ impl SupervisorSettings {
         self.probe.validate()
     }
 
-    /// Refuses either runner's pipe when it cannot name a pipe, a missing
-    /// runner account, a runner account or a set reviewer runner account
-    /// that is not SID text, and a reviewer runner whose pipe or account is
-    /// the implementer runner's.
+    /// Refuses a missing runner account, a runner account or a set reviewer
+    /// runner account that is not SID text, and a reviewer runner whose
+    /// account is the implementer runner's. The runners' pipes are checked
+    /// with the others ([`Self::validate_pipes`]).
     fn validate_runners(&self) -> Result<()> {
-        pipe_path(&self.runner_pipe)?;
         ensure!(
             !self.runner_sid.is_empty(),
             "windows_supervisor.runner_sid names no runner account; no pipe could be trusted"
         );
         checked_sid(&self.runner_sid)?;
-        pipe_path(&self.reviewer_runner_pipe)?;
-        ensure!(
-            self.reviewer_runner_pipe != self.runner_pipe,
-            "windows_supervisor.reviewer_runner_pipe is the implementer runner's pipe"
-        );
-        if !self.reviewer_runner_sid.is_empty() {
-            checked_sid(&self.reviewer_runner_sid)?;
-            ensure!(
-                !self
-                    .reviewer_runner_sid
-                    .eq_ignore_ascii_case(&self.runner_sid),
-                "windows_supervisor.reviewer_runner_sid is the implementer runner's account"
-            );
+        if self.reviewer_runner_sid.is_empty() {
+            return Ok(());
         }
+        checked_sid(&self.reviewer_runner_sid)?;
+        let same = (self.reviewer_runner_sid).eq_ignore_ascii_case(&self.runner_sid);
+        ensure!(
+            !same,
+            "windows_supervisor.reviewer_runner_sid is the implementer runner's account"
+        );
         Ok(())
     }
 
@@ -760,27 +796,30 @@ mod tests {
         assert!(matches!(&reread, Verdict::Refused(why) if why.contains("released")));
     }
 
+    /// A launch of `config`'s loop working on `item-a`.
+    fn item_a(config: &Config) -> Launch {
+        let suggestion = crate::run_loop::Suggestion {
+            task: "item-a".into(),
+            revision: 1,
+            title: String::new(),
+        };
+        Launch::plan(config, "local", suggestion)
+    }
+
     #[test]
     fn a_launch_may_call_the_coordinator_from_its_claim_until_its_release_begins() {
         use super::super::coordinator::launch_calls::LiveLaunches;
         let (dir, config) = fixture(&["item-a"]);
         let live = Arc::new(Live::default());
         let mut driver = driver(dir.path(), Behaviour::Exits, None).with_live(live.clone());
-        let suggestion = crate::run_loop::Suggestion {
-            task: "item-a".into(),
-            revision: 1,
-            title: String::new(),
-        };
-        let launch = Launch::plan(&config, "local", suggestion);
+        let launch = item_a(&config);
         let id = launch.session_id.to_string();
         assert_eq!(live.live(&id), None, "nothing is held before the claim");
         let lease = driver.claim(&launch).unwrap();
         let held = live.live(&id).unwrap();
         assert_eq!(held.role, launch_calls::Role::Implementer);
-        assert_eq!(
-            (held.task.as_str(), held.session.as_str()),
-            ("item-a", id.as_str())
-        );
+        let (task, session) = (held.task.as_str(), held.session.as_str());
+        assert_eq!((task, session), ("item-a", id.as_str()));
         assert_eq!(held.lease, lease);
         let renewed = driver.renew(&launch, &lease).unwrap();
         assert_eq!(live.live(&id).unwrap().lease, renewed);
@@ -808,6 +847,48 @@ mod tests {
         assert!(error.contains("is the authority pipe"), "{error}");
         settings.launch_calls_pipe = r"..\x".into();
         assert!(settings.validate().is_err());
+    }
+
+    /// A change made to valid settings.
+    type Change = fn(&mut SupervisorSettings);
+
+    /// Changes that give a pipe already named to a second setting, each
+    /// with the refusal it gets.
+    const SAME_PIPE: [(Change, &str); 4] = [
+        (
+            |s| s.launch_calls_pipe = s.authority_pipe.to_uppercase(),
+            "launch_calls_pipe is the authority pipe",
+        ),
+        (
+            |s| s.launch_calls_pipe = s.runner_pipe.clone(),
+            "launch_calls_pipe is the implementer runner's pipe",
+        ),
+        (
+            |s| s.authority_pipe = s.reviewer_runner_pipe.to_uppercase(),
+            "authority_pipe is the reviewer runner's pipe",
+        ),
+        (
+            |s| s.reviewer_runner_pipe = s.runner_pipe.to_uppercase(),
+            "reviewer_runner_pipe is the implementer runner's pipe",
+        ),
+    ];
+
+    #[test]
+    fn no_two_of_the_supervisors_pipes_are_one_pipe_whatever_their_case() {
+        let named = SupervisorSettings {
+            runner_sid: "S-1-5-80-1".into(),
+            ..SupervisorSettings::default()
+        };
+        named.validate().unwrap();
+        for (change, refusal) in SAME_PIPE {
+            let mut settings = named.clone();
+            change(&mut settings);
+            let error = settings.validate().unwrap_err().to_string();
+            assert!(error.contains(refusal), "{error}");
+        }
+        let mut other = named.clone();
+        other.launch_calls_pipe = "agentc-other".into();
+        other.validate().unwrap();
     }
 
     #[test]

@@ -21,7 +21,8 @@
 //!   with a [`Refusal`]'s code and fixed text. An answer never carries a
 //!   token, a session proof or a path.
 //!
-//! A line longer than [`MAX_LINE`] bytes is refused unread.
+//! A line longer than [`MAX_LINE`] bytes is refused unread. A call whose
+//! answering panics is answered `coordinator_unavailable` ([`respond`]).
 use super::{Api, Cli, CliOutput, LOST_EXIT, MAX_SUMMARY, attempt_args};
 use crate::run_loop::lease::Lease;
 use crate::service::pipe_policy::checked_sid;
@@ -365,11 +366,17 @@ fn run_checkpoint(access: &RoleAccess, live: &LiveLaunch, summary: &str) -> Resu
     Ok(first)
 }
 
-/// The `data` of the CLI's JSON output, or a refusal when it printed none.
+/// The `data` of the CLI's JSON output, or a refusal when it printed no
+/// JSON object holding `data`. It reads with `get_mut`, never by index:
+/// indexing a value that is not an object to change it panics.
 fn data_of(stdout: &[u8]) -> Answer {
-    match serde_json::from_slice::<Value>(stdout) {
-        Ok(mut body) => Answer::Data(body["data"].take()),
-        Err(_) => Answer::refused(Refusal::CoordinatorUnavailable),
+    let body = serde_json::from_slice::<Value>(stdout);
+    let data = body
+        .ok()
+        .and_then(|mut body| body.get_mut("data").map(Value::take));
+    match data {
+        Some(data) => Answer::Data(data),
+        None => Answer::refused(Refusal::CoordinatorUnavailable),
     }
 }
 
@@ -436,19 +443,38 @@ impl Callers {
 /// The answer to one forwarded line from a runner whose launches have the
 /// role `caller` (`None`: an account that runs no launches). A forward
 /// naming another role is refused before `answerer` sees it, so a runner
-/// can speak only for its own role's launches. Each answer is logged as one
-/// JSON line, without the request's text.
+/// can speak only for its own role's launches; a panic in `answerer` is
+/// answered [`Refusal::CoordinatorUnavailable`]. Each answer is logged as
+/// one JSON line, without the request's text.
 pub fn respond(answerer: &dyn Answerer, caller: Option<Role>, line: &[u8]) -> Answer {
     let forward = match Forward::parse(line) {
         Ok(forward) => forward,
         Err(refusal) => return logged(None, Answer::refused(refusal)),
     };
     let answer = if caller == Some(forward.role) {
-        answerer.answer(&forward)
+        answered(answerer, &forward)
     } else {
         Answer::refused(Refusal::WrongRole)
     };
     logged(Some(&forward), answer)
+}
+
+/// `answerer`'s answer to `forward`, or [`Refusal::CoordinatorUnavailable`]
+/// when answering panics. The pipe's one serving thread runs every answer,
+/// so a panic that unwound it would end the pipe for every launch until
+/// the service restarted. The panic's text never reaches the answer.
+fn answered(answerer: &dyn Answerer, forward: &Forward) -> Answer {
+    // Unwind safety: the service's one answerer is the judge
+    // (`supervisor_service::judge`), whose locks are the record of live
+    // launches (`Live::lock`), each of whose changes is a single insert or
+    // remove, and the CLI's one-at-a-time gate (`ProcessCli::run`), which
+    // guards no data; both recover from poisoning, so no half-made change
+    // outlives a panic.
+    let answering = std::panic::AssertUnwindSafe(|| answerer.answer(forward));
+    std::panic::catch_unwind(answering).unwrap_or_else(|_| {
+        eprintln!("agentc-supervisor launch calls: answering a call panicked");
+        Answer::refused(Refusal::CoordinatorUnavailable)
+    })
 }
 
 /// `answer`, after logging it with the launch, role and operation of

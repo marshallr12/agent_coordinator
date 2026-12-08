@@ -2184,6 +2184,24 @@ coordinator client and the CLI processes it starts, as in step 8a.
 - *Leaks.* The runner refuses a `start` whose environment names a
   coordinator token variable or holds a known credential. The probe round
   scans what it writes for the credentials' digests.
+- *Known limit: a lost write.* When a write's response may be lost (exit 7:
+  a transport failure, 429, 3xx or 5xx), the CLI keeps the write pending in
+  that session and refuses any other write there until `retry` completes
+  it. The host sends a launch's checkpoint, and a session close, once more
+  after exit 7; nothing runs `retry`. A launch's checkpoint whose response
+  is lost on both sends leaves that launch's session refusing the loop's
+  renew, release and session close until the attempt's lease lapses, and a
+  lost write of the loop's own can leave the session the same way. Only
+  that launch's own attempt is affected.
+- *Known limit: what `start` refuses.* The runner compares the digest of
+  each environment value, whole, with the known digests. A known token
+  inside a longer value (`Bearer <token>`, or with whitespace around it)
+  or in the command line is not refused at `start`. The publication
+  broker's scan of what a launch commits is the backstop.
+- *Still to probe.* The probe round has no row yet for a launch opening the
+  supervisor's launch-calls pipe itself. Its access list grants the
+  supervisor's account and the runner accounts and names no package, so
+  the expected result is error 5.
 
 **What shows each row of criterion 2.**
 
@@ -2274,7 +2292,7 @@ on its own.
 | 6b | The egress broker over the pipe, and a native probe of loopback inside one AppContainer package | Native: an allowed route works through the broker; the refusals in the acceptance map |
 | 6c | The publication broker, which asks the supervisor service over its pipe whether each request still has coordinator authority; the CLI's Windows candidate-checkpoint client | Native: a reviewer call, a foreign launch and a request without current authority are refused |
 | 6d | Both brokers as virtual service accounts with SCM entry points; the push key readable only by the publication account, with per-connection scoped tokens; a protected broker work directory; the secret scan refusing the credential digests a launch is admitted with, which nothing supplies yet (task `daa42f71`) | Native, and an owner-attended run on MiniAir: each installed service serves a launch under its own account; the push key is refused to the egress account and to three launches; a push to the real remote uses a token revoked afterwards |
-| 6d follow-up | The publication broker removes a launch's repository at close, at stop and at start; the supervisor's `prepare` sends the digests of the coordinator credentials a plan gives a launch; probes of the push key and the broker's work directory from implementer, reviewer and candidate launches (task `f71179f5`) | Native, and an owner-attended run on MiniAir: the installed supervisor and runner services make a stand-in launch that both installed brokers admit; launches made by the installed runner are refused the key and the broker's directories after controls inside the launch |
+| 6d follow-up | The publication broker removes a launch's repository at close, at stop and at start; the supervisor's `prepare` sends the digests of the coordinator credentials a plan names for a launch; probes of the push key and the broker's work directory from implementer, reviewer and candidate launches (task `f71179f5`) | Native, and an owner-attended run on MiniAir: the installed supervisor and runner services make a stand-in launch that both installed brokers admit; launches made by the installed runner are refused the key and the broker's directories after controls inside the launch |
 
 Step 6a is implemented in the Windows `pipe` and `broker` modules and in
 `service::pipe_policy`. A pipe session reads a byte stream
@@ -2520,17 +2538,18 @@ list: removing a launch's repository as an administrator needs ownership
 taken first.
 
 **Credential digests.** The runner's `prepare` accepts the digests of the
-coordinator credentials a launch is given (`known_digests`), checks their
-form and journals them; the publication admission's `open` carries them,
-the grant holds them and the broker's secret scan refuses a candidate that
-adds one of those credentials. Step 6d sent none. Since task `f71179f5`
+coordinator credentials a launch must never carry (`known_digests`), checks
+their form and journals them; the publication admission's `open` carries
+them, the grant holds them and the broker's secret scan refuses a candidate
+that adds one of those credentials. Step 6d sent none. Since task `f71179f5`
 the supervisor's remote host sends them: a `Planner` names the coordinator
-credentials its plan gives a launch (`coordinator_credentials`), and
+credentials a launch must never carry (`coordinator_credentials`), and
 `prepare` carries their SHA-256 digests. **No Windows launch is given a
-coordinator credential**: the supervisor service has only the acceptance
-stand-in, whose planner names none. On the path the services run today the
-list is therefore still empty, and the scan refuses only what the CLI's own
-scan refuses; see the [follow-up](#step-6d-follow-up-the-services-own-launches-2026-11-22).
+coordinator credential.** The acceptance stand-in's planner names none, so
+for its launches the scan refuses only what the CLI's own scan refuses; see
+the [follow-up](#step-6d-follow-up-the-services-own-launches-2026-11-22).
+A coordinator's planner names both role credentials the host holds
+([step 8c](#step-8c-coordinator-credentials-for-launches-decided-2026-12-07)).
 
 **Push credentials.** With `[windows_publication] app_id` and
 `installation_id` set (both 0 by default: no credentials, which only a
@@ -2678,15 +2697,15 @@ the launch's next push would be refused as a lease conflict. The sweep
 removes a link or junction itself and never what it points to.
 
 **The supervisor sends credential digests.** `Planner::coordinator_credentials`
-names the coordinator credentials (token text) a plan gives a launch, none
-by default. The remote host's `prepare` sends their SHA-256 digests as
+names the coordinator credentials (token text) a launch must never carry,
+none by default. The remote host's `prepare` sends their SHA-256 digests as
 `known_digests`, in order and without repeats. An empty credential, or more
 than the sixteen a grant may carry, refuses the launch before the runner is
 asked, rather than leaving a credential out of the scan. The stand-in's
 planner gives a launch `SystemRoot` and `LOCALAPPDATA` and no credential;
 tests pin that it names none and that such a launch's `prepare` carries no
-`known_digests` field. Whoever writes a planner that gives a Windows launch
-a coordinator credential must name it there.
+`known_digests` field. A coordinator's planner names there every
+coordinator credential the host holds.
 
 **Probes.** The dependency-free probe fixture
 (`deploy/agentc/windows-probe-fixture`) has a `brokers` mode. Inside a
@@ -2706,13 +2725,15 @@ launch holds its turn survives a close and a sweep and goes at the next
 one; a starting service removes repositories given the private access
 list; a broker's handler hears of each close and of the stop, and not of a
 reopening. For the digests, the remote host prepares two launches through a
-runner in the test's process: the one whose plan gives it a credential is
+runner in the test's process: the one whose plan names a credential is
 refused `secret_detected` by the broker when its candidate adds that
-credential, and the same candidate from the launch given no credential is
-published. For the probes, an implementer launch, a reviewer launch and the
-reviewer's candidate (a command the reviewer hands its prefix script, so
-the candidate runner makes it) each read their controls and are refused a
-protected key file and the broker's work directory with error 5.
+credential, and the same candidate from the launch whose plan names none
+is published. Neither launch's environment holds the credential; the
+candidate carries it from the bundle the launch pushes. For the probes, an
+implementer launch, a reviewer launch and the reviewer's candidate (a
+command the reviewer hands its prefix script, so the candidate runner
+makes it) each read their controls and are refused a protected key file
+and the broker's work directory with error 5.
 
 **The owner-attended run.** On 2026-11-22 the release binary built from
 `b531e6f` (SHA-256 `a99be108...aeef48`) was installed from an elevated
