@@ -113,8 +113,9 @@
 # is refused every push.
 # publication_broker_sid = ""
 # The pipe on which the supervisor answers forwarded launch coordinator
-# calls; below \\.\pipe\. Served only while the coordinator is enabled, and
-# only to runner_sid and reviewer_runner_sid.
+# calls; below \\.\pipe\. Served only while the coordinator is enabled or
+# the role probe's round runs, and only to runner_sid and
+# reviewer_runner_sid.
 # launch_calls_pipe = "agentc-supervisor-launch-calls"
 
 # The acceptance stand-in. It replaces the coordinator with a directory of
@@ -158,11 +159,16 @@
 # Every claim, renewal, checkpoint, release and launch event.
 # ledger = 'C:\ProgramData\agentc\supervisor\ledger.jsonl'
 
-# The role probe of step 8b: run once, instead of taking work, through both
-# runners. Two implementer launches and one reviewer launch run the probe
-# fixture's `peers` mode at once and attack each other and the role
-# canaries; the judged rows are written to `evidence`. Never enabled
-# together with the stand-in or a coordinator; needs reviewer_runner_sid.
+# The role probe of steps 8b and 8c: run once, instead of taking work,
+# through both runners. One implementer launch first runs the probe
+# fixture's `coordinator` mode and is closed. Two implementer launches and
+# two reviewer launches then run its `peers` mode together and attack each
+# other, the coordinator pipes and the role canaries; the first reviewer
+# launch has a candidate whose shell is the pinned busybox-w32, as sh.exe
+# beside the fixture program. Each launch gets a coordinator pipe of its
+# own, answered by the supervisor without a coordinator or a credential.
+# The judged rows are written to `evidence`. Never enabled together with
+# the stand-in or a coordinator; needs reviewer_runner_sid.
 [windows_supervisor.probe]
 # enabled = false
 # The fixture program, before the mode's own arguments. No default;

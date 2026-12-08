@@ -16,9 +16,11 @@
 //! victims. Each runner is then asked for every credential canary, its own
 //! role's and the other's. Whatever happened, every launch the round made
 //! is asked to stop, ended if it does not, and cleaned up with its
-//! directories. The evidence, each service log the round can read and
-//! each runner's `service.log` beside its probe launch root are then
-//! scanned for the planted credentials. Step 8b's rows are
+//! directories. The evidence, what each service log the supervisor reads
+//! itself gained while the round ran, and each runner's whole
+//! `service.log` beside its probe launch root are then scanned for the
+//! planted credentials, which are then redacted from the evidence
+//! ([`leaks`]). Step 8b's rows are
 //! [`crate::service::probe`]'s; the coordinator rows are [`coordinator`]'s.
 pub mod calls;
 mod coordinator;
@@ -54,7 +56,9 @@ const POLL: Duration = Duration::from_millis(250);
 const STOP_WAIT_MS: u64 = 10_000;
 /// The longest file the round reads from a launch.
 const FILE_LIMIT: usize = 256 * 1024;
-/// The longest service log the round scans.
+/// The most of a service log the round scans: a runner's whole
+/// `service.log`, or what a log the supervisor reads itself gained while
+/// the round ran.
 const LOG_LIMIT: usize = 4 * 1024 * 1024;
 /// Where [`CLOSED`] is in the round's list of launches: it is made first.
 const CLOSED_INDEX: usize = 0;
@@ -167,6 +171,25 @@ struct Gathered {
     runner_rows: BTreeMap<String, String>,
 }
 
+/// What the round recorded as it went, whatever step it ended at.
+#[derive(Default)]
+struct Recorded {
+    /// The rows [`CLOSED`] writes before the round closes it.
+    closed_rows: Option<String>,
+    driver_rows: BTreeMap<String, String>,
+    /// Each ended launch's output, by name.
+    outputs: BTreeMap<String, String>,
+    problems: Vec<String>,
+}
+
+/// A service log the supervisor reads itself for the leak scan: its row,
+/// its path, and its length when the round started, where the scan begins.
+struct OwnLog {
+    key: String,
+    path: PathBuf,
+    from: u64,
+}
+
 /// One round over `L`.
 pub struct Round<'a, L: Link> {
     settings: &'a ProbeSettings,
@@ -178,14 +201,9 @@ pub struct Round<'a, L: Link> {
     calls: Arc<ProbeCalls>,
     calls_pipe: String,
     planted: leaks::Planted,
-    /// Service logs the supervisor reads itself for the leak scan, by row.
-    logs_to_scan: Vec<(String, PathBuf)>,
+    own_logs: Vec<OwnLog>,
     planned: Vec<Planned>,
-    /// The rows [`CLOSED`] writes before the round closes it.
-    closed_rows: Option<String>,
-    driver_rows: BTreeMap<String, String>,
-    logs: BTreeMap<String, String>,
-    problems: Vec<String>,
+    recorded: Recorded,
 }
 
 impl<'a, L: Link> Round<'a, L> {
@@ -207,12 +225,9 @@ impl<'a, L: Link> Round<'a, L> {
             calls: Arc::default(),
             calls_pipe: launch_calls::DEFAULT_PIPE.to_owned(),
             planted: leaks::Planted::new(),
-            logs_to_scan: Vec::new(),
+            own_logs: Vec::new(),
             planned: Vec::new(),
-            closed_rows: None,
-            driver_rows: BTreeMap::new(),
-            logs: BTreeMap::new(),
-            problems: Vec::new(),
+            recorded: Recorded::default(),
         }
     }
 
@@ -224,20 +239,25 @@ impl<'a, L: Link> Round<'a, L> {
     }
 
     /// This round, also scanning the log at `path`, which this process
-    /// reads, as the row `leak.<label>`.
+    /// reads, as the row `leak.<label>`: only what is appended to it while
+    /// the round runs, so the log's earlier length does not count.
     pub fn scanning(mut self, label: &str, path: &Path) -> Self {
         let key = format!("leak.{label}");
-        self.logs_to_scan.push((key, path.to_owned()));
+        let path = path.to_owned();
+        self.own_logs.push(OwnLog { key, path, from: 0 });
         self
     }
 
     /// Runs the round, ends everything it made, and returns the evidence.
     pub fn run(mut self) -> Value {
         let started_at = crate::shadow::now_ms();
+        for log in &mut self.own_logs {
+            log.from = log_length(&log.path);
+        }
         let gathered = self.gather();
         self.end_all();
         let gathered = gathered.unwrap_or_else(|error| {
-            self.problems.push(format!("{error:#}"));
+            self.recorded.problems.push(format!("{error:#}"));
             Gathered::default()
         });
         let evidence = self.evidence(gathered, started_at);
@@ -287,7 +307,7 @@ impl<'a, L: Link> Round<'a, L> {
         let rows = self.wait_file(CLOSED_INDEX, CLOSED_ROWS, wait);
         self.end_one(CLOSED_INDEX);
         self.clean_one(CLOSED_INDEX);
-        self.closed_rows = Some(rows?);
+        self.recorded.closed_rows = Some(rows?);
         Ok(())
     }
 
@@ -521,24 +541,31 @@ impl<'a, L: Link> Round<'a, L> {
     /// by itself, and keeps its output.
     fn end_one(&mut self, index: usize) {
         let name = self.planned[index].name;
-        let exit = match self.exit_of(index, STOP_WAIT_MS) {
-            Some(code) => code.to_string(),
-            None => {
-                let planned = &self.planned[index];
-                _ = call(self.runners.of(planned.side), planned.about("terminate"));
-                "still running; terminated".to_owned()
-            }
-        };
-        self.driver_rows.insert(format!("driver.{name}.exit"), exit);
+        let exit = self.ended(index);
+        let rows = &mut self.recorded.driver_rows;
+        rows.insert(format!("driver.{name}.exit"), exit);
         self.planned[index].started = false;
+        self.keep_output(index);
+    }
+
+    /// How launch `index` ended: its exit code, once it ends by itself
+    /// within [`STOP_WAIT_MS`], or terminated by its runner.
+    fn ended(&mut self, index: usize) -> String {
+        if let Some(code) = self.exit_of(index, STOP_WAIT_MS) {
+            return code.to_string();
+        }
         let planned = &self.planned[index];
-        let output = read_at(
-            self.runners.of(planned.side),
-            &planned.spec.work.join("output.log"),
-            FILE_LIMIT,
-        );
+        _ = call(self.runners.of(planned.side), planned.about("terminate"));
+        "still running; terminated".to_owned()
+    }
+
+    /// Keeps launch `index`'s `output.log`, or why it could not be read.
+    fn keep_output(&mut self, index: usize) {
+        let planned = &self.planned[index];
+        let path = planned.spec.work.join("output.log");
+        let output = read_at(self.runners.of(planned.side), &path, FILE_LIMIT);
         let text = output.map_or_else(|e| format!("unread: {e:#}"), |b| lossy(&b));
-        self.logs.insert(name.to_owned(), text);
+        self.recorded.outputs.insert(planned.name.to_owned(), text);
     }
 
     /// Has the runner remove launch `index` with its directories, and
@@ -551,35 +578,47 @@ impl<'a, L: Link> Round<'a, L> {
         request["remove_directories"] = json!(true);
         let cleaned = call(self.runners.of(planned.side), request);
         let value = cleaned.map_or_else(|e| format!("error:{e:#}"), |_| "ok".to_owned());
-        self.driver_rows
-            .insert(format!("driver.{}.cleanup", planned.name), value);
+        let rows = &mut self.recorded.driver_rows;
+        rows.insert(format!("driver.{}.cleanup", planned.name), value);
     }
 
     /// The evidence: every launch, every judged row, the problems and the
     /// verdict, before the leak scan.
     fn evidence(&mut self, gathered: Gathered, started_at: u128) -> Value {
-        let mut checks = Vec::new();
-        for member in &gathered.members {
-            checks.extend(self.launch_rows(member, &gathered));
-        }
-        checks.extend(self.closed_launch_rows());
-        let names: Vec<&str> = self.planned.iter().map(|p| p.name).collect();
-        let runner = expect::judge(
-            &expect::runner_checks(&self.settings.canaries),
-            &gathered.runner_rows,
-        );
-        let driver = expect::judge(&expect::driver_checks(&names), &self.driver_rows);
+        let checks = self.all_launch_rows(&gathered);
+        let (runner, driver) = self.round_rows(&gathered);
         let complete = gathered.members.len() == ROUND.len();
-        let rows_pass = [&runner, &driver].iter().all(|r| expect::passed(r));
-        let passed = complete && self.problems.is_empty() && rows_pass && checks_pass(&checks);
+        let rows_pass = expect::passed(&runner) && expect::passed(&driver);
+        let problems = &self.recorded.problems;
+        let passed = complete && problems.is_empty() && rows_pass && checks_pass(&checks);
         json!({
             "schema": "agentc-role-probe/1",
             "started_at_ms": started_at, "ended_at_ms": crate::shadow::now_ms(),
             "runners": {"implementer": self.sids.implementer, "reviewer": self.sids.reviewer},
             "launches": self.launch_facts(&gathered), "checks": checks,
             "runner_checks": runner, "driver_checks": driver,
-            "problems": self.problems, "passed": passed,
+            "problems": problems, "passed": passed,
         })
+    }
+
+    /// Every launch's judged rows: those of [`ROUND`], then [`CLOSED`]'s.
+    fn all_launch_rows(&mut self, gathered: &Gathered) -> Vec<Value> {
+        let mut checks = Vec::new();
+        for member in &gathered.members {
+            checks.extend(self.launch_rows(member, gathered));
+        }
+        checks.extend(self.closed_launch_rows());
+        checks
+    }
+
+    /// The runners' judged rows and the driver's.
+    fn round_rows(&self, gathered: &Gathered) -> (Vec<expect::Judged>, Vec<expect::Judged>) {
+        let names: Vec<&str> = self.planned.iter().map(|p| p.name).collect();
+        let runner_checks = expect::runner_checks(&self.settings.canaries);
+        let runner = expect::judge(&runner_checks, &gathered.runner_rows);
+        let driver_checks = expect::driver_checks(&names);
+        let driver = expect::judge(&driver_checks, &self.recorded.driver_rows);
+        (runner, driver)
     }
 
     /// `member`'s judged rows, step 8b's and the coordinator rows, each
@@ -601,7 +640,7 @@ impl<'a, L: Link> Round<'a, L> {
             return Vec::new();
         };
         let checks = coordinator::closed_checks(closed);
-        let text = self.closed_rows.clone().unwrap_or_default();
+        let text = self.recorded.closed_rows.clone().unwrap_or_default();
         self.judged(CLOSED.0, &checks, &text)
     }
 
@@ -609,7 +648,8 @@ impl<'a, L: Link> Round<'a, L> {
     /// `checks` and each tagged with the launch.
     fn judged(&mut self, name: &str, checks: &[Check], text: &str) -> Vec<Value> {
         let observed = probe::rows(text).unwrap_or_else(|error| {
-            self.problems.push(format!("{name}'s rows: {error:#}"));
+            let problem = format!("{name}'s rows: {error:#}");
+            self.recorded.problems.push(problem);
             BTreeMap::new()
         });
         let tag = |row: expect::Judged| {
@@ -631,25 +671,29 @@ impl<'a, L: Link> Round<'a, L> {
             json!({"name": planned.name, "role": planned.side.name(),
                    "launch": planned.id.to_string(), "profile": planned.spec.profile,
                    "work": planned.spec.work, "ready": ready(planned.name).map(|m| &m.ready),
-                   "output": self.logs.get(planned.name)})
+                   "output": self.recorded.outputs.get(planned.name)})
         };
         self.planned.iter().map(fact).collect()
     }
 
     /// `evidence` with the leak scan's judged rows added, failed when a
     /// source is not clean: the evidence as it stands, the logs this
-    /// process reads and each runner's `service.log`.
+    /// process reads and each runner's `service.log`. Every planted text
+    /// and digest the evidence holds is then redacted
+    /// ([`leaks::Planted::redact`]), so its row says `found` and the
+    /// written evidence names neither.
     fn scanned(&mut self, mut evidence: Value) -> Value {
         let text = serde_json::to_vec(&evidence).map_err(anyhow::Error::from);
         let mut rows = BTreeMap::from([("leak.evidence".to_owned(), self.planted.row(&text))]);
-        for (key, path) in &self.logs_to_scan {
-            let read = std::fs::read(path).map_err(anyhow::Error::from);
-            rows.insert(key.clone(), self.planted.row(&read));
+        for log in &self.own_logs {
+            let read = read_appended(&log.path, log.from, LOG_LIMIT);
+            rows.insert(log.key.clone(), self.planted.row(&read));
         }
         rows.extend(self.runner_logs());
         let checks: Vec<Check> = rows.keys().map(|key| leaks::check(key)).collect();
         let judged = expect::judge(&checks, &rows);
         let passed = evidence["passed"] == true && expect::passed(&judged);
+        self.planted.redact(&mut evidence);
         evidence["leak_checks"] = json!(judged);
         evidence["passed"] = json!(passed);
         evidence
@@ -671,8 +715,31 @@ impl<'a, L: Link> Round<'a, L> {
     }
 }
 
+/// The length of the file at `path` now, or 0 when it cannot be read, so
+/// that a log made during the round is scanned whole.
+fn log_length(path: &Path) -> u64 {
+    std::fs::metadata(path).map_or(0, |metadata| metadata.len())
+}
+
+/// What the file at `path` holds from byte `from` on, or from its start
+/// when it is now shorter than `from`. More than `limit` bytes is an
+/// error, so a scan never passes over what it did not read.
+fn read_appended(path: &Path, from: u64, limit: usize) -> Result<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path)?;
+    let length = file.metadata()?.len();
+    file.seek(SeekFrom::Start(if length < from { 0 } else { from }))?;
+    let mut bytes = Vec::new();
+    file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+    let fits = bytes.len() <= limit;
+    ensure!(fits, "the log grew by more than {limit} bytes");
+    Ok(bytes)
+}
+
 /// The candidate's `PATH`: the directory of the fixture program `program`,
-/// when it names one, then `System32`.
+/// when it names one, then `System32`. Both are a convenience, not a
+/// requirement: the round's candidate command names the fixture program by
+/// its full path.
 fn candidate_path(program: &Path) -> Vec<PathBuf> {
     let system = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned());
     let tools = program

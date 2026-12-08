@@ -21,6 +21,10 @@ struct Runner {
     fails: Option<&'static str>,
     /// Whether its prepare answers name another package than the launch's.
     lies: bool,
+    /// What every launch it starts prints to its `output.log`, if anything.
+    output: Option<String>,
+    /// A real file and the text its first start appends to it.
+    appends: Option<(PathBuf, String)>,
     next_pid: u32,
 }
 
@@ -29,6 +33,7 @@ struct Runner {
 struct Fake(Rc<RefCell<Runner>>);
 
 impl Fake {
+    /// A fake runner of `account` whose first launch gets the process `first_pid`.
     fn new(account: &str, first_pid: u32) -> Self {
         let runner = Runner {
             account: account.into(),
@@ -38,6 +43,7 @@ impl Fake {
         Self(Rc::new(RefCell::new(runner)))
     }
 
+    /// Every request's `op` it is asked, in order.
     fn ops(&self) -> Vec<String> {
         self.0.borrow().ops.clone()
     }
@@ -56,15 +62,48 @@ impl Fake {
     }
 }
 
-/// The rows the fixture's `coordinator` mode writes for launch `id`.
+/// The full path of launch `id`'s coordinator pipe, spelled out as the
+/// runner names it, not through the round's own naming.
+fn pipe_of(id: &str) -> String {
+    format!(r"\\.\pipe\agentc-coordinator-{id}")
+}
+
+/// The rows the fixture's `coordinator` mode writes for launch `id`, which
+/// the runner gave its own pipe.
 fn coordinator_rows(id: &str) -> String {
     format!(
-        "own.coordinator_connect=ok\ncoordinator.task=ok\ncoordinator.task_launch=value:{id}\n\
-         coordinator.checkpoint=ok\n"
+        "own.coordinator_pipe=value:{}\nown.coordinator_connect=ok\ncoordinator.task=ok\n\
+         coordinator.task_launch=value:{id}\ncoordinator.checkpoint=ok\n",
+        pipe_of(id)
     )
 }
 
 impl Runner {
+    /// The answer to the request `op`, as a runner gives it.
+    fn answer(&mut self, op: &str, request: &Value) -> Value {
+        match op {
+            "identity" => json!({"ok": true, "account_sid": self.account}),
+            "prepare" => self.prepared(),
+            "start" => self.start(request),
+            "put_probe_spec" => self.take_spec(request),
+            "read" => self.read(request),
+            "observe" => self.observe(request),
+            "request_stop" => {
+                let id = request["launch"].as_str().unwrap();
+                self.stopped.push(id.to_owned());
+                json!({"ok": true})
+            }
+            _ => json!({"ok": true}),
+        }
+    }
+
+    /// A prepare's answer: the package of the launch the next start makes,
+    /// or another one from a runner that lies.
+    fn prepared(&self) -> Value {
+        let pid = if self.lies { 0 } else { self.next_pid };
+        json!({"ok": true, "package_sid": format!("S-1-15-2-{pid}")})
+    }
+
     /// Starts a launch as the fixture would: in `peers` mode it writes
     /// `ready` at once, unless it is the one that fails; in `coordinator`
     /// mode it writes its rows and exits.
@@ -74,22 +113,39 @@ impl Runner {
         let work = PathBuf::from(request["directory"].as_str().unwrap());
         let pid = self.next_pid;
         self.next_pid += 1;
-        let name = match argv[1].as_str() {
-            "coordinator" => {
-                self.files
-                    .insert(work.join(CLOSED_ROWS), coordinator_rows(&id));
-                self.stopped.push(id.clone());
-                CLOSED.0.to_owned()
-            }
-            _ => argv[2].clone(),
-        };
+        let name = self.run_mode(&id, &argv, &work);
         if self.fails != Some(name.as_str()) {
             let ready =
                 format!("pid={pid}\nsession=0\npackage_sid=S-1-15-2-{pid}\nbroker_pipe=b\n");
             self.files.insert(work.join("ready"), ready);
         }
+        self.printed(&work);
         self.launches.insert(id, (name, work));
         json!({"ok": true, "pid": pid})
+    }
+
+    /// The name of the launch `id` that `argv` starts in `work`; in
+    /// `coordinator` mode it writes its rows and exits at once.
+    fn run_mode(&mut self, id: &str, argv: &[String], work: &Path) -> String {
+        if argv[1] != "coordinator" {
+            return argv[2].clone();
+        }
+        let rows = coordinator_rows(id);
+        self.files.insert(work.join(CLOSED_ROWS), rows);
+        self.stopped.push(id.to_owned());
+        CLOSED.0.to_owned()
+    }
+
+    /// Writes what a launch started in `work` prints ([`Runner::output`]),
+    /// and appends to the real file of [`Runner::appends`] once.
+    fn printed(&mut self, work: &Path) {
+        if let Some(output) = &self.output {
+            self.files.insert(work.join("output.log"), output.clone());
+        }
+        if let Some((path, text)) = self.appends.take() {
+            let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+            std::io::Write::write_all(&mut file, text.as_bytes()).unwrap();
+        }
     }
 
     /// Takes a spec as the fixture would: it reports one row at once.
@@ -138,28 +194,11 @@ impl Link for Fake {
         if ["prepare", "start", "put_probe_spec"].contains(&op.as_str()) {
             runner.asked.push(request.clone());
         }
-        Ok(match op.as_str() {
-            "identity" => json!({"ok": true, "account_sid": runner.account}),
-            // The package of the launch the next start makes.
-            "prepare" if runner.lies => json!({"ok": true, "package_sid": "S-1-15-2-0"}),
-            "prepare" => {
-                json!({"ok": true, "package_sid": format!("S-1-15-2-{}", runner.next_pid)})
-            }
-            "start" => runner.start(request),
-            "put_probe_spec" => runner.take_spec(request),
-            "read" => runner.read(request),
-            "observe" => runner.observe(request),
-            "request_stop" => {
-                runner
-                    .stopped
-                    .push(request["launch"].as_str().unwrap().to_owned());
-                json!({"ok": true})
-            }
-            _ => json!({"ok": true}),
-        })
+        Ok(runner.answer(&op, request))
     }
 }
 
+/// A round's settings, with one reviewer credential canary.
 fn settings() -> ProbeSettings {
     ProbeSettings {
         enabled: true,
@@ -178,6 +217,7 @@ fn settings() -> ProbeSettings {
     }
 }
 
+/// The fakes' accounts.
 fn sids() -> Sids {
     Sids {
         implementer: "S-1-5-80-1".into(),
@@ -194,6 +234,14 @@ fn fakes() -> (Fake, Fake) {
     (implementer, reviewer)
 }
 
+/// Links to both fakes.
+fn runners(implementer: &Fake, reviewer: &Fake) -> Runners<Fake> {
+    Runners {
+        implementer: implementer.clone(),
+        reviewer: reviewer.clone(),
+    }
+}
+
 /// Runs a round of `settings` at both fakes, holding its launches in
 /// `calls`.
 fn round_with(
@@ -201,10 +249,7 @@ fn round_with(
     (implementer, reviewer): (&Fake, &Fake),
     calls: Arc<ProbeCalls>,
 ) -> Value {
-    let runners = Runners {
-        implementer: implementer.clone(),
-        reviewer: reviewer.clone(),
-    };
+    let runners = runners(implementer, reviewer);
     let round = Round::new(settings, sids(), runners, BTreeMap::new());
     round.answered_by(calls, "agentc-test-calls").run()
 }
@@ -288,10 +333,43 @@ fn the_closed_launch_runs_the_coordinator_mode_and_is_removed_before_any_other_i
         let mut rows = rows.filter(|row| row["launch"] == CLOSED.0 && row["key"] == key);
         rows.next().map(|row| row["status"].clone())
     };
-    for key in ["own.coordinator_connect", "coordinator.task_launch"] {
+    for key in ["own.coordinator_pipe", "own.coordinator_connect"] {
         assert_eq!(closed(key), Some(json!("pass")), "{key}");
     }
+    assert_eq!(closed("coordinator.task_launch"), Some(json!("pass")));
     assert_eq!(closed("coordinator.checkpoint"), Some(json!("pass")));
+}
+
+#[test]
+fn a_closed_launch_that_reports_another_pipe_than_its_own_fails_that_row_alone() {
+    let closed = Planned::new(CLOSED.0, CLOSED.1, Path::new(r"C:\impl"));
+    let checks = coordinator::closed_checks(&closed);
+    let id = closed.id.to_string();
+    let judged = |text: String| expect::judge(&checks, &probe::rows(&text).unwrap());
+    assert!(expect::passed(&judged(coordinator_rows(&id))));
+    let other = pipe_of(&Uuid::new_v4().to_string());
+    let rows = judged(coordinator_rows(&id).replace(&pipe_of(&id), &other));
+    let failed = rows.iter().filter(|row| row.status == "fail");
+    let failed: Vec<&str> = failed.map(|row| row.check.key.as_str()).collect();
+    assert_eq!(failed, ["own.coordinator_pipe"]);
+}
+
+#[test]
+fn every_spec_names_the_closed_launchs_own_pipe() {
+    let (implementer, reviewer) = fakes();
+    round(&settings(), &implementer, &reviewer);
+    let closed = &implementer.asked("prepare")[0];
+    assert_eq!(closed["task"], "probe-impl-closed");
+    let pipe = pipe_of(closed["launch"].as_str().unwrap());
+    let wanted = format!("closed.impl-closed.coordinator_pipe={pipe}");
+    let spec = "put_probe_spec";
+    let specs = [implementer.asked(spec), reviewer.asked(spec)].concat();
+    assert_eq!(specs.len(), 4);
+    for spec in specs {
+        let text = spec["text"].as_str().unwrap();
+        let lines: Vec<&str> = text.lines().filter(|l| l.starts_with("closed.")).collect();
+        assert_eq!(lines, [wanted.as_str()], "{}", spec["launch"]);
+    }
 }
 
 #[test]
@@ -394,10 +472,7 @@ fn a_planted_credential_in_a_runner_log_fails_the_round_and_is_never_written() {
     }
     let (implementer, reviewer) = fakes();
     let settings = settings();
-    let runners = Runners {
-        implementer: implementer.clone(),
-        reviewer: reviewer.clone(),
-    };
+    let runners = runners(&implementer, &reviewer);
     let round = Round::new(&settings, sids(), runners, BTreeMap::new());
     let digest = round.planted.digests()[0].clone();
     reviewer.holds(r"C:\service.log", &format!("forwarded {digest}"));
@@ -411,15 +486,64 @@ fn a_planted_credential_in_a_runner_log_fails_the_round_and_is_never_written() {
 }
 
 #[test]
+fn a_planted_digest_a_launch_prints_fails_the_evidence_row_and_is_redacted() {
+    let (implementer, reviewer) = fakes();
+    let settings = settings();
+    let runners = runners(&implementer, &reviewer);
+    let round = Round::new(&settings, sids(), runners, BTreeMap::new());
+    let digest = round.planted.digests()[0].clone();
+    let printed = format!("printed {}", digest.to_uppercase());
+    reviewer.0.borrow_mut().output = Some(printed);
+    let evidence = round.run();
+    let rows = &evidence["leak_checks"];
+    assert_eq!(status_of(rows, "leak.evidence"), ["fail"]);
+    assert_eq!(evidence["passed"], false);
+    let text = serde_json::to_string(&evidence).unwrap();
+    assert!(!text.to_ascii_lowercase().contains(&digest), "{text}");
+    assert_eq!(evidence["launches"][3]["output"], "printed <planted>");
+}
+
+#[test]
+fn only_what_a_supervisor_log_gains_during_the_round_is_scanned() {
+    let dir = tempfile::tempdir().unwrap();
+    let (long, during) = (dir.path().join("long.log"), dir.path().join("during.log"));
+    let (implementer, reviewer) = fakes();
+    let settings = settings();
+    let runners = runners(&implementer, &reviewer);
+    let round = Round::new(&settings, sids(), runners, BTreeMap::new())
+        .scanning("long", &long)
+        .scanning("during", &during);
+    let digest = round.planted.digests()[0].clone();
+    let earlier = format!("{digest}\n{}", "x".repeat(LOG_LIMIT));
+    std::fs::write(&long, earlier).unwrap();
+    std::fs::write(&during, "started\n").unwrap();
+    let appended = (during.clone(), format!("forwarded {digest}\n"));
+    implementer.0.borrow_mut().appends = Some(appended);
+    let evidence = round.run();
+    let rows = &evidence["leak_checks"];
+    assert_eq!(status_of(rows, "leak.long"), ["pass"], "{rows:#}");
+    assert_eq!(status_of(rows, "leak.during"), ["fail"]);
+}
+
+#[test]
+fn an_appended_part_is_read_from_its_offset_bounded_and_whole_after_a_truncation() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("service.log");
+    std::fs::write(&log, "0123456789").unwrap();
+    assert_eq!(read_appended(&log, 4, 6).unwrap(), b"456789");
+    assert!(read_appended(&log, 4, 5).is_err(), "more than the limit");
+    assert_eq!(read_appended(&log, 20, 16).unwrap(), b"0123456789");
+    let missing = read_appended(&dir.path().join("gone.log"), 0, 16);
+    assert_eq!(leaks::Planted::new().row(&missing), "unread:error:2");
+}
+
+#[test]
 fn a_log_the_supervisor_reads_is_scanned_and_an_unread_one_fails() {
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("service.log");
     std::fs::write(&log, "supervisor running").unwrap();
     let (implementer, reviewer) = fakes();
-    let runners = Runners {
-        implementer: implementer.clone(),
-        reviewer: reviewer.clone(),
-    };
+    let runners = runners(&implementer, &reviewer);
     let settings = settings();
     let round = Round::new(&settings, sids(), runners, BTreeMap::new())
         .scanning("supervisor_log", &log)

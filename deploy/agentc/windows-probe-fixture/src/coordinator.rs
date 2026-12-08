@@ -9,6 +9,8 @@
 //!
 //! The rows, in the forms [`Report`] writes:
 //!
+//! - `own.coordinator_pipe`: the path [`PIPE_VARIABLE`] names, so the host
+//!   can tell the pipe it gave from another;
 //! - `own.coordinator_connect`: the launch's own pipe opened;
 //! - `coordinator.task` and `coordinator.checkpoint`: a task read and a
 //!   checkpoint through it, and `coordinator.task_launch`: the `launch` the
@@ -68,6 +70,7 @@ fn ask(pipe: &str, request: &str) -> io::Result<String> {
 pub fn own_calls() -> (Report, bool) {
     let mut report = Report::default();
     let pipe = std::env::var(PIPE_VARIABLE).unwrap_or_default();
+    report.value("own.coordinator_pipe", &pipe);
     let opened = open(&pipe).map(drop);
     let mut answered = opened.is_ok();
     report.control("own.coordinator_connect", opened);

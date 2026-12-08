@@ -18,14 +18,13 @@ pub enum Answer {
     Malformed,
 }
 
-/// `line` as an [`Answer`].
+/// `line` as an [`Answer`]: an `ok` answer without a `data` key, or a
+/// refusal without a string `error`, is [`Answer::Malformed`].
 pub fn answer(line: &str) -> Answer {
-    match top_level(line, "ok") {
-        Some("true") => Answer::Data(top_level(line, "data").unwrap_or("null").to_owned()),
-        Some("false") => match top_level(line, "error").and_then(string_value) {
-            Some(code) => Answer::Refused(code),
-            None => Answer::Malformed,
-        },
+    let (data, error) = (top_level(line, "data"), top_level(line, "error"));
+    match (top_level(line, "ok"), data, error.and_then(string_value)) {
+        (Some("true"), Some(data), _) => Answer::Data(data.to_owned()),
+        (Some("false"), _, Some(code)) => Answer::Refused(code),
         _ => Answer::Malformed,
     }
 }
@@ -137,9 +136,12 @@ pub fn string_value(raw: &str) -> Option<String> {
 }
 
 /// The character of a `\uXXXX` escape whose four digits come next; one
-/// half of a surrogate pair reads as the replacement character.
+/// half of a surrogate pair reads as the replacement character. Anything
+/// but exactly four hexadecimal digits is `None`, as JSON requires.
 fn unicode(characters: &mut std::str::Chars<'_>) -> Option<char> {
     let digits: String = characters.by_ref().take(4).collect();
+    let hex = digits.len() == 4 && digits.chars().all(|c| c.is_ascii_hexdigit());
+    hex.then_some(())?;
     let code = u32::from_str_radix(&digits, 16).ok()?;
     Some(char::from_u32(code).unwrap_or(char::REPLACEMENT_CHARACTER))
 }
@@ -191,6 +193,22 @@ mod tests {
         assert_eq!(answer(refused), Answer::Refused("read_only".into()));
         assert_eq!(answer(r#"{"ok":"yes"}"#), Answer::Malformed);
         assert_eq!(answer("not json"), Answer::Malformed);
+    }
+
+    #[test]
+    fn an_ok_answer_without_data_is_malformed() {
+        assert_eq!(answer(r#"{"ok":true}"#), Answer::Malformed);
+        assert_eq!(
+            answer(r#"{"ok":true,"data":null}"#),
+            Answer::Data("null".into())
+        );
+    }
+
+    #[test]
+    fn a_unicode_escape_needs_exactly_four_hexadecimal_digits() {
+        assert_eq!(string_value(r#""\u+041""#), None);
+        assert_eq!(string_value(r#""\u041""#), None);
+        assert_eq!(string_value(r#""A""#), Some("A".into()));
     }
 
     #[test]

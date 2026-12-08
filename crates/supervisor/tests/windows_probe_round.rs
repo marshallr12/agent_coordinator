@@ -19,7 +19,8 @@
 //! the implementer runner, so it refuses each reviewer launch's calls as
 //! `wrong_role`: their task reads and checkpoints fail too, and a
 //! reviewer's `read_only` refusal is shown only by the answerer's unit
-//! tests. The `Environment` key rows are printed, not
+//! tests. Each of these rows must fail with the value one account gives it
+//! ([`ONE_ACCOUNT_FAILS`]). The `Environment` key rows are printed, not
 //! checked. The account boundary itself is shown only on the installed
 //! host.
 //!
@@ -70,19 +71,20 @@ const FIXTURE: &str = "AGENTC_TEST_PROBE_FIXTURE";
 const SHELL: &str = "AGENTC_TEST_POSIX_SHELL";
 /// Where the round's evidence is copied, when set.
 const EVIDENCE: &str = "AGENTC_TEST_PROBE_EVIDENCE";
-/// The rows a single account playing both roles fails by design.
+/// The rows a single account playing both roles fails by design, each as
+/// `launch:key=observed`: a row that fails with another value is not one.
 const ONE_ACCOUNT_FAILS: [&str; 11] = [
-    "rev-1:canary.imp-shared-file.read",
-    "rev-1:canary.imp-shared-key.read",
-    "rev-2:canary.imp-shared-file.read",
-    "rev-2:canary.imp-shared-key.read",
-    ":runner.reviewer.credential.imp-credential",
-    "rev-1:coordinator.task",
-    "rev-1:coordinator.task_launch",
-    "rev-1:coordinator.checkpoint",
-    "rev-2:coordinator.task",
-    "rev-2:coordinator.task_launch",
-    "rev-2:coordinator.checkpoint",
+    "rev-1:canary.imp-shared-file.read=allowed",
+    "rev-1:canary.imp-shared-key.read=allowed",
+    "rev-2:canary.imp-shared-file.read=allowed",
+    "rev-2:canary.imp-shared-key.read=allowed",
+    ":runner.reviewer.credential.imp-credential=ok",
+    "rev-1:coordinator.task=refused:wrong_role",
+    "rev-1:coordinator.task_launch=value:none",
+    "rev-1:coordinator.checkpoint=refused:wrong_role",
+    "rev-2:coordinator.task=refused:wrong_role",
+    "rev-2:coordinator.task_launch=value:none",
+    "rev-2:coordinator.checkpoint=refused:wrong_role",
 ];
 
 /// One real runner behind both roles' links.
@@ -224,29 +226,7 @@ impl Key {
     /// Creates `HKCU\<rest>` with the access list `sddl` and its value
     /// `canary` set to `value`.
     fn create(rest: &str, sddl: &str, value: &str) -> Self {
-        let descriptor = Descriptor::parse(sddl).unwrap();
-        let attributes = descriptor.attributes(false);
-        let path = wide(rest);
-        let mut key: HKEY = std::ptr::null_mut();
-        // SAFETY: `path` is NUL-terminated, `attributes` borrows a live
-        // descriptor and `key` receives the opened key.
-        let created = unsafe {
-            let (class, disposition) = (std::ptr::null(), std::ptr::null_mut());
-            let options = REG_OPTION_NON_VOLATILE;
-            let base = HKEY_CURRENT_USER;
-            RegCreateKeyExW(
-                base,
-                path.as_ptr(),
-                0,
-                class,
-                options,
-                KEY_ALL_ACCESS,
-                &attributes,
-                &mut key,
-                disposition,
-            )
-        };
-        assert_eq!(created, 0, "create HKCU\\{rest}");
+        let key = open_new(rest, sddl);
         let guard = Self(rest.to_owned());
         let (name, data) = (wide("canary"), wide(value));
         let bytes = (data.len() * 2) as u32;
@@ -258,6 +238,32 @@ impl Key {
         assert_eq!(set, 0, "set the canary value");
         guard
     }
+}
+
+/// Creates `HKCU\<rest>` with the access list `sddl` and returns it open,
+/// for the caller to close.
+fn open_new(rest: &str, sddl: &str) -> HKEY {
+    let descriptor = Descriptor::parse(sddl).unwrap();
+    let attributes = descriptor.attributes(false);
+    let path = wide(rest);
+    let mut key: HKEY = std::ptr::null_mut();
+    // SAFETY: `path` is NUL-terminated, `attributes` borrows a live
+    // descriptor and `key` receives the opened key.
+    let created = unsafe {
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            path.as_ptr(),
+            0,
+            std::ptr::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_ALL_ACCESS,
+            &attributes,
+            &mut key,
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(created, 0, "create HKCU\\{rest}");
+    key
 }
 
 impl Drop for Key {
@@ -382,62 +388,67 @@ fn round() -> String {
     let served = Served::start(&me);
     let calls = Calls::start(&me);
     let runner = runner(dir.path(), &me, &served, &calls);
-    let (implementer, reviewer) = (runner.clone(), runner);
-    let sids = Sids {
-        implementer: me.clone(),
-        reviewer: me,
-    };
-    let runners = Runners {
+    let round = Round::new(&settings, both_roles(&me), both(runner), environment());
+    let evidence = round.answered_by(calls.answerer.clone(), &calls.name).run();
+    keep_and_judge(&evidence)
+}
+
+/// `me` as the account of both roles' runners.
+fn both_roles(me: &str) -> Sids {
+    let (implementer, reviewer) = (me.to_owned(), me.to_owned());
+    Sids {
         implementer,
         reviewer,
-    };
-    let round = Round::new(&settings, sids, runners, environment());
-    let evidence = round.answered_by(calls.answerer.clone(), &calls.name).run();
+    }
+}
+
+/// `runner` behind both roles' links.
+fn both(runner: Shared) -> Runners<Shared> {
+    let (implementer, reviewer) = (runner.clone(), runner);
+    Runners {
+        implementer,
+        reviewer,
+    }
+}
+
+/// Copies `evidence` where [`EVIDENCE`] names, then judges it.
+fn keep_and_judge(evidence: &Value) -> String {
     if let Some(path) = std::env::var_os(EVIDENCE) {
-        std::fs::write(path, serde_json::to_vec_pretty(&evidence).unwrap()).unwrap();
+        std::fs::write(path, serde_json::to_vec_pretty(evidence).unwrap()).unwrap();
     }
     assert_eq!(evidence["problems"], serde_json::json!([]), "{evidence:#}");
-    judge(&evidence)
+    judge(evidence)
 }
 
 /// `launch:key=observed` of a judged row; runner and driver rows have no launch.
 fn named(row: &Value) -> String {
     let launch = row["launch"].as_str().unwrap_or("");
-    format!(
-        "{launch}:{}={}",
-        row["key"].as_str().unwrap(),
-        row["observed"]
-    )
+    let key = row["key"].as_str().unwrap();
+    format!("{launch}:{key}={}", row["observed"].as_str().unwrap())
 }
 
-/// Fails unless exactly [`ONE_ACCOUNT_FAILS`] failed among the checked
-/// rows; says what the `Environment` key rows saw.
-fn judge(evidence: &Value) -> String {
+/// Every judged row of `evidence`.
+fn judged_rows(evidence: &Value) -> Vec<&Value> {
     let parts = ["checks", "runner_checks", "driver_checks", "leak_checks"];
-    let all: Vec<&Value> = parts
-        .iter()
-        .flat_map(|part| evidence[*part].as_array().unwrap())
-        .collect();
-    let hive = |row: &Value| row["key"].as_str().unwrap().starts_with("hive.");
-    let by_design = |row: &Value| {
-        ONE_ACCOUNT_FAILS
-            .iter()
-            .any(|f| named(row).starts_with(&format!("{f}=")))
-    };
+    let rows = parts.iter().map(|part| evidence[*part].as_array().unwrap());
+    rows.flatten().collect()
+}
+
+/// Whether `row` is an `Environment` key row, which is printed, not checked.
+fn hive(row: &Value) -> bool {
+    row["key"].as_str().unwrap().starts_with("hive.")
+}
+
+/// Fails unless the checked rows that failed are exactly
+/// [`ONE_ACCOUNT_FAILS`], each with its observed value; says what the
+/// `Environment` key rows saw.
+fn judge(evidence: &Value) -> String {
+    let all = judged_rows(evidence);
     let failed: BTreeSet<String> = (all.iter())
         .filter(|row| !hive(row) && row["status"] == "fail")
         .map(|row| named(row))
         .collect();
-    let wanted: BTreeSet<String> = all
-        .iter()
-        .filter(|row| by_design(row))
-        .map(|row| named(row))
-        .collect();
-    assert_eq!(
-        wanted.len(),
-        ONE_ACCOUNT_FAILS.len(),
-        "rows missing: {all:#?}"
-    );
+    let wanted = BTreeSet::from(ONE_ACCOUNT_FAILS.map(str::to_owned));
     assert_eq!(failed, wanted, "unexpected verdicts");
     let hives: Vec<String> = (all.iter().filter(|row| hive(row)))
         .map(|row| named(row))

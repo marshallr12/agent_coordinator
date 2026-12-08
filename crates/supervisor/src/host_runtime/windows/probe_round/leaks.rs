@@ -7,15 +7,19 @@
 //! refuses a start whose environment holds one. Once the round has ended,
 //! its evidence and the service logs it can read are scanned for each
 //! planted text and each digest ([`Planted::row`]); a row that is not
-//! `clean` fails the round. Neither the texts nor the digests are ever
-//! written to the evidence.
+//! `clean` fails the round. Each planted text and digest the evidence
+//! holds, such as one a launch printed to its output, is then replaced by
+//! [`REDACTED`] ([`Planted::redact`]) before the evidence is written.
 use super::super::broker::credential_digest;
 use crate::service::probe::expect::Check;
+use serde_json::Value;
 
 /// What a source the scan finds nothing in is recorded as.
 pub const CLEAN: &str = "clean";
 /// What a source holding a planted text or digest is recorded as.
 pub const FOUND: &str = "found";
+/// What each planted text or digest in the evidence is replaced by.
+pub const REDACTED: &str = "<planted>";
 
 /// The round's made-up credentials. It has no `Debug`, so they are never
 /// printed.
@@ -40,15 +44,41 @@ impl Planted {
         digests
     }
 
+    /// Every planted credential and digest, in ASCII lower case.
+    fn needles(&self) -> Vec<String> {
+        let digests = self.digests();
+        let needles = self.tokens.iter().chain(&digests);
+        needles.map(|n| n.to_ascii_lowercase()).collect()
+    }
+
     /// Whether `bytes` hold a planted credential or its digest, compared
     /// without regard to ASCII case.
     fn found_in(&self, bytes: &[u8]) -> bool {
         let text = String::from_utf8_lossy(bytes).to_ascii_lowercase();
-        let digests = self.digests();
-        let needles = self.tokens.iter().chain(&digests);
-        needles
-            .map(|n| n.to_ascii_lowercase())
-            .any(|n| text.contains(&n))
+        self.needles().iter().any(|n| text.contains(n.as_str()))
+    }
+
+    /// Replaces each planted credential and digest in every string and
+    /// object key of `value` by [`REDACTED`], without regard to ASCII case.
+    pub fn redact(&self, value: &mut Value) {
+        match value {
+            Value::String(text) => *text = self.redacted(text),
+            Value::Array(items) => items.iter_mut().for_each(|item| self.redact(item)),
+            Value::Object(map) => {
+                for (key, mut item) in std::mem::take(map) {
+                    self.redact(&mut item);
+                    map.insert(self.redacted(&key), item);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// `text` with each planted credential and digest replaced.
+    fn redacted(&self, text: &str) -> String {
+        let needles = self.needles();
+        let replace = |text: String, needle: &String| replace_ascii_case(&text, needle);
+        needles.iter().fold(text.to_owned(), replace)
     }
 
     /// The row of one scanned source: [`CLEAN`], [`FOUND`], or [`unread`]
@@ -60,6 +90,20 @@ impl Planted {
             Err(error) => unread(error),
         }
     }
+}
+
+/// `text` with each occurrence of the lower-case ASCII `needle`, in any
+/// ASCII case, replaced by [`REDACTED`]. Lowering ASCII letters keeps every
+/// byte offset, so a match in the lowered text is one in `text`.
+fn replace_ascii_case(text: &str, needle: &str) -> String {
+    let lower = text.to_ascii_lowercase();
+    let (mut kept, mut at) = (String::new(), 0);
+    while let Some(found) = lower[at..].find(needle) {
+        kept.push_str(&text[at..at + found]);
+        kept.push_str(REDACTED);
+        at += found + needle.len();
+    }
+    kept + &text[at..]
 }
 
 /// The row of a source that could not be read: `unread:error:CODE` when
@@ -95,6 +139,27 @@ mod tests {
         assert_eq!(row(format!("log line {token} end")), FOUND);
         assert_eq!(row(format!("\"{}\"", digest.to_uppercase())), FOUND);
         assert_eq!(row("agentc-probe-planted-reviewer-other".into()), CLEAN);
+    }
+
+    #[test]
+    fn every_planted_text_and_digest_is_redacted_in_any_case_in_strings_and_keys() {
+        let planted = Planted::new();
+        let (token, digest) = (planted.tokens[0].clone(), planted.digests()[1].clone());
+        let upper = digest.to_uppercase();
+        let mut value = serde_json::json!({
+            "output": format!("é {token} and {upper}."),
+            "rows": [{ format!("k{digest}"): "x" }],
+            "count": 3,
+        });
+        planted.redact(&mut value);
+        let wanted = serde_json::json!({
+            "output": "é <planted> and <planted>.",
+            "rows": [{ "k<planted>": "x" }],
+            "count": 3,
+        });
+        assert_eq!(value, wanted);
+        let text = serde_json::to_vec(&value).unwrap();
+        assert_eq!(planted.row(&Ok(text)), CLEAN);
     }
 
     #[test]

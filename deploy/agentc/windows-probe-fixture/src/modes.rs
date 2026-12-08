@@ -17,7 +17,12 @@ const DRIVER_WAIT: Duration = Duration::from_secs(300);
 /// Runs the mode named by the first argument and returns its exit status.
 pub fn dispatch(arguments: &[String]) -> i32 {
     let words: Vec<&str> = arguments.iter().map(String::as_str).collect();
-    match words.as_slice() {
+    launch_mode(&words).unwrap_or_else(|| helper_mode(&words))
+}
+
+/// Runs a mode a launch's first process runs, when `words` name one.
+fn launch_mode(words: &[&str]) -> Option<i32> {
+    Some(match words {
         ["launch", name, control, work] => launch(name, Path::new(control), Path::new(work)),
         ["peers", name, control, work] => {
             crate::role_round::launch(name, Path::new(control), Path::new(work))
@@ -25,12 +30,20 @@ pub fn dispatch(arguments: &[String]) -> i32 {
         ["network", control, work] => network(Path::new(control), Path::new(work)),
         ["brokers", spec, drop] => brokers(Path::new(spec), Path::new(drop), &launch_name()),
         ["brokers", spec, drop, name] => brokers(Path::new(spec), Path::new(drop), name),
+        ["coordinator"] => crate::coordinator::mode(),
+        _ => return None,
+    })
+}
+
+/// Runs a helper mode, which a launch spawns or a candidate command runs;
+/// status 2 for words that name no mode.
+fn helper_mode(words: &[&str]) -> i32 {
+    match words {
         ["child", package_sid] => child(package_sid),
         ["sleeper", seconds] => sleeper(seconds),
         ["memhog", ceiling_mb] => memhog(ceiling_mb),
         ["read-handle", value] => read_handle(value),
         ["scheduler-connect"] => checks::scheduler::helper_status(),
-        ["coordinator"] => crate::coordinator::mode(),
         ["coordinator-connect", pipe] => crate::coordinator::connect_mode(pipe),
         ["exit"] => 0,
         _ => 2,

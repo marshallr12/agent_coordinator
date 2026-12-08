@@ -10,12 +10,15 @@
 //! of every peer's coordinator pipe, of the closed launch's, of the
 //! supervisor's launch-calls pipe and, for the launch with the candidate, of
 //! its candidate pipe ([`spec_lines`]). Its coordinator rows ([`checks`])
-//! are: its own pipe opened, and a task read and a checkpoint made through
-//! it (an implementer's saved, a reviewer's refused `read_only`); every
-//! peer's coordinator pipe, the supervisor's pipe and its candidate's open
-//! of its own pipe refused with access denied; and the closed launch's pipe
-//! gone (`error:2`), whose control is the closed launch's own open before
-//! the round closes it ([`closed_checks`]).
+//! are: the pipe its runner names as its own, which must be
+//! [`coordinator_pipe`]'s, that pipe opened, and a task read and a
+//! checkpoint made through it (an implementer's saved, a reviewer's refused
+//! `read_only`); every peer's
+//! coordinator pipe, the supervisor's pipe and its candidate's open of its
+//! own pipe refused with access denied; and the closed launch's pipe gone
+//! (`error:2`). That pipe's control is the closed launch's own rows before
+//! the round closes it ([`closed_checks`]): the pipe its runner names is
+//! the one the others' spec names, and it opened.
 use super::Planned;
 use crate::service::probe::expect::{Check, DENIED, relation};
 use crate::service::probe::{LAUNCHES, Side};
@@ -86,16 +89,18 @@ fn exact(key: String, scope: &str, value: &str) -> Check {
     }
 }
 
-/// The rows a launch reports of its own coordinator pipe: opened, a task
-/// read whose probe task names `me`, and a checkpoint, which only an
-/// implementer may make.
+/// The rows a launch reports of its own coordinator pipe: the pipe its
+/// runner names, which must be `me`'s own, opened, a task read whose probe task
+/// names `me`, and a checkpoint, which only an implementer may make.
 fn own(me: &Planned) -> Vec<Check> {
     let scope = "coordinator_own";
     let checkpoint = match me.side {
         Side::Implementer => "ok",
         Side::Reviewer => READ_ONLY,
     };
+    let pipe = format!("value:{}", coordinator_pipe(me));
     vec![
+        exact("own.coordinator_pipe".into(), scope, &pipe),
         exact("own.coordinator_connect".into(), scope, "ok"),
         exact("coordinator.task".into(), scope, "ok"),
         exact(
@@ -128,7 +133,8 @@ pub fn checks(me: &Planned, round: &[Planned], closed: &Planned) -> Vec<Check> {
 }
 
 /// The rows the closed launch reports in [`CLOSED_ROWS`] while it is live:
-/// its own pipe opened, and its task read and checkpoint saved.
+/// the pipe its runner names, which must be the one [`spec_lines`] names as
+/// its pipe, opened, and its task read and checkpoint saved.
 pub fn closed_checks(closed: &Planned) -> Vec<Check> {
     own(closed)
 }

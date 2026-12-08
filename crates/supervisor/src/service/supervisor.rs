@@ -69,7 +69,8 @@ pub struct SupervisorSettings {
     pub publication_broker_sid: String,
     /// The pipe on which the supervisor answers forwarded launch
     /// coordinator calls ([`launch_calls`]), below `\\.\pipe\`. It is
-    /// served while a coordinator is enabled, to `runner_sid` and
+    /// served while a coordinator is enabled, and during the role probe's
+    /// round with the probe's answerer, to `runner_sid` and
     /// `reviewer_runner_sid` only.
     pub launch_calls_pipe: String,
     /// The acceptance stand-in; off by default.

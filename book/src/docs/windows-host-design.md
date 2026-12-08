@@ -2071,7 +2071,8 @@ five services), and the owner-attended egress and publication tests that
 need the installed brokers. The installed rounds above ran `install`,
 `status` and `uninstall` on the host; no installed `update` was run.
 `windows_probe_round` runs a round only when `AGENTC_TEST_PROBE_FIXTURE`
-names a built fixture; its runs are the development rounds above.
+names a built fixture and `AGENTC_TEST_POSIX_SHELL` the pinned busybox-w32;
+its runs are the development rounds above.
 
 **Evidence.** The kit and both installed rounds' evidence are coordinator
 artifact `36568acd-6690-4ab6-a971-2bbb46ef7b7f`, pinned, one zip of
@@ -2183,7 +2184,15 @@ coordinator client and the CLI processes it starts, as in step 8a.
   candidate that carries either token, though no launch is given one.
 - *Leaks.* The runner refuses a `start` whose environment names a
   coordinator token variable or holds a known credential. The probe round
-  scans what it writes for the credentials' digests.
+  makes up a credential per role and gives their digests to every launch
+  as the known ones. It then scans its evidence, what the supervisor's own
+  `service.log` gained during the round and each runner's whole
+  `service.log` for each made-up credential and digest; any it finds fails
+  the round and is replaced by `<planted>` in the evidence it writes. The
+  runner's `read` starts at a file's first byte and refuses a file longer
+  than the limit it is given, and the round gives each runner log a 4 MiB
+  limit, so a runner log longer than that is recorded unread and fails the
+  round.
 - *Known limit: a lost write.* When a write's response may be lost (exit 7:
   a transport failure, 429, 3xx or 5xx), the CLI keeps the write pending in
   that session and refuses any other write there until `retry` completes
@@ -2209,17 +2218,27 @@ as the round reports them; none has been run on the installed host.
 
 | Row | Shown by |
 |---|---|
-| The harness uses its role's operations | Implementer: a coordinator-mode installed run whose fixture reads its task and checkpoints through its pipe. Reviewer: the installed probe round, whose supervisor answers without a coordinator. The round's rows, for both roles: `own.coordinator_connect` `ok`, `coordinator.task` `ok`, `coordinator.task_launch` the launch's own id, and `coordinator.checkpoint` `ok` for an implementer launch, `refused:read_only` for a reviewer launch. A reviewer read against the service is left for step 8d. |
+| The harness uses its role's operations | Implementer: a coordinator-mode installed run whose fixture reads its task and checkpoints through its pipe. Reviewer: the installed probe round, whose supervisor answers without a coordinator. The round's rows, for both roles: `own.coordinator_pipe` the launch's own pipe, `own.coordinator_connect` `ok`, `coordinator.task` `ok`, `coordinator.task_launch` the launch's own id, and `coordinator.checkpoint` `ok` for an implementer launch, `refused:read_only` for a reviewer launch. A reviewer read against the service is left for step 8d. |
 | The same launch's candidate is refused | Reviewer launches only: in the installed probe round, `rev-1`'s candidate opening its reviewer's pipe gets error 5 (`candidate.coordinator_connect` `error:5`, with `candidate.ran` `ok`; the candidate's shell is the pinned busybox-w32, `sh.exe` beside the fixture program) |
 | Another launch of the same role is refused | The probe round, both roles (a second reviewer launch, `rev-2`, is added): `peer.NAME.coordinator_connect` `error:5` |
 | The other role's launch is refused | The probe round: `peer.NAME.coordinator_connect` `error:5`; each launch's open of the supervisor's own pipe, `supervisor.launch_calls_connect`, `error:5` |
-| A closed launch is refused | The probe round: `impl-closed` runs the fixture's `coordinator` mode and is closed before the others are made; its pipe is then gone (`closed.impl-closed.coordinator_connect` `error:2`), with its own earlier `own.coordinator_connect` `ok` as the control. The coordinator run: the closed session's proof is refused. |
+| A closed launch is refused | The probe round: `impl-closed` runs the fixture's `coordinator` mode and is closed before the others are made; its pipe is then gone (`closed.impl-closed.coordinator_connect` `error:2`), with its own earlier rows as the control: `own.coordinator_pipe`, the path the runner gave it, is the one the others' spec names, and `own.coordinator_connect` is `ok`. The coordinator run: the closed session's proof is refused. |
 
-**Status.** Decided, not built. This step closes only the coordinator half
-of the step 7d row for `check_claude_token`, `check_candidate_token` and
-reviewer isolation. Whether a candidate reaches the provider credential its
-harness holds is step 8d's half, so the row and the parent's criterion 4
-stay *In part* after this step.
+**Status.** Built and tested natively in this task's branch; no installed
+run has been made. Built: `windows-host install`, `status` and `uninstall`
+manage the optional reviewer credential; the CLI's `session close`; the
+supervisor's launch-calls pipe and its judge of each forwarded call, made
+with the role's credential; the runner's coordinator pipe per launch and
+its refusal of a `start` that carries a coordinator credential; the probe
+round's coordinator rows and the fixture's `coordinator` mode. The
+development round (`windows_probe_round`) passes on one account playing
+both roles, each row that one account fails by design failing with the
+value it gives. None of criterion 2's rows above is shown until the
+installed runs, so the step 7d row for `check_claude_token`,
+`check_candidate_token` and reviewer isolation, and the parent's criterion
+4, stay *In part*. This step closes only the coordinator half of that row;
+whether a candidate reaches the provider credential its harness holds is
+step 8d's half, so both stay *In part* after this step too.
 
 ## Local broker contracts
 

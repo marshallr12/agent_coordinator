@@ -31,10 +31,7 @@ const EGRESS_PIPE_VARIABLE: &str = "AGENTC_EGRESS_PIPE";
 pub fn launch(name: &str, control: &Path, work: &Path) -> i32 {
     let resources = Resources::create(name, work);
     let (calls, _) = coordinator::own_calls();
-    let Ok(ready) = ready_text() else {
-        return 3;
-    };
-    if write_whole(work, "ready", &ready).is_err() {
+    if announce(work).is_err() {
         return 3;
     }
     if !appeared(&control.join("spec.txt")) {
@@ -48,6 +45,11 @@ pub fn launch(name: &str, control: &Path, work: &Path) -> i32 {
     }
     appeared(&control.join("stop"));
     0
+}
+
+/// Writes `ready` ([`ready_text`]) whole in `work`.
+fn announce(work: &Path) -> std::io::Result<()> {
+    write_whole(work, "ready", &ready_text()?)
 }
 
 /// What the supervisor needs to aim the peers at this launch: its process,
