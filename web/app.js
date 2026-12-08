@@ -444,7 +444,7 @@
     const actorName = state.actor?.name || state.actor?.id || 'Operator';
     setText($('account-button'), actorName);
     const admin = state.actor?.role === 'admin';
-    show($('admin-nav'), admin);
+    show($('admin-nav'), admin); syncScheduleButton();
     show($('loading-view'), false); show($('login-view'), false); show($('dashboard-view'), true);
   }
 
@@ -1078,7 +1078,7 @@
   }
 
   function renderTasks() {
-    renderBlockers();
+    renderBlockers(); syncScheduleButton();
     const target = $('tasks-list');
     const tasks = state.tasks;
     const pageCount = state.taskView === 'completed' ? Math.ceil(searchedCompletedTasks().length / state.taskPageSize) : state.taskPages.length;
@@ -4193,6 +4193,117 @@
       startMutation(action==='delete'?path:`${path}/${action}`,{expected_revision:task.revision,reason:values.get('reason')},`task ${action}`,callback,action==='delete'?'DELETE':'POST',null,{projectId,taskId});
     });
   }
+  // The value of a datetime-local input for an instant, in this browser's local time ('' for none).
+  function localInputTime(iso) { if (!iso) return ''; const date = new Date(iso), pad = (n) => String(n).padStart(2, '0'); return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`; }
+  // ---- Schedule openings ---------------------------------------------------------------------------
+  // Sets, moves or clears the scheduled opening of several planned tasks in one dialog. It reuses the task edit
+  // PATCH, which replaces the whole definition and its prerequisites, so each task is read first and written back
+  // unchanged apart from not_before. Tasks are handled one at a time, because a mutation occupies the single slot.
+  const schedulableTasks = () => sortTasks(state.queueTasks.filter((task) => task.lifecycle === 'planned' && !task.current_attempt_id && !task.activity_kind && !task.archived_at));
+  function syncScheduleButton() {
+    show($('schedule-openings-button'), state.actor?.kind === 'human' && state.taskView !== 'completed' && state.queueTasks.some((task) => task.lifecycle === 'planned' && !task.current_attempt_id && !task.activity_kind && !task.archived_at));
+  }
+  // Runs one PATCH through startMutation and resolves when it succeeds ({ ok }), fails ({ error }) or cannot start.
+  // A retained uncertain request that is retried later and succeeds reloads the queue, as the batch has ended by then.
+  function scheduleMutation(projectId, taskId, body) {
+    return new Promise((resolve) => {
+      let settled = false;
+      const started = startMutation(`${projectPath(projectId)}/tasks/${encodeURIComponent(taskId)}`, body, 'task schedule',
+        async () => { if (settled) await loadTasks(); else { settled = true; resolve({ ok: true }); } },
+        'PATCH', (error) => { if (!settled) { settled = true; resolve({ error }); } }, { projectId, taskId });
+      if (!started && !settled) { settled = true; resolve({ blocked: true }); }
+    });
+  }
+  async function runScheduleBatch(projectId, entries, report) {
+    let stopped = '';
+    for (const entry of entries) {
+      const { task, target } = entry;
+      if (stopped) { report(entry, 'Not attempted', stopped); continue; }
+      let detail;
+      try { detail = (await request(`${projectPath(projectId)}/tasks/${encodeURIComponent(task.id)}`)).data; }
+      catch (error) {
+        if (error.status === 0 || error.status === 401) { stopped = 'An earlier request could not complete.'; report(entry, 'Not attempted', errorMessage(error)); }
+        else report(entry, 'Refused', errorMessage(error));
+        continue;
+      }
+      if (detail.revision !== task.revision || detail.lifecycle !== 'planned' || detail.current_attempt_id || detail.activity_kind || detail.archived_at) { report(entry, 'Skipped', 'Changed since listed. Reopen this dialog to see the latest task.'); continue; }
+      const body = {
+        expected_revision: detail.revision, kind: detail.kind, title: detail.title, description: detail.description ?? '', acceptance_criteria: detail.acceptance_criteria || [],
+        priority: detail.priority, depends_on: (detail.depends_on || []).map((item) => typeof item === 'string' ? item : item.prerequisite_id || item.id), planned: true, not_before: target,
+      };
+      const result = await scheduleMutation(projectId, task.id, body);
+      if (result.ok) report(entry, target ? 'Scheduled' : 'Cleared', target ? formatInstant(target) : 'No opening time is set.');
+      else if (result.blocked) { stopped = 'Another change is still pending in this browser.'; report(entry, 'Not attempted', 'Another change is still pending in this browser.'); }
+      else if (result.error.uncertain || result.error.status === 401) { stopped = 'An earlier request has an uncertain result.'; report(entry, 'Uncertain', `${errorMessage(result.error)} The request is kept; use Retry request in the page alert.`); }
+      else report(entry, 'Refused', errorMessage(result.error));
+    }
+    return stopped;
+  }
+  function scheduleOpenings() {
+    const projectId = state.projectId, listed = schedulableTasks();
+    if (!projectId || !listed.length) return;
+    const view = workflowDialog('Schedule openings', 'Set, move or clear the automatic opening of several planned tasks. Only checked rows change; each task is read again first and skipped if it changed since this list. Times use your browser’s local time zone, and the service opens a task when its time passes.');
+    view.dialog.classList.add('schedule-dialog');
+    const rows = [], problem = el('p', 'inline-alert error'), results = el('ul', 'schedule-results'); problem.setAttribute('role', 'alert'); problem.hidden = true; results.setAttribute('aria-live', 'polite'); results.hidden = true;
+    const labelled = (parent, text_, control, id) => { const field = el('div', 'schedule-field'), label = el('label', '', text_); control.id = id; label.htmlFor = id; add(field, label); add(field, control); add(parent, field); return control; };
+    // Pattern: first opening and spacing, filled into the checked rows in the order listed.
+    const pattern = el('fieldset', 'schedule-pattern'); add(pattern, el('legend', '', 'Pattern for checked rows'));
+    const first = el('input'); first.type = 'datetime-local'; labelled(pattern, 'First opening', first, 'schedule-first');
+    const spacing = el('input'); spacing.type = 'number'; spacing.min = '1'; spacing.step = '1'; spacing.value = '2'; labelled(pattern, 'Spacing', spacing, 'schedule-spacing');
+    const unit = el('select'); [['60', 'Minutes'], ['3600', 'Hours']].forEach(([value, caption]) => { const option = el('option', '', caption); option.value = value; add(unit, option); }); unit.value = '3600'; labelled(pattern, 'Spacing unit', unit, 'schedule-unit');
+    const patternActions = el('div', 'schedule-pattern-actions'); add(pattern, patternActions);
+    const fill = el('button', 'button subtle', 'Fill checked rows'); fill.type = 'button'; add(patternActions, fill);
+    const clearChecked = el('button', 'button subtle', 'Clear checked rows'); clearChecked.type = 'button'; add(patternActions, clearChecked);
+    add(view.form, pattern);
+    const all = el('input'); all.type = 'checkbox'; all.id = 'schedule-all'; const allLabel = el('label', 'schedule-all', 'Select all planned tasks'); allLabel.htmlFor = all.id; allLabel.prepend(all); add(view.form, allLabel);
+    const list = el('fieldset', 'schedule-rows'); add(list, el('legend', '', `Planned tasks (${listed.length}) in the queue's current order`));
+    listed.forEach((task, index) => {
+      const row = el('div', 'schedule-row'), pick = el('input'); pick.type = 'checkbox'; pick.id = `schedule-pick-${index}`;
+      const pickLabel = el('label', 'schedule-pick', text(task.title || task.id)); pickLabel.htmlFor = pick.id; pickLabel.prepend(pick);
+      const current = el('span', 'muted schedule-current', task.not_before ? `Opens ${formatInstant(task.not_before)}` : 'No opening time');
+      const when = el('input'); when.type = 'datetime-local'; when.value = localInputTime(task.not_before);
+      const whenLabel = el('label', 'schedule-when', 'New opening'); when.id = `schedule-when-${index}`; whenLabel.htmlFor = when.id;
+      const clearOne = el('button', 'button subtle', 'Clear'); clearOne.type = 'button'; clearOne.setAttribute('aria-label', `Clear the opening time of ${text(task.title || task.id)}`); clearOne.addEventListener('click', () => { when.value = ''; });
+      when.setAttribute('aria-describedby', `schedule-current-${index}`); current.id = `schedule-current-${index}`;
+      [pickLabel, current, whenLabel, when, clearOne].forEach((node) => add(row, node)); add(list, row); rows.push({ task, pick, when, row });
+    });
+    add(view.form, list);
+    all.addEventListener('change', () => rows.forEach((row) => { row.pick.checked = all.checked; }));
+    const complain = (message) => { setText(problem, message); problem.hidden = !message; };
+    fill.addEventListener('click', () => {
+      complain('');
+      const start = new Date(first.value), step = Number(spacing.value) * Number(unit.value) * 1000, checked = rows.filter((row) => row.pick.checked);
+      if (!first.value || Number.isNaN(start.getTime())) { complain('Enter the first opening time.'); first.focus(); return; }
+      if (!(step > 0) || !Number.isFinite(step)) { complain('Enter a spacing of at least one minute.'); spacing.focus(); return; }
+      if (!checked.length) { complain('Check the tasks to fill first.'); return; }
+      checked.forEach((row, index) => { row.when.value = localInputTime(new Date(start.getTime() + index * step).toISOString()); });
+    });
+    clearChecked.addEventListener('click', () => { complain(''); rows.filter((row) => row.pick.checked).forEach((row) => { row.when.value = ''; }); });
+    add(view.form, problem); add(view.form, results);
+    let running = false;
+    view.dialog.addEventListener('cancel', (event) => { if (running) event.preventDefault(); });
+    view.finish('Save openings', async (values, dialog) => {
+      complain('');
+      const chosen = rows.filter((row) => row.pick.checked), now = Date.now(), entries = [], unchanged = [];
+      for (const row of chosen) {
+        const value = row.when.value, label = text(row.task.title || row.task.id);
+        if (value === localInputTime(row.task.not_before)) { unchanged.push(row); continue; }
+        if (value && (Number.isNaN(new Date(value).getTime()) || new Date(value).getTime() <= now)) { complain(`“${label}” must open in the future. Nothing was changed.`); row.when.focus(); return; }
+        entries.push({ task: row.task, target: value ? new Date(value).toISOString() : null, label });
+      }
+      if (!entries.length) { complain(chosen.length ? 'Every checked task already has that opening time. Nothing was changed.' : 'Check at least one task.'); return; }
+      running = true; list.disabled = true; pattern.disabled = true; all.disabled = true;
+      const buttons = dialog.querySelectorAll('.dialog-actions button'); buttons.forEach((button) => { button.disabled = true; });
+      clear(results); results.hidden = false;
+      const items = new Map(entries.map((entry) => { const item = add(results, el('li', 'schedule-result', `${entry.label} — Waiting`)); return [entry, item]; }));
+      const report = (entry, outcome, message) => { const item = items.get(entry); item.className = `schedule-result ${outcome.toLowerCase().replace(/ /g, '-')}`; setText(item, `${entry.label} — ${outcome}${message ? `: ${message}` : ''}`); };
+      const stopped = await runScheduleBatch(projectId, entries, report);
+      running = false;
+      if (stopped) { setText(problem, 'The batch stopped. Tasks marked Not attempted were left unchanged.'); problem.hidden = false; }
+      buttons[1].hidden = true; buttons[0].disabled = false; setText(buttons[0], 'Close'); buttons[0].focus();
+      if (projectId === state.projectId) await loadTasks();
+    });
+  }
   function editTask(task, data) {
     const projectId = state.projectId, taskId = task.id;
     const view = workflowDialog('Edit task', 'Only unowned work can be edited. Admitting planned work makes it eligible when its dependencies and other requirements are satisfied.');
@@ -4205,7 +4316,7 @@
     const priority = view.field('priority','Priority (0 highest, 3 lowest)',task.priority,'input'); priority.type = 'number'; priority.min = '0'; priority.max = '3';
     selectField(view,'planned','Admission',task.lifecycle === 'planned',[['true','Keep planned'],['false','Admit to ready queue']]);
     // A planned task may open itself at a time. Your browser's local time zone applies; leave it empty for none.
-    const localTime = (iso) => { if (!iso) return ''; const date = new Date(iso), pad = (n) => String(n).padStart(2, '0'); return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`; };
+    const localTime = localInputTime;
     const notBefore = view.field('not_before','Open automatically at (not before) — optional, local time',localTime(task.not_before),'input'); notBefore.type = 'datetime-local'; notBefore.required = false;
     view.form.appendChild(el('p', 'help-text', 'While the task is kept planned, the service opens it at this time without anyone admitting it, as a human admission would. Only a human may set it on a task a human or the service created. A task from an agent still counts against the weekly agent-task budget when it opens. Clear the field to leave the task planned.'));
     view.finish('Save task', (values, dialog) => {
@@ -4712,7 +4823,7 @@
   $('export-evidence-packet').addEventListener('click', exportEvidencePacket);
   $('upload-task-attachments').addEventListener('click', uploadTaskAttachments);
   $('retry-task-attachments').addEventListener('click', retryTaskAttachments);
-  $('objective-list-button').addEventListener('click',objectives);
+  $('objective-list-button').addEventListener('click',objectives); $('schedule-openings-button').addEventListener('click',scheduleOpenings);
 
   async function loadOperators(append = false, cursor = null) {
     if (state.actor?.role !== 'admin') return;

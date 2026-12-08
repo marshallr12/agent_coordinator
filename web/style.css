@@ -594,3 +594,25 @@ time[datetime]:focus-visible::after { content: attr(datetime); position: absolut
 .drain-category p { margin: 2px 0 0; font-size: 13px; }
 .drain-rows { list-style: none; margin: 6px 0 0; padding: 0; display: grid; gap: 6px; }
 .drain-row { padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; font-size: 13px; overflow-wrap: anywhere; }
+
+.schedule-dialog { width: min(100% - 32px, 720px); max-height: calc(100vh - 32px); }
+.schedule-dialog form { max-height: calc(100vh - 32px); overflow: auto; }
+.schedule-pattern, .schedule-rows { margin: 12px 0; padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; min-width: 0; }
+.schedule-pattern { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px 12px; align-items: end; }
+.schedule-field { min-width: 0; }
+.schedule-field label { margin-top: 0; }
+.schedule-pattern-actions { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 9px; margin-top: 8px; }
+.schedule-pattern legend, .schedule-rows legend { padding: 0 6px; font-weight: 600; }
+.schedule-row { display: grid; grid-template-columns: minmax(0, 1fr) 160px; gap: 4px 12px; align-items: center; padding: 10px 0; border-top: 1px solid var(--line); }
+.schedule-row:first-of-type { border-top: 0; }
+.schedule-pick { display: flex; gap: 8px; align-items: center; margin: 0; overflow-wrap: anywhere; }
+.schedule-pick input, .schedule-all input { width: auto; margin: 0; }
+.schedule-all { display: flex; gap: 8px; align-items: center; margin: 4px 0; }
+.schedule-current { justify-self: end; font-size: 13px; }
+.schedule-when { grid-column: 1; margin: 0; font-size: 13px; }
+.schedule-row input[type="datetime-local"] { grid-column: 1; min-width: 0; max-width: 100%; }
+.schedule-row .button { grid-column: 2; grid-row: 3; width: 100%; }
+.schedule-results { margin: 12px 0 0; padding: 0; list-style: none; }
+.schedule-result { padding: 6px 0; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
+.schedule-result.refused, .schedule-result.uncertain { color: var(--red); }
+@media (max-width: 620px) { .schedule-dialog form { padding: 16px; } .schedule-pattern { grid-template-columns: 1fr; } .schedule-row { grid-template-columns: 1fr; } .schedule-current, .schedule-row .button { grid-column: 1; grid-row: auto; justify-self: start; } .schedule-dialog .dialog-actions .button { flex: 1 1 auto; } .schedule-row .button { width: auto; } .schedule-pattern-actions .button { flex: 1 1 auto; } }

@@ -667,7 +667,13 @@ defined by [PLAN.md](../PLAN.md); this document records current behavior.
   the service opens the task itself (task revision and `task.opened_by_schedule` event, the
   scheduler as actor, `opened_at` the opening time), before any authenticated request, at
   startup and every minute; the weekly agent-task budget still holds an agent-origin task
-  (`task.schedule_held`, retried the next ISO week). See the API contract.
+  (`task.schedule_held`, retried the next ISO week). See the API contract. A human can also use
+  the Task queue's *Schedule openings…* dialog to set, move or clear the openings of several
+  planned tasks at once, by hand or from a first time plus spacing. It adds no endpoint: for each
+  checked task, one at a time, it reads the task, skips it if its revision or ownership changed
+  since the list, and otherwise sends the usual edit `PATCH` with the task's own definition and
+  prerequisites unchanged. A refusal is shown for that task only; an uncertain result stops the
+  batch and leaves the rest not attempted. `scripts/test_bulk_schedule.mjs` covers it.
 - Deploy drain status: `GET /api/v1/admin/drain-status` (human administrators only) and the
   administration page's *Deploy drain* card show what `scripts/drain_check.py` would refuse on,
   with project, holder and age per row, from one read snapshot; `recovery_required` rows are
