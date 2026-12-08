@@ -71,6 +71,7 @@ pub mod sys;
 pub mod text;
 pub mod token;
 pub mod token_inventory;
+pub mod wfp;
 
 use super::{HostRuntime, LaunchIdentity, Observation, Recovery, Removed, StartIntent};
 use crate::run_loop::Launch;
