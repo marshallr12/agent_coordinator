@@ -1465,6 +1465,21 @@ or an agent-only decision; 409 `generation_conflict`, `decision_expired`,
 `reconfirmable`: true exactly when the route would accept the call from a human with a
 correct body. See `knowledge-contract.md`.
 
+### Closing a job whose reporter is gone
+
+`POST /api/v1/projects/{project_id}/jobs/{job_id}/close` with `{reason, evidence}`
+(at most 8,192 and 32,768 characters, both required; `Idempotency-Key` required) lets
+a human reconcile one registered, running or unknown job whose reporter can no longer
+report. An agent caller is refused with the `job_close` human gate; an unknown job is
+404; a terminal or already reconciled job is 409 `job_not_live`; and a job with
+`reporter.active` true is 409 `job_reporter_active`. Every job view carries
+`reporter.active`: true while the reporter can authenticate and the job's last
+observation (or, when unobserved, its registration) is at most 90 seconds old. The
+close reconciles that job only, ends its reporter's authority, records a `job.closed`
+event with the reason and returns the job; sibling jobs and the reservation are
+unchanged. A retry with the same key and body replays the receipt. It is allowed
+during restore and clock reconciliation.
+
 ### Resource reservation trail
 
 `GET /api/v1/resources/{resource_id}/reservations` (any authenticated actor) lists

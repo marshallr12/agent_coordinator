@@ -318,6 +318,7 @@
     if (method === 'PATCH' && /^\/api\/v1\/resources\/[^/]+$/.test(path)) return 'update_resource';
     if (method === 'DELETE' && /^\/api\/v1\/resources\/[^/]+$/.test(path)) return 'delete_resource';
     if (method === 'POST' && /\/projects\/[^/]+\/reservations\/[^/]+\/resolve$/.test(path)) return 'resolve_resource';
+    if (method === 'POST' && /\/projects\/[^/]+\/jobs\/[^/]+\/close$/.test(path)) return 'close_job';
     if (method === 'POST' && /\/projects\/[^/]+\/integrator\/reports\/[^/]+\/resolve$/.test(path)) return 'resolve_integrator_report';
     if (method === 'POST' && /\/projects\/[^/]+\/integrator\/reports\/bulk-resolve$/.test(path)) return 'bulk_resolve_integrator_reports';
     if (method === 'POST' && path === '/api/v1/projects') return 'create_project';
@@ -565,6 +566,7 @@
     if (operation === 'update_resource') return async () => { await loadResources(); setGlobalAlert('Resource updated.', 'success'); };
     if (operation === 'delete_resource') return async () => { await loadResources(); setGlobalAlert('Resource deleted.', 'success'); };
     if (operation === 'resolve_resource') return async () => { state.projectId = context.projectId || state.projectId; state.selectedTaskId = context.taskId || state.selectedTaskId; showView('task-detail'); await loadTaskDetail(); setGlobalAlert('Resolution recorded. Review the updated job and hold evidence.', 'success'); };
+    if (operation === 'close_job') return async () => { state.projectId = context.projectId || state.projectId; state.selectedTaskId = context.taskId || state.selectedTaskId; showView('task-detail'); await loadTaskDetail(); setGlobalAlert('Job closed. Review the updated job and reservation evidence.', 'success'); };
     if (operation === 'resolve_integrator_report') return async () => { state.projectId = context.projectId || state.projectId; openReports(); setGlobalAlert('Report resolution recorded. Review the current reports.', 'success'); };
     if (operation === 'bulk_resolve_integrator_reports') return async () => { state.projectId = context.projectId || state.projectId; openReports(); setGlobalAlert('Bulk report resolution recorded. Review the current reports.', 'success'); };
     if (operation === 'create_project') return async () => { await loadProjects(); setGlobalAlert('Project created.', 'success'); };
@@ -2422,7 +2424,8 @@
     if (evidence.jobs_truncated || evidence.reservations_truncated) items.push({ key: 'truncated', sig: '', build: () => el('p', 'muted', 'Showing up to 50 jobs and 50 reservations, with unresolved evidence first. Use the CLI job and reservation lists to inspect the complete history.') });
     if (!jobs.length && !reservations.length) items.push({ key: 'none', sig: '', build: () => el('p', 'muted', 'No jobs or resource reservations recorded.') });
     const repositoryUrl = projectRepositoryUrl();
-    jobs.forEach(job => items.push({ key: `job:${job.id}`, sig: sig(job, repositoryUrl), build: () => {
+    const humanActor = state.actor?.kind === 'human';
+    jobs.forEach(job => items.push({ key: `job:${job.id}`, sig: sig(job, repositoryUrl, humanActor), build: () => {
       const entry = el('div', 'evidence-entry'); entry.id = jobEntryId(job.id); entry.tabIndex = -1; add(entry, el('h3', '', job.label || 'Local job'));
       add(entry, el('p', '', `Producer: ${displayStatus(job.state)} · Observation: ${displayStatus(job.observation_freshness || 'unknown')}`));
       add(entry, timedEl('p', 'muted', 'Last observation: ', { at: job.last_observed_at }, ` · Exit: ${job.exit_code ?? 'not reported'}`));
@@ -2433,6 +2436,12 @@
       const observe = el('button', 'button subtle', 'View observations'); observe.type = 'button';
       observe.setAttribute('aria-label', `View observations for ${job.label || 'local job'} ${job.id}`);
       observe.addEventListener('click', () => openJobObservations(job)); add(entry, observe);
+      // A person may close a live job only once its reporter is gone: expired or unauthenticated, or silent for over 90 s.
+      if (humanActor && job.reporter && job.reporter.active === false && !job.terminal && !job.reconciled_at) {
+        const close = el('button', 'button subtle', 'Close job'); close.type = 'button'; close.dataset.mutation = 'true';
+        close.setAttribute('aria-label', `Close job ${job.label || 'local job'} ${job.id}`);
+        close.addEventListener('click', () => openJobClose(job)); add(entry, close);
+      }
       return entry;
     } }));
     const human = state.actor?.kind === 'human';
@@ -2549,6 +2558,29 @@
       startMutation(`/api/v1/projects/${encodeURIComponent(projectId)}/reservations/${encodeURIComponent(reservation.id)}/resolve`, {reason: values.get('resolution-reason'), evidence: values.get('resolution-evidence')}, 'resource resolution', async () => {
         if (state.projectId === projectId && state.selectedTaskId === taskId) await loadTaskDetail();
         setGlobalAlert('Resource resolution recorded with evidence.', 'success');
+      }, 'POST', null, {projectId, taskId});
+    });
+    dialog.addEventListener('close', () => dialog.remove()); dialog.showModal();
+  }
+
+  function openJobClose(job) {
+    const projectId = state.projectId; const taskId = state.selectedTaskId;
+    const dialog = el('dialog', 'form-dialog'); setupHelpDismissal(dialog); const form = el('form');
+    add(form, el('h2', '', 'Close a job whose reporter is gone'));
+    add(form, el('code', '', `Job ${job.id}`));
+    add(form, el('p', 'muted', 'Record how you verified that this job’s producer stopped or can no longer report. Only this job is closed: its reporter stops being accepted and the resource reservation stays held until its owner releases it or you resolve it.'));
+    for (const [id, label, max] of [['job-close-reason', 'Reason', 4096], ['job-close-evidence', 'Evidence that the producer stopped', 4096]]) {
+      const name = el('label', '', label); name.htmlFor = id; const field = el('textarea'); field.id = id; field.name = id; field.required = true; field.maxLength = max;
+      add(form, name); add(form, field);
+    }
+    const actions = el('div', 'dialog-actions'); const cancel = el('button', 'button subtle', 'Cancel'); cancel.type = 'button'; cancel.addEventListener('click', () => dialog.close());
+    const submit = el('button', 'button primary', 'Close job'); submit.type = 'submit'; add(actions, cancel); add(actions, submit); add(form, actions); add(dialog, form); add(document.body, dialog);
+    form.addEventListener('submit', event => {
+      event.preventDefault(); if (!form.reportValidity()) return;
+      const values = new FormData(form); dialog.close();
+      startMutation(`/api/v1/projects/${encodeURIComponent(projectId)}/jobs/${encodeURIComponent(job.id)}/close`, {reason: values.get('job-close-reason'), evidence: values.get('job-close-evidence')}, 'job close', async () => {
+        if (state.projectId === projectId && state.selectedTaskId === taskId) await loadTaskDetail();
+        setGlobalAlert('Job closed with evidence.', 'success');
       }, 'POST', null, {projectId, taskId});
     });
     dialog.addEventListener('close', () => dialog.remove()); dialog.showModal();

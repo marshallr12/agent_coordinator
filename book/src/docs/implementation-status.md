@@ -535,7 +535,11 @@ defined by [PLAN.md](../PLAN.md); this document records current behavior.
   bounded task renewal tied to a specific live harness. Observation authority and
   task ownership are separate. The service never launches workstation processes.
 - Dashboard resource administration and task job/hold evidence, including explicit
-  human reconciliation with recorded termination/isolation evidence, and a per-resource
+  human reconciliation with recorded termination/isolation evidence, a **Close job**
+  action (`POST …/jobs/{job}/close`) for one live job whose reporter expired or went
+  quiet for over 90 seconds (it reconciles that job only, refuses its reporter
+  afterwards and leaves the reservation to its owner; checked by
+  `scripts/test_job_close.mjs`), and a per-resource
   History dialog (current holds, then released/resolved reservations across projects,
   one page at a time) backed by `GET /api/v1/resources/{id}/reservations`.
   Each job's bounded observation history can be searched, filtered by state and

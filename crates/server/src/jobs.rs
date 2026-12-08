@@ -184,6 +184,10 @@ pub fn routes() -> Router<AppState> {
         )
         .route("/api/v1/projects/{project}/jobs", get(jobs))
         .route("/api/v1/projects/{project}/jobs/{job}", get(job_detail))
+        .route(
+            "/api/v1/projects/{project}/jobs/{job}/close",
+            post(close_job),
+        )
         .route("/api/v1/reporters/{reporter}", get(reporter_detail))
         .route("/api/v1/reporters/{reporter}/observations", post(observe))
         .route("/api/v1/reporters/{reporter}/renew", post(reporter_renew))
@@ -1016,6 +1020,96 @@ async fn resolve_reservation(
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
+struct CloseJobInput {
+    reason: String,
+    evidence: String,
+}
+
+/// A human closes one live job whose reporter is gone. The reservation stays
+/// held; only this job is reconciled and its reporter stops authenticating.
+async fn close_job(
+    State(state): State<AppState>,
+    auth: Auth,
+    Path((project, job_id)): Path<(String, String)>,
+    headers: HeaderMap,
+    body: Result<Json<CloseJobInput>, JsonRejection>,
+) -> Reply {
+    let input = payload(body)?;
+    bounded(&input.reason, "reason", 8192, true)?;
+    bounded(&input.evidence, "evidence", 32768, true)?;
+    let mut mutation = Mutation::begin(
+        &state,
+        &auth,
+        &headers,
+        &format!("POST /api/v1/projects/{project}/jobs/{job_id}/close"),
+        &input,
+    )
+    .await?;
+    if mutation.actor.kind != "human" {
+        return Err(AppError::human_gate(
+            "job_close",
+            "A human operator must close a job whose reporter is gone.",
+        ));
+    }
+    if let Some(value) = mutation.replay {
+        return Ok(response(value));
+    }
+    let row = sqlx::query(
+        "SELECT j.*,r.id AS reporter_id,r.expires_at AS reporter_expires_at,r.renew_until \
+         FROM jobs j JOIN reporters r ON r.job_id=j.id WHERE j.project_id=? AND j.id=?",
+    )
+    .bind(&project)
+    .bind(&job_id)
+    .fetch_optional(&mut *mutation.tx)
+    .await?
+    .ok_or_else(AppError::not_found)?;
+    if matches!(
+        row.get::<String, _>("state").as_str(),
+        "succeeded" | "failed" | "not_started"
+    ) || row.get::<Option<i64>, _>("reconciled_at").is_some()
+    {
+        return Err(AppError::conflict(
+            "job_not_live",
+            "This job already has a terminal result or was already closed.",
+        ));
+    }
+    let reporter_id: String = row.get("reporter_id");
+    if reporter_can_authenticate(&mut mutation.tx, &reporter_id, mutation.now).await?
+        && job_fresh(&row, mutation.now)
+    {
+        return Err(AppError::conflict(
+            "job_reporter_active",
+            "The reporter is still authenticated and observed this job within 90 seconds. Wait for it to expire or go quiet.",
+        ));
+    }
+    sqlx::query(
+        "UPDATE jobs SET reconciled_at=?,reconciled_by=?,reconciliation_reason=?,reconciliation_evidence=? WHERE id=?",
+    )
+    .bind(mutation.now)
+    .bind(&mutation.actor.id)
+    .bind(&input.reason)
+    .bind(&input.evidence)
+    .bind(&job_id)
+    .execute(&mut *mutation.tx)
+    .await?;
+    sqlx::query(
+        "UPDATE reporters SET expires_at=min(expires_at,?1),renew_until=min(renew_until,?1) WHERE id=?2",
+    )
+    .bind(mutation.now)
+    .bind(&reporter_id)
+    .execute(&mut *mutation.tx)
+    .await?;
+    let value = job(&mut mutation.tx, &project, &job_id, mutation.now).await?;
+    let event = json!({"reason":input.reason,"reporter_id":reporter_id});
+    Ok(response(
+        mutation
+            .finish_with_event_data(value, &event, Some(&project), "job.closed", &job_id)
+            .await?,
+    ))
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct JobInput {
     generation: i64,
     job_id: String,
@@ -1316,15 +1410,50 @@ pub(crate) async fn job(
     )
     .bind(project)
     .bind(id)
-    .fetch_optional(connection)
+    .fetch_optional(&mut *connection)
     .await?
     .ok_or_else(AppError::not_found)?;
-    let mut value = job_value(&row, now);
+    let reporter_live =
+        reporter_can_authenticate(connection, &row.get::<String, _>("reporter_id"), now).await?;
+    let mut value = job_value(&row, now, reporter_live);
     value["state_token"] = json!(crate::state_wait::state_token(&value)?);
     Ok(value)
 }
 
-fn job_value(row: &sqlx::sqlite::SqliteRow, now: i64) -> Value {
+/// Whether the reporter's proof would authenticate now: unexpired reporter,
+/// live credential, enabled agent principal. Mirrors `ReporterAuth::verify`
+/// without the proof comparison.
+async fn reporter_can_authenticate(
+    connection: &mut SqliteConnection,
+    reporter: &str,
+    now: i64,
+) -> Result<bool, AppError> {
+    Ok(sqlx::query_scalar::<_, i64>(
+        "SELECT count(*) FROM reporters r \
+         JOIN credentials c ON c.id=r.credential_id AND c.principal_id=r.principal_id \
+         JOIN principals p ON p.id=r.principal_id \
+         WHERE r.id=? AND r.expires_at>? AND c.revoked_at IS NULL \
+         AND (c.expires_at IS NULL OR c.expires_at>?) AND p.disabled_at IS NULL \
+         AND p.kind='agent' AND p.role='agent'",
+    )
+    .bind(reporter)
+    .bind(now)
+    .bind(now)
+    .fetch_one(connection)
+    .await?
+        == 1)
+}
+
+/// A job is fresh when its last observation is at most 90 s old, or, if it was
+/// never observed, when it was registered at most 90 s ago.
+fn job_fresh(row: &sqlx::sqlite::SqliteRow, now: i64) -> bool {
+    let since = row
+        .get::<Option<i64>, _>("last_observed_at")
+        .unwrap_or_else(|| row.get::<i64, _>("created_at"));
+    now - since <= 90_000
+}
+
+fn job_value(row: &sqlx::sqlite::SqliteRow, now: i64, reporter_live: bool) -> Value {
     let last = row.get::<Option<i64>, _>("last_observed_at");
     json!({
         "id":row.get::<String,_>("id"),"producer_id":row.get::<String,_>("producer_id"),
@@ -1347,7 +1476,8 @@ fn job_value(row: &sqlx::sqlite::SqliteRow, now: i64) -> Value {
         "reconciled_at":row.get::<Option<i64>,_>("reconciled_at").map(timestamp),
         "reconciliation_reason":row.get::<Option<String>,_>("reconciliation_reason"),
         "reconciliation_evidence":row.get::<Option<String>,_>("reconciliation_evidence"),
-        "reporter":{"id":row.get::<String,_>("reporter_id"),"expires_at":timestamp(row.get("reporter_expires_at")),"renew_until":timestamp(row.get("renew_until"))},
+        "reporter":{"id":row.get::<String,_>("reporter_id"),"expires_at":timestamp(row.get("reporter_expires_at")),"renew_until":timestamp(row.get("renew_until")),
+            "active":reporter_live&&job_fresh(row,now)},
         "created_at":timestamp(row.get("created_at"))
     })
 }

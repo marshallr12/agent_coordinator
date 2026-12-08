@@ -23,6 +23,23 @@ The original owner, or the current recovery owner of the same task using its new
 generation, may release only when attached jobs have terminal producer results.
 POST `.../reservations/{r}/resolve` `{reason,evidence}`: explicit human resolution
 of an uncertain physical resource, retaining provenance and affected job history.
+POST `/api/v1/projects/{p}/jobs/{j}/close` `{reason (<=8192),evidence (<=32768)}`:
+a human closes one registered, running or unknown job whose reporter is gone,
+without resolving its reservation. An agent caller gets the `job_close` human
+gate. An unknown job is 404; a terminal (`succeeded`, `failed`, `not_started`) or
+already reconciled job is 409 `job_not_live`; a job whose reporter is active is 409
+`job_reporter_active`. The reporter is active (`job.reporter.active` is true)
+while its credential can authenticate (reporter unexpired, credential live,
+principal enabled) and the job is fresh: its last observation is at most 90 s old,
+or, if never observed, it was registered at most 90 s ago. In one transaction the
+close sets `reconciled_at/by/reason/evidence` on that job only (producer state is
+not rewritten), lowers the reporter's `expires_at` and `renew_until` to the
+current time so later observations are refused, and records a `job.closed` event
+carrying the reason. Sibling jobs and the reservation are unchanged: the closed job
+stops blocking release, idle-session closure and the drain job rule, and the
+reservation's owner can then release it. An identical retry replays its receipt.
+The route is allowed during restore and clock reconciliation, like reservation
+resolution. The task page offers **Close job** to a human on such a job.
 GET `/api/v1/projects/{p}/reservations`: bounded cursor list with derived held /
 recovery-required status. Never free holds on observer/lease/session loss.
 GET `/api/v1/resources/{r}/reservations`: the same reservations across projects for

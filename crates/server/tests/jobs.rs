@@ -1349,3 +1349,299 @@ async fn reporter_renewal_never_extends_past_the_maximum_attempt_duration() {
             .unwrap();
     assert_eq!(expires - created, 900_000);
 }
+
+#[tokio::test]
+async fn human_closes_a_job_whose_reporter_is_gone_without_touching_siblings_or_the_reservation() {
+    let fixture = Fixture::new().await;
+    let project = fixture.project("job-close").await;
+    let (_, attempt, generation) = fixture.claimed(&fixture.a, &project, "closing job").await;
+    fixture
+        .checkout(&fixture.a, &project, &attempt, generation)
+        .await;
+    let resource = fixture.resource("device/close-runner", 1).await;
+    let (_, reservation) = fixture
+        .reserve(
+            &fixture.a,
+            &project,
+            &attempt,
+            generation,
+            json!([{"resource_id":resource,"units":1}]),
+        )
+        .await;
+    let reservation_id = reservation["data"]["id"].as_str().unwrap().to_owned();
+    let quiet = fixture
+        .job(
+            &fixture.a,
+            &project,
+            &attempt,
+            generation,
+            &reservation_id,
+            3600,
+        )
+        .await;
+    let sibling = fixture
+        .job(
+            &fixture.a,
+            &project,
+            &attempt,
+            generation,
+            &reservation_id,
+            3600,
+        )
+        .await;
+    let observe = |registered: &JobRegistration, sequence: i64, key: String| {
+        let path = format!("/api/v1/reporters/{}/observations", registered.reporter);
+        let token = registered.token();
+        let body = json!({"sequence":sequence,"producer_id":registered.producer,"state":"running","pid":4242,"process_started_at":"2026-12-08T00:00:00Z"});
+        let fixture = &fixture;
+        async move { fixture.reporter(&token, "POST", &path, &key, body).await }
+    };
+    let close_path = |job: &str| format!("/api/v1/projects/{project}/jobs/{job}/close");
+    let body = json!({"reason":"reporter host was decommissioned","evidence":"operator confirmed the runner no longer exists"});
+    let job_json = |job: String| {
+        let fixture = &fixture;
+        let path = format!("/api/v1/projects/{project}/jobs/{job}");
+        async move {
+            fixture
+                .call(&fixture.admin, "GET", &path, "", json!({}))
+                .await
+                .1["data"]
+                .clone()
+        }
+    };
+
+    // Only a human may close, and a just-registered job is still active.
+    let (status, denied) = fixture
+        .call(
+            &fixture.a,
+            "POST",
+            &close_path(&quiet.job),
+            "agent-close",
+            body.clone(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
+    assert_eq!(denied["error"]["details"]["gate"], "job_close");
+    let (status, active) = fixture
+        .call(
+            &fixture.admin,
+            "POST",
+            &close_path(&quiet.job),
+            "just-registered",
+            body.clone(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{active}");
+    assert_eq!(active["error"]["code"], "job_reporter_active");
+    assert_eq!(
+        job_json(quiet.job.clone()).await["reporter"]["active"],
+        true
+    );
+    let (status, missing) = fixture
+        .call(
+            &fixture.admin,
+            "POST",
+            &close_path(&Uuid::new_v4().to_string()),
+            "missing",
+            body.clone(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{missing}");
+
+    // A fresh observation keeps the reporter active; 90 s of silence ends it.
+    let (status, observed) = observe(&quiet, 1, "quiet-1".into()).await;
+    assert_eq!(status, StatusCode::OK, "{observed}");
+    fixture.clock.0.fetch_add(90_000, Ordering::SeqCst);
+    let (status, active) = fixture
+        .call(
+            &fixture.admin,
+            "POST",
+            &close_path(&quiet.job),
+            "fresh",
+            body.clone(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{active}");
+    assert_eq!(active["error"]["code"], "job_reporter_active");
+    let (status, observed) = observe(&sibling, 1, "sibling-1".into()).await;
+    assert_eq!(status, StatusCode::OK, "{observed}");
+    fixture.clock.0.fetch_add(1_000, Ordering::SeqCst);
+    assert_eq!(
+        job_json(quiet.job.clone()).await["reporter"]["active"],
+        false
+    );
+    assert_eq!(
+        job_json(sibling.job.clone()).await["reporter"]["active"],
+        true
+    );
+
+    let (status, closed) = fixture
+        .call(
+            &fixture.admin,
+            "POST",
+            &close_path(&quiet.job),
+            "close-quiet",
+            body.clone(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{closed}");
+    assert_eq!(closed["data"]["state"], "running");
+    assert!(closed["data"]["reconciled_at"].is_string());
+    assert_eq!(closed["data"]["reconciliation_reason"], body["reason"]);
+    assert_eq!(closed["data"]["reconciliation_evidence"], body["evidence"]);
+    assert_eq!(closed["data"]["reporter"]["active"], false);
+    let (status, replay) = fixture
+        .call(
+            &fixture.admin,
+            "POST",
+            &close_path(&quiet.job),
+            "close-quiet",
+            body.clone(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{replay}");
+    assert_eq!(replay["data"], closed["data"]);
+    let events: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM events WHERE kind='job.closed' AND record_id=? AND data_json LIKE '%reporter host was decommissioned%'",
+    )
+    .bind(&quiet.job)
+    .fetch_one(&fixture.state.pool)
+    .await
+    .unwrap();
+    assert_eq!(events, 1);
+
+    // Siblings and the reservation are unchanged; a second close is refused.
+    let untouched = job_json(sibling.job.clone()).await;
+    assert!(untouched["reconciled_at"].is_null());
+    assert_eq!(untouched["reporter"]["active"], true);
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("SELECT state FROM reservations WHERE id=?")
+            .bind(&reservation_id)
+            .fetch_one(&fixture.state.pool)
+            .await
+            .unwrap(),
+        "held"
+    );
+    let (status, again) = fixture
+        .call(
+            &fixture.admin,
+            "POST",
+            &close_path(&quiet.job),
+            "close-again",
+            body.clone(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{again}");
+    assert_eq!(again["error"]["code"], "job_not_live");
+
+    // The closed job's reporter can no longer observe; the sibling still blocks release.
+    let (status, refused) = observe(&quiet, 2, "quiet-2".into()).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{refused}");
+    let release = |key: &'static str| {
+        let fixture = &fixture;
+        let path = format!("/api/v1/projects/{project}/reservations/{reservation_id}/release");
+        let body = json!({"generation":generation,"reason":"finished"});
+        async move { fixture.call(&fixture.a, "POST", &path, key, body).await }
+    };
+    let (status, blocked) = release("release-blocked").await;
+    assert_eq!(status, StatusCode::CONFLICT, "{blocked}");
+    assert_eq!(blocked["error"]["code"], "jobs_still_running");
+
+    // A terminal job cannot be closed; once the sibling ends, the owner releases.
+    let terminal = json!({"sequence":2,"producer_id":sibling.producer,"state":"succeeded","exit_code":0,"inputs_unchanged":true});
+    let (status, done) = fixture
+        .reporter(
+            &sibling.token(),
+            "POST",
+            &format!("/api/v1/reporters/{}/observations", sibling.reporter),
+            "sibling-2",
+            terminal,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{done}");
+    let (status, terminal_close) = fixture
+        .call(
+            &fixture.admin,
+            "POST",
+            &close_path(&sibling.job),
+            "close-terminal",
+            body.clone(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{terminal_close}");
+    assert_eq!(terminal_close["error"]["code"], "job_not_live");
+    let (status, released) = release("release-ok").await;
+    assert_eq!(status, StatusCode::OK, "{released}");
+    assert_eq!(released["data"]["state"], "released");
+}
+
+#[tokio::test]
+async fn closing_a_job_whose_reporter_expired_unblocks_release_and_idle_rules() {
+    let fixture = Fixture::new().await;
+    let project = fixture.project("job-close-expired").await;
+    let (task, attempt, generation) = fixture
+        .claimed(&fixture.a, &project, "expired reporter")
+        .await;
+    fixture
+        .checkout(&fixture.a, &project, &attempt, generation)
+        .await;
+    let resource = fixture.resource("device/expired-runner", 1).await;
+    let (_, reservation) = fixture
+        .reserve(
+            &fixture.a,
+            &project,
+            &attempt,
+            generation,
+            json!([{"resource_id":resource,"units":1}]),
+        )
+        .await;
+    let reservation_id = reservation["data"]["id"].as_str().unwrap().to_owned();
+    let registered = fixture
+        .job(
+            &fixture.a,
+            &project,
+            &attempt,
+            generation,
+            &reservation_id,
+            0,
+        )
+        .await;
+    // The reporter expires while the job is still inside its first 90 seconds.
+    sqlx::query("UPDATE reporters SET expires_at=? WHERE job_id=?")
+        .bind(fixture.state.now() - 1)
+        .bind(&registered.job)
+        .execute(&fixture.state.pool)
+        .await
+        .unwrap();
+    let path = format!("/api/v1/projects/{project}/jobs/{}/close", registered.job);
+    let body = json!({"reason":"reporter expired","evidence":"no process found on the runner"});
+    let (status, closed) = fixture
+        .call(&fixture.admin, "POST", &path, "close-expired", body)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{closed}");
+    assert!(closed["data"]["reconciled_at"].is_string());
+    coordinator_server::jobs::ensure_attempt_quiescent(
+        &mut fixture.state.pool.acquire().await.unwrap(),
+        &project,
+        &task,
+    )
+    .await
+    .unwrap_err();
+    let (status, released) = fixture
+        .call(
+            &fixture.a,
+            "POST",
+            &format!("/api/v1/projects/{project}/reservations/{reservation_id}/release"),
+            "release-after-close",
+            json!({"generation":generation,"reason":"finished"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{released}");
+    coordinator_server::jobs::ensure_attempt_quiescent(
+        &mut fixture.state.pool.acquire().await.unwrap(),
+        &project,
+        &task,
+    )
+    .await
+    .unwrap();
+}
