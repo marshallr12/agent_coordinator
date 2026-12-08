@@ -187,6 +187,50 @@ mod tests {
         validated_read(dir, Path::new("plain.txt"), offset, limit).map(|part| part.bytes)
     }
 
+    /// A source of `len` bytes of `a` that counts the bytes it serves and
+    /// panics past `1 << 16` of them, so an unbounded read fails fast.
+    struct Huge {
+        at: u64,
+        len: u64,
+        served: u64,
+    }
+
+    impl Huge {
+        /// A source claiming `1 << 40` bytes, none served yet.
+        fn new() -> Self {
+            Self {
+                at: 0,
+                len: 1 << 40,
+                served: 0,
+            }
+        }
+    }
+
+    impl Read for Huge {
+        /// Fills `buf` with `a` up to the end of the source, counting it.
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = buf.len().min(self.len.saturating_sub(self.at) as usize);
+            buf[..n].fill(b'a');
+            (self.at, self.served) = (self.at + n as u64, self.served + n as u64);
+            assert!(self.served <= 1 << 16, "served {} bytes", self.served);
+            Ok(n)
+        }
+    }
+
+    impl Seek for Huge {
+        /// Moves to `to`, measured as each [`SeekFrom`] says.
+        fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+            let (base, delta) = match to {
+                SeekFrom::Start(at) => (at, 0),
+                SeekFrom::End(delta) => (self.len, delta),
+                SeekFrom::Current(delta) => (self.at, delta),
+            };
+            let at = base.checked_add_signed(delta);
+            self.at = at.ok_or_else(|| std::io::Error::other("seek out of range"))?;
+            Ok(self.at)
+        }
+    }
+
     #[test]
     fn a_plain_file_is_read_within_its_limit() {
         let dir = tempfile::tempdir().unwrap();
@@ -206,6 +250,17 @@ mod tests {
         assert_eq!(plain(dir.path(), 10, 1).unwrap(), b"", "nothing appended");
         let over = plain(dir.path(), 4, 5).unwrap_err();
         assert!(over.downcast_ref::<PathRefused>().is_some());
+    }
+
+    #[test]
+    fn a_read_takes_at_most_one_byte_past_its_limit_from_a_huge_source() {
+        let mut huge = Huge::new();
+        let over = read_part(&mut huge, 0, 64).unwrap_err();
+        assert!(over.downcast_ref::<PathRefused>().is_some(), "{over}");
+        assert!(huge.served <= 65, "served {}", huge.served);
+        let mut huge = Huge::new();
+        let part = read_part(&mut huge, 0, 0).unwrap();
+        assert_eq!((part.bytes.len(), part.size, huge.served), (0, 1 << 40, 0));
     }
 
     #[test]

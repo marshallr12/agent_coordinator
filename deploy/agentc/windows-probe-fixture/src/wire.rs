@@ -88,14 +88,16 @@ fn skip_string(bytes: &[u8], at: usize) -> Option<usize> {
 }
 
 /// The index just after the value that starts at `at`: a string, an
-/// object or array (strings inside skipped whole), or a bare word.
+/// object or array (strings inside skipped whole), or a bare word. An
+/// empty bare word, as in `"key":}`, is no value and is `None`.
 fn skip_value(bytes: &[u8], at: usize) -> Option<usize> {
     match bytes.get(at)? {
         b'"' => skip_string(bytes, at),
         b'{' | b'[' => skip_nested(bytes, at),
         _ => {
             let length = bytes[at..].iter().position(|b| b",}] \t\r\n".contains(b));
-            Some(at + length.unwrap_or(bytes.len() - at))
+            let length = length.unwrap_or(bytes.len() - at);
+            (length > 0).then_some(at + length)
         }
     }
 }
@@ -146,10 +148,12 @@ fn unicode(characters: &mut std::str::Chars<'_>) -> Option<char> {
     Some(char::from_u32(code).unwrap_or(char::REPLACEMENT_CHARACTER))
 }
 
-/// The bytes of hexadecimal text, or `None` for anything else.
+/// The bytes of hexadecimal text, or `None` for anything else, including
+/// a sign, which `from_str_radix` would accept.
 pub fn hex_bytes(text: &str) -> Option<Vec<u8>> {
     let digits = text.as_bytes();
     digits.len().is_multiple_of(2).then_some(())?;
+    digits.iter().all(u8::is_ascii_hexdigit).then_some(())?;
     let pair = |pair: &[u8]| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok();
     digits.chunks(2).map(pair).collect()
 }
@@ -202,6 +206,22 @@ mod tests {
             answer(r#"{"ok":true,"data":null}"#),
             Answer::Data("null".into())
         );
+    }
+
+    #[test]
+    fn an_ok_answer_with_nothing_after_data_is_malformed() {
+        assert_eq!(answer(r#"{"ok":true,"data":}"#), Answer::Malformed);
+        assert_eq!(answer(r#"{"ok":true,"data": }"#), Answer::Malformed);
+        assert_eq!(answer(r#"{"data":,"ok":true}"#), Answer::Malformed);
+        assert_eq!(answer(r#"{"ok":true,"data":0}"#), Answer::Data("0".into()));
+    }
+
+    #[test]
+    fn hexadecimal_text_is_ascii_hexadecimal_digits_only() {
+        assert_eq!(hex_bytes("+f"), None);
+        assert_eq!(hex_bytes("-f"), None);
+        assert_eq!(hex_bytes("0aFf"), Some(vec![10, 255]));
+        assert_eq!(hex_bytes(""), Some(vec![]));
     }
 
     #[test]

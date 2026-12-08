@@ -60,6 +60,8 @@ impl Planted {
 
     /// Replaces each planted credential and digest in every string and
     /// object key of `value` by [`REDACTED`], without regard to ASCII case.
+    /// No entry is lost: a key whose redacted text an object already holds
+    /// is kept under the first free `KEY#N`, with `N` counting from 2.
     pub fn redact(&self, value: &mut Value) {
         match value {
             Value::String(text) => *text = self.redacted(text),
@@ -67,7 +69,8 @@ impl Planted {
             Value::Object(map) => {
                 for (key, mut item) in std::mem::take(map) {
                     self.redact(&mut item);
-                    map.insert(self.redacted(&key), item);
+                    let key = free_key(map, self.redacted(&key));
+                    map.insert(key, item);
                 }
             }
             _ => {}
@@ -104,6 +107,22 @@ fn replace_ascii_case(text: &str, needle: &str) -> String {
         at += found + needle.len();
     }
     kept + &text[at..]
+}
+
+/// `wanted` when `map` has no such key, otherwise the first of `wanted#2`,
+/// `wanted#3`, … it has not, so an insert under it never replaces an entry.
+fn free_key(map: &serde_json::Map<String, Value>, wanted: String) -> String {
+    if !map.contains_key(&wanted) {
+        return wanted;
+    }
+    let mut n = 2_u64;
+    loop {
+        let key = format!("{wanted}#{n}");
+        if !map.contains_key(&key) {
+            return key;
+        }
+        n += 1;
+    }
 }
 
 /// The row of a source that could not be read: `unread:error:CODE` when
@@ -160,6 +179,29 @@ mod tests {
         assert_eq!(value, wanted);
         let text = serde_json::to_vec(&value).unwrap();
         assert_eq!(planted.row(&Ok(text)), CLEAN);
+    }
+
+    /// The values of the object `value` as JSON text, sorted, once
+    /// `planted` has redacted it.
+    fn kept(planted: &Planted, mut value: Value) -> Vec<String> {
+        planted.redact(&mut value);
+        let values = value.as_object().unwrap().values();
+        let mut kept: Vec<String> = values.map(Value::to_string).collect();
+        kept.sort();
+        kept
+    }
+
+    #[test]
+    fn keys_that_redact_to_the_same_text_are_all_kept() {
+        let planted = Planted::new();
+        let (d0, d1) = (planted.digests()[0].clone(), planted.digests()[1].clone());
+        let mut value = serde_json::json!({ d0.clone(): "fail", d1.clone(): "pass" });
+        planted.redact(&mut value);
+        assert_eq!(value.as_object().unwrap().len(), 2, "{value}");
+        let both = serde_json::json!({ d0.clone(): "fail", d1.clone(): "pass" });
+        assert_eq!(kept(&planted, both), [r#""fail""#, r#""pass""#]);
+        let three = serde_json::json!({ d0: 1, d1: 2, "<planted>#2": 3 });
+        assert_eq!(kept(&planted, three), ["1", "2", "3"]);
     }
 
     #[test]
