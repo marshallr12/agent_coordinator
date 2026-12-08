@@ -1,3 +1,4 @@
+use super::super::runner::{self, Request as RunnerRequest};
 use super::*;
 use crate::service::coordinator::launch_calls::{Answerer, Forward, Refusal, Request};
 use crate::service::probe::Canary;
@@ -10,7 +11,7 @@ struct Runner {
     account: String,
     /// Every request's `op`, in order.
     ops: Vec<String>,
-    /// Every prepare and start request, whole.
+    /// Every prepare, start, put_probe_spec and read request, whole.
     asked: Vec<Value>,
     /// Files the runner's account can read, by full path.
     files: BTreeMap<PathBuf, String>,
@@ -25,6 +26,8 @@ struct Runner {
     output: Option<String>,
     /// A real file and the text its first start appends to it.
     appends: Option<(PathBuf, String)>,
+    /// A file the account holds and the text its first start appends to it.
+    grows: Option<(PathBuf, String)>,
     next_pid: u32,
 }
 
@@ -59,6 +62,11 @@ impl Fake {
     fn holds(&self, path: &str, text: &str) {
         let files = &mut self.0.borrow_mut().files;
         files.insert(PathBuf::from(path), text.into());
+    }
+
+    /// Has the runner's first start append `text` to its file at `path`.
+    fn grows(&self, path: &str, text: &str) {
+        self.0.borrow_mut().grows = Some((PathBuf::from(path), text.into()));
     }
 }
 
@@ -137,7 +145,8 @@ impl Runner {
     }
 
     /// Writes what a launch started in `work` prints ([`Runner::output`]),
-    /// and appends to the real file of [`Runner::appends`] once.
+    /// and appends to the real file of [`Runner::appends`] and the held
+    /// file of [`Runner::grows`] once.
     fn printed(&mut self, work: &Path) {
         if let Some(output) = &self.output {
             self.files.insert(work.join("output.log"), output.clone());
@@ -145,6 +154,9 @@ impl Runner {
         if let Some((path, text)) = self.appends.take() {
             let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
             std::io::Write::write_all(&mut file, text.as_bytes()).unwrap();
+        }
+        if let Some((path, text)) = self.grows.take() {
+            self.files.entry(path).or_default().push_str(&text);
         }
     }
 
@@ -158,12 +170,30 @@ impl Runner {
         json!({"ok": true})
     }
 
-    /// Reads a file the account holds; any other is refused as missing.
+    /// Reads a file the account holds as the runner does: the request is
+    /// parsed as the runner parses it and the file read by the runner's
+    /// rule ([`reader::read_part`]). Any other file is refused as missing.
     fn read(&self, request: &Value) -> Value {
-        let root = PathBuf::from(request["root"].as_str().unwrap());
-        let path = root.join(request["relative"].as_str().unwrap());
-        match self.files.get(&path) {
-            Some(text) => json!({"ok": true, "hex": hex::encode(text)}),
+        let parsed = serde_json::from_value(request.clone());
+        let Ok(RunnerRequest::Read {
+            root,
+            relative,
+            offset,
+            limit,
+        }) = parsed
+        else {
+            return json!({"ok": false, "error": "the request is not one the runner knows"});
+        };
+        self.read_held(&root.join(relative), offset, limit)
+    }
+
+    /// The runner's answer to a read of `path` from `offset` with `limit`.
+    fn read_held(&self, path: &Path, offset: u64, limit: usize) -> Value {
+        match self.files.get(path) {
+            Some(text) => {
+                let part = reader::read_part(&mut std::io::Cursor::new(text), offset, limit);
+                runner::answer(part.map(|part| runner::read_answer(&part)))
+            }
             None if path.ends_with("cred.txt") => json!({"ok": false,
                 "error": "the path is refused: opening a worker path failed with Windows error 5"}),
             None => {
@@ -191,7 +221,7 @@ impl Link for Fake {
         let mut runner = self.0.borrow_mut();
         let op = request["op"].as_str().unwrap_or("").to_owned();
         runner.ops.push(op.clone());
-        if ["prepare", "start", "put_probe_spec"].contains(&op.as_str()) {
+        if ["prepare", "start", "put_probe_spec", "read"].contains(&op.as_str()) {
             runner.asked.push(request.clone());
         }
         Ok(runner.answer(&op, request))
@@ -475,7 +505,7 @@ fn a_planted_credential_in_a_runner_log_fails_the_round_and_is_never_written() {
     let runners = runners(&implementer, &reviewer);
     let round = Round::new(&settings, sids(), runners, BTreeMap::new());
     let digest = round.planted.digests()[0].clone();
-    reviewer.holds(r"C:\service.log", &format!("forwarded {digest}"));
+    reviewer.grows(r"C:\service.log", &format!("forwarded {digest}"));
     let evidence = round.run();
     let rows = &evidence["leak_checks"];
     assert_eq!(status_of(rows, "leak.reviewer_runner_log"), ["fail"]);
@@ -483,6 +513,31 @@ fn a_planted_credential_in_a_runner_log_fails_the_round_and_is_never_written() {
     assert_eq!(evidence["passed"], false);
     let text = serde_json::to_string(&evidence).unwrap();
     assert!(!text.contains(&digest), "the evidence names no digest");
+}
+
+#[test]
+fn only_what_a_runner_log_gains_during_the_round_is_scanned_however_long_it_is() {
+    let (implementer, reviewer) = fakes();
+    let settings = settings();
+    let runners = runners(&implementer, &reviewer);
+    let round = Round::new(&settings, sids(), runners, BTreeMap::new());
+    let digest = round.planted.digests()[0].clone();
+    let long = "x".repeat(LOG_LIMIT + 1);
+    implementer.holds(r"C:\service.log", &format!("{digest}\n{long}"));
+    reviewer.holds(r"C:\service.log", &long);
+    reviewer.grows(r"C:\service.log", &format!("forwarded {digest}"));
+    let evidence = round.run();
+    let rows = &evidence["leak_checks"];
+    assert_eq!(status_of(rows, "leak.implementer_runner_log"), ["pass"]);
+    assert_eq!(status_of(rows, "leak.reviewer_runner_log"), ["fail"]);
+    let reads = implementer.asked("read");
+    let log = |read: &&Value| read["relative"] == "service.log";
+    let (logs, others): (Vec<&Value>, Vec<&Value>) = reads.iter().partition(log);
+    let first = (&logs[0]["limit"], logs[0].get("offset"));
+    assert_eq!(first, (&json!(0), None), "a length is asked with no offset");
+    let size = (LOG_LIMIT + 2 + digest.len()) as u64;
+    assert_eq!(logs[1]["offset"], size, "read from the length it had");
+    assert!(!others.is_empty() && others.iter().all(|r| r.get("offset").is_none()));
 }
 
 #[test]
@@ -562,8 +617,8 @@ fn a_log_the_supervisor_reads_is_scanned_and_an_unread_one_fails() {
 fn a_runner_that_is_not_the_named_account_is_given_no_launch() {
     let (implementer, reviewer) = (Fake::new("S-1-5-80-1", 100), Fake::new("S-1-5-80-9", 200));
     let evidence = round(&settings(), &implementer, &reviewer);
-    assert_eq!(implementer.ops(), ["identity", "read"]);
-    assert_eq!(reviewer.ops(), ["identity", "read"]);
+    assert_eq!(implementer.ops(), ["read", "identity", "read"]);
+    assert_eq!(reviewer.ops(), ["read", "identity", "read"]);
     let problem = evidence["problems"][0].as_str().unwrap();
     assert!(problem.contains("runs as S-1-5-80-9"), "{problem}");
     assert_eq!(evidence["passed"], false);

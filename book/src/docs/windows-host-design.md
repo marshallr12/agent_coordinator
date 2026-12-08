@@ -2185,14 +2185,15 @@ coordinator client and the CLI processes it starts, as in step 8a.
 - *Leaks.* The runner refuses a `start` whose environment names a
   coordinator token variable or holds a known credential. The probe round
   makes up a credential per role and gives their digests to every launch
-  as the known ones. It then scans its evidence, what the supervisor's own
-  `service.log` gained during the round and each runner's whole
-  `service.log` for each made-up credential and digest; any it finds fails
-  the round and is replaced by `<planted>` in the evidence it writes. The
-  runner's `read` starts at a file's first byte and refuses a file longer
-  than the limit it is given, and the round gives each runner log a 4 MiB
-  limit, so a runner log longer than that is recorded unread and fails the
-  round.
+  as the known ones. It then scans its evidence and what the supervisor's
+  own `service.log` and each runner's `service.log` gained during the round
+  for each made-up credential and digest; any it finds fails the round and
+  is replaced by `<planted>` in the evidence it writes. At the round's
+  start each runner answers a `read` with a `limit` of 0 with its log's
+  length (`size`); at the end the round has it read from that `offset`, or
+  from the log's first byte when the log is now shorter. A log that gained
+  more than the round's 4 MiB limit is recorded unread and fails the round;
+  what it held before the round is not scanned.
 - *Known limit: a lost write.* When a write's response may be lost (exit 7:
   a transport failure, 429, 3xx or 5xx), the CLI keeps the write pending in
   that session and refuses any other write there until `retry` completes

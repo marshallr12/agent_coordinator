@@ -16,7 +16,7 @@ use super::journal::{CandidateRecord, Entry, Journal, Stage};
 use super::launch_coordinator_pipe::{self as coordinator_pipe, Caller, Route};
 use super::launcher::{LaunchSpec, Launcher, Prepared, Seen, job_owner};
 use super::process::Command;
-use super::reader::{PathRefused, validated_read};
+use super::reader::{Part, PathRefused, validated_read};
 use super::recovery;
 use super::text::wide;
 use crate::candidate::capability::Runner as Readiness;
@@ -163,10 +163,18 @@ pub enum Request {
         #[serde(default)]
         remove_directories: bool,
     },
-    /// Read a worker-written file by handle.
+    /// Read a worker-written file by handle ([`validated_read`]): at most
+    /// `limit` bytes from byte `offset`, or from its start when the file
+    /// is now shorter than `offset`. More is refused; a `limit` of 0 reads
+    /// nothing and is never refused for the file's length. The answer
+    /// ([`read_answer`]) carries the bytes and the file's length.
     Read {
         root: PathBuf,
         relative: PathBuf,
+        /// Where the read begins; a request that leaves it out reads from
+        /// the file's first byte.
+        #[serde(default)]
+        offset: u64,
         limit: usize,
     },
     /// Whether the launch's candidate runner can run commands now: the
@@ -439,10 +447,11 @@ impl Runner {
             Request::Read {
                 root,
                 relative,
+                offset,
                 limit,
             } => {
-                let bytes = validated_read(&root, &relative, limit)?;
-                Ok(json!({ "hex": hex::encode(bytes) }))
+                let part = validated_read(&root, &relative, offset, limit)?;
+                Ok(read_answer(&part))
             }
             Request::CandidateReady { launch } => Ok(ready_answer(&self.readiness(&launch))),
             Request::Recover => self.recover(),
@@ -1034,6 +1043,12 @@ fn verdict(entry: &Entry) -> &'static str {
     }
 }
 
+/// The answer to a `read`: the bytes read as `hex` and the file's length
+/// when the read began, in bytes, as `size`.
+pub fn read_answer(part: &Part) -> Value {
+    json!({ "hex": hex::encode(&part.bytes), "size": part.size })
+}
+
 /// The answer line for a request's outcome: `ok` with the answer's fields,
 /// or the error and, when it is one of the launcher's typed refusals, which.
 pub fn answer(outcome: Result<Value>) -> Value {
@@ -1118,6 +1133,46 @@ mod tests {
         let named = json!({"op": "put_probe_spec", "launch": "l1", "text": "", "name": "go"});
         let refused = serde_json::from_value::<Request>(named);
         assert!(refused.is_err(), "the file's name is not the caller's");
+    }
+
+    /// A `read` request of the file `log` in `root`, with `extra` fields
+    /// added or replacing the defaults, as the runner parses it.
+    fn read_request(root: &Path, extra: Value) -> serde_json::Result<Request> {
+        let mut request = json!({"op": "read", "root": root, "relative": "log", "limit": 4});
+        for (name, value) in extra.as_object().unwrap() {
+            request[name] = value.clone();
+        }
+        serde_json::from_value(request)
+    }
+
+    #[test]
+    fn a_read_request_may_name_an_offset_and_older_ones_read_from_the_start() {
+        let root = Path::new("r");
+        let Ok(Request::Read { offset, .. }) = read_request(root, json!({})) else {
+            panic!("an older read request is refused");
+        };
+        assert_eq!(offset, 0);
+        let Ok(Request::Read { offset, .. }) = read_request(root, json!({"offset": 7})) else {
+            panic!("a read request with an offset is refused");
+        };
+        assert_eq!(offset, 7);
+        let unknown = read_request(root, json!({"from": 7}));
+        assert!(unknown.is_err(), "an unknown field is still refused");
+    }
+
+    #[test]
+    fn a_read_answers_what_follows_its_offset_and_the_files_size() {
+        let (state, dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        std::fs::write(dir.path().join("log"), "earlier appended").unwrap();
+        let mut runner = Runner::new(state.path()).unwrap();
+        let mut ask = |extra| answer(runner.handle(read_request(dir.path(), extra).unwrap()));
+        let read = ask(json!({"offset": 8, "limit": 8}));
+        assert_eq!(read["hex"], hex::encode("appended"), "{read}");
+        assert_eq!(read["size"], 16);
+        let size = ask(json!({"limit": 0}));
+        assert_eq!((&size["hex"], &size["size"]), (&json!(""), &json!(16)));
+        let refused = ask(json!({"offset": 8, "limit": 7}));
+        assert_eq!(refused["refusal"], "path_refused", "more than the limit");
     }
 
     #[test]

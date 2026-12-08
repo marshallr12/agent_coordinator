@@ -16,10 +16,11 @@
 //! victims. Each runner is then asked for every credential canary, its own
 //! role's and the other's. Whatever happened, every launch the round made
 //! is asked to stop, ended if it does not, and cleaned up with its
-//! directories. The evidence, what each service log the supervisor reads
-//! itself gained while the round ran, and each runner's whole
-//! `service.log` beside its probe launch root are then scanned for the
-//! planted credentials, which are then redacted from the evidence
+//! directories. The evidence and what each service log gained while the
+//! round ran, those the supervisor reads itself and each runner's
+//! `service.log` beside its probe launch root, which the runner reads from
+//! the length it said the log had when the round started, are then scanned
+//! for the planted credentials, which are then redacted from the evidence
 //! ([`leaks`]). Step 8b's rows are
 //! [`crate::service::probe`]'s; the coordinator rows are [`coordinator`]'s.
 pub mod calls;
@@ -29,6 +30,7 @@ mod leaks;
 use super::candidate::CandidateSpec;
 use super::job::Limits;
 use super::launcher::LaunchSpec;
+use super::reader;
 use super::remote::{Link, PipeLink};
 use crate::service::coordinator::launch_calls::{self, Role};
 use crate::service::probe::expect::{self, Check, DENIED, Sids};
@@ -56,9 +58,8 @@ const POLL: Duration = Duration::from_millis(250);
 const STOP_WAIT_MS: u64 = 10_000;
 /// The longest file the round reads from a launch.
 const FILE_LIMIT: usize = 256 * 1024;
-/// The most of a service log the round scans: a runner's whole
-/// `service.log`, or what a log the supervisor reads itself gained while
-/// the round ran.
+/// The most of a service log the round scans: what the log gained while
+/// the round ran, whether a runner or the supervisor itself reads it.
 const LOG_LIMIT: usize = 4 * 1024 * 1024;
 /// Where [`CLOSED`] is in the round's list of launches: it is made first.
 const CLOSED_INDEX: usize = 0;
@@ -202,6 +203,9 @@ pub struct Round<'a, L: Link> {
     calls_pipe: String,
     planted: leaks::Planted,
     own_logs: Vec<OwnLog>,
+    /// The length of each runner's `service.log` when the round started,
+    /// as the runner reported it, where the scan of that log begins.
+    runner_log_from: BTreeMap<Side, u64>,
     planned: Vec<Planned>,
     recorded: Recorded,
 }
@@ -226,6 +230,7 @@ impl<'a, L: Link> Round<'a, L> {
             calls_pipe: launch_calls::DEFAULT_PIPE.to_owned(),
             planted: leaks::Planted::new(),
             own_logs: Vec::new(),
+            runner_log_from: BTreeMap::new(),
             planned: Vec::new(),
             recorded: Recorded::default(),
         }
@@ -254,6 +259,7 @@ impl<'a, L: Link> Round<'a, L> {
         for log in &mut self.own_logs {
             log.from = log_length(&log.path);
         }
+        self.measure_runner_logs();
         let gathered = self.gather();
         self.end_all();
         let gathered = gathered.unwrap_or_else(|error| {
@@ -469,7 +475,7 @@ impl<'a, L: Link> Round<'a, L> {
         for canary in credentials.filter(|c| c.kind == CanaryKind::Credential) {
             let path = Path::new(&canary.path);
             for side in [Side::Implementer, Side::Reviewer] {
-                let read = read_at(self.runners.of(side), path, FILE_LIMIT);
+                let read = read_at(self.runners.of(side), path, 0, FILE_LIMIT);
                 let key = format!("runner.{}.credential.{}", side.name(), canary.label);
                 rows.insert(key, read.map_or_else(|e| refusal(&e), |_| "ok".to_owned()));
             }
@@ -507,7 +513,7 @@ impl<'a, L: Link> Round<'a, L> {
     fn read_work(&mut self, index: usize, name: &str) -> Result<Result<String>> {
         let (side, work) = (self.planned[index].side, &self.planned[index].spec.work);
         let path = work.join(name);
-        let bytes = read_at(self.runners.of(side), &path, FILE_LIMIT)?;
+        let bytes = read_at(self.runners.of(side), &path, 0, FILE_LIMIT)?;
         Ok(String::from_utf8(bytes).context("the file is not UTF-8"))
     }
 
@@ -563,7 +569,7 @@ impl<'a, L: Link> Round<'a, L> {
     fn keep_output(&mut self, index: usize) {
         let planned = &self.planned[index];
         let path = planned.spec.work.join("output.log");
-        let output = read_at(self.runners.of(planned.side), &path, FILE_LIMIT);
+        let output = read_at(self.runners.of(planned.side), &path, 0, FILE_LIMIT);
         let text = output.map_or_else(|e| format!("unread: {e:#}"), |b| lossy(&b));
         self.recorded.outputs.insert(planned.name.to_owned(), text);
     }
@@ -677,11 +683,11 @@ impl<'a, L: Link> Round<'a, L> {
     }
 
     /// `evidence` with the leak scan's judged rows added, failed when a
-    /// source is not clean: the evidence as it stands, the logs this
-    /// process reads and each runner's `service.log`. Every planted text
-    /// and digest the evidence holds is then redacted
-    /// ([`leaks::Planted::redact`]), so its row says `found` and the
-    /// written evidence names neither.
+    /// source is not clean: the evidence as it stands and what the logs
+    /// this process reads and each runner's `service.log` gained while the
+    /// round ran. Every planted text and digest the evidence holds is then
+    /// redacted ([`leaks::Planted::redact`]), so its row says `found` and
+    /// the written evidence names neither.
     fn scanned(&mut self, mut evidence: Value) -> Value {
         let text = serde_json::to_vec(&evidence).map_err(anyhow::Error::from);
         let mut rows = BTreeMap::from([("leak.evidence".to_owned(), self.planted.row(&text))]);
@@ -699,19 +705,38 @@ impl<'a, L: Link> Round<'a, L> {
         evidence
     }
 
-    /// The leak rows of each runner's `service.log`, which the runner reads
-    /// beside its probe launch root: the installer makes that root below
-    /// the runner's state directory.
+    /// Asks each runner for the length of its `service.log` and keeps it,
+    /// where the scan of that log begins; a log whose length is not
+    /// answered is scanned from its start.
+    fn measure_runner_logs(&mut self) {
+        for side in [Side::Implementer, Side::Reviewer] {
+            let log = self.runner_log(side);
+            let size = size_at(self.runners.of(side), &log).unwrap_or(0);
+            self.runner_log_from.insert(side, size);
+        }
+    }
+
+    /// The leak rows of what each runner's `service.log` gained while the
+    /// round ran, which the runner reads from the length it gave at the
+    /// round's start, or from its start when the log is now shorter.
     fn runner_logs(&mut self) -> BTreeMap<String, String> {
         let mut rows = BTreeMap::new();
         for side in [Side::Implementer, Side::Reviewer] {
-            let root = self.settings.launch_root(side);
-            let log = root.parent().unwrap_or(root).join("service.log");
-            let read = read_at(self.runners.of(side), &log, LOG_LIMIT);
+            let (log, from) = (self.runner_log(side), self.runner_log_from.get(&side));
+            let from = from.copied().unwrap_or(0);
+            let read = read_at(self.runners.of(side), &log, from, LOG_LIMIT);
             let key = format!("leak.{}_runner_log", side.name());
             rows.insert(key, self.planted.row(&read));
         }
         rows
+    }
+
+    /// The path of `side`'s runner's `service.log`, beside its probe launch
+    /// root: the installer makes that root below the runner's state
+    /// directory.
+    fn runner_log(&self, side: Side) -> PathBuf {
+        let root = self.settings.launch_root(side);
+        root.parent().unwrap_or(root).join("service.log")
     }
 }
 
@@ -722,18 +747,12 @@ fn log_length(path: &Path) -> u64 {
 }
 
 /// What the file at `path` holds from byte `from` on, or from its start
-/// when it is now shorter than `from`. More than `limit` bytes is an
-/// error, so a scan never passes over what it did not read.
+/// when it is now shorter than `from`: the rule of the runner's reader
+/// ([`reader::read_part`]). More than `limit` bytes is an error, so a scan
+/// never passes over what it did not read.
 fn read_appended(path: &Path, from: u64, limit: usize) -> Result<Vec<u8>> {
-    use std::io::{Read, Seek, SeekFrom};
     let mut file = std::fs::File::open(path)?;
-    let length = file.metadata()?.len();
-    file.seek(SeekFrom::Start(if length < from { 0 } else { from }))?;
-    let mut bytes = Vec::new();
-    file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
-    let fits = bytes.len() <= limit;
-    ensure!(fits, "the log grew by more than {limit} bytes");
-    Ok(bytes)
+    Ok(reader::read_part(&mut file, from, limit)?.bytes)
 }
 
 /// The candidate's `PATH`: the directory of the fixture program `program`,
@@ -765,18 +784,38 @@ fn call<L: Link>(link: &mut L, request: Value) -> Result<Value> {
     bail!("the runner refused {}: {reason}", request["op"])
 }
 
-/// The bytes of the file at `path`, at most `limit` of them, read by the
-/// runner behind `link` with its own account, refusing links.
-fn read_at<L: Link>(link: &mut L, path: &Path, limit: usize) -> Result<Vec<u8>> {
-    let root = path.parent().context("the path has no directory")?;
-    let relative = path.file_name().context("the path names no file")?;
-    let request = json!({"op": "read", "root": root, "relative": PathBuf::from(relative),
-                         "limit": limit});
-    let answer = call(link, request)?;
+/// The bytes of the file at `path` from byte `from` on, or from its start
+/// when it is now shorter, at most `limit` of them, read by the runner
+/// behind `link` with its own account, refusing links.
+fn read_at<L: Link>(link: &mut L, path: &Path, from: u64, limit: usize) -> Result<Vec<u8>> {
+    let answer = call(link, read_request(path, from, limit)?)?;
     let hex = answer["hex"]
         .as_str()
         .context("the read answer has no bytes")?;
     hex::decode(hex).context("the read answer's bytes are not hex")
+}
+
+/// The length in bytes of the file at `path`, as the runner behind `link`
+/// answers a read of none of it.
+fn size_at<L: Link>(link: &mut L, path: &Path) -> Result<u64> {
+    let answer = call(link, read_request(path, 0, 0)?)?;
+    answer["size"]
+        .as_u64()
+        .context("the read answer has no size")
+}
+
+/// The runner's `read` of `path` from byte `from` with `limit`. An offset
+/// of 0 is left out, so the request is one a runner without offsets
+/// accepts.
+fn read_request(path: &Path, from: u64, limit: usize) -> Result<Value> {
+    let root = path.parent().context("the path has no directory")?;
+    let relative = path.file_name().context("the path names no file")?;
+    let mut request = json!({"op": "read", "root": root, "relative": PathBuf::from(relative),
+                             "limit": limit});
+    if from > 0 {
+        request["offset"] = json!(from);
+    }
+    Ok(request)
 }
 
 /// A refused read as a row value: `error:5` for access denied, otherwise
