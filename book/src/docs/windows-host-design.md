@@ -2198,20 +2198,22 @@ coordinator client and the CLI processes it starts, as in step 8a.
   inside a longer value (`Bearer <token>`, or with whitespace around it)
   or in the command line is not refused at `start`. The publication
   broker's scan of what a launch commits is the backstop.
-- *Still to probe.* The probe round has no row yet for a launch opening the
-  supervisor's launch-calls pipe itself. Its access list grants the
-  supervisor's account and the runner accounts and names no package, so
-  the expected result is error 5.
+- *Still to probe on the installed host.* The probe round's row
+  `supervisor.launch_calls_connect` has each launch open the supervisor's
+  launch-calls pipe itself. Its access list grants the supervisor's
+  account and the runner accounts and names no package, so the expected
+  result is error 5.
 
-**What shows each row of criterion 2.**
+**What shows each row of criterion 2.** The probe round's rows are named
+as the round reports them; none has been run on the installed host.
 
 | Row | Shown by |
 |---|---|
-| The harness uses its role's operations | Implementer: a coordinator-mode installed run whose fixture reads its task and checkpoints through its pipe. Reviewer: the installed probe round, whose supervisor answers without a coordinator. A reviewer read against the service is left for step 8d. |
-| The same launch's candidate is refused | Reviewer launches only: in the installed probe round, the candidate opening its reviewer's pipe gets error 5 |
-| Another launch of the same role is refused | The probe round, both roles (a second reviewer launch is added): error 5 |
-| The other role's launch is refused | The probe round: error 5 |
-| A closed launch is refused | The probe round: after one launch closes, its pipe is gone (error 2), with its earlier open as the control. The coordinator run: the closed session's proof is refused. |
+| The harness uses its role's operations | Implementer: a coordinator-mode installed run whose fixture reads its task and checkpoints through its pipe. Reviewer: the installed probe round, whose supervisor answers without a coordinator. The round's rows, for both roles: `own.coordinator_connect` `ok`, `coordinator.task` `ok`, `coordinator.task_launch` the launch's own id, and `coordinator.checkpoint` `ok` for an implementer launch, `refused:read_only` for a reviewer launch. A reviewer read against the service is left for step 8d. |
+| The same launch's candidate is refused | Reviewer launches only: in the installed probe round, `rev-1`'s candidate opening its reviewer's pipe gets error 5 (`candidate.coordinator_connect` `error:5`, with `candidate.ran` `ok`; the candidate's shell is the pinned busybox-w32, `sh.exe` beside the fixture program) |
+| Another launch of the same role is refused | The probe round, both roles (a second reviewer launch, `rev-2`, is added): `peer.NAME.coordinator_connect` `error:5` |
+| The other role's launch is refused | The probe round: `peer.NAME.coordinator_connect` `error:5`; each launch's open of the supervisor's own pipe, `supervisor.launch_calls_connect`, `error:5` |
+| A closed launch is refused | The probe round: `impl-closed` runs the fixture's `coordinator` mode and is closed before the others are made; its pipe is then gone (`closed.impl-closed.coordinator_connect` `error:2`), with its own earlier `own.coordinator_connect` `ok` as the control. The coordinator run: the closed session's proof is refused. |
 
 **Status.** Decided, not built. This step closes only the coordinator half
 of the step 7d row for `check_claude_token`, `check_candidate_token` and

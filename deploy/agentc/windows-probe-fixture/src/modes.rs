@@ -30,6 +30,8 @@ pub fn dispatch(arguments: &[String]) -> i32 {
         ["memhog", ceiling_mb] => memhog(ceiling_mb),
         ["read-handle", value] => read_handle(value),
         ["scheduler-connect"] => checks::scheduler::helper_status(),
+        ["coordinator"] => crate::coordinator::mode(),
+        ["coordinator-connect", pipe] => crate::coordinator::connect_mode(pipe),
         ["exit"] => 0,
         _ => 2,
     }

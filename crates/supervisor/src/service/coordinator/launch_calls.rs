@@ -7,7 +7,10 @@
 //! answers through an [`Answerer`]: with a coordinator, the
 //! [`Judge`], which answers only for a launch its loop holds in that role
 //! ([`LiveLaunches`]) and makes the call with that role's credential in the
-//! launch's own coordinator session.
+//! launch's own coordinator session. A Windows supervisor in probe mode
+//! answers through the probe round's answerer instead
+//! (`host_runtime::windows::probe_round::calls`), which calls no
+//! coordinator. Both refuse in the order [`gate`] fixes.
 //!
 //! The wire protocol, one JSON object per line:
 //!
@@ -311,7 +314,7 @@ impl Judge {
     /// Saves a checkpoint of `live`'s attempt saying `summary`, in its own
     /// session.
     fn checkpoint(&self, access: &RoleAccess, live: &LiveLaunch, summary: &str) -> Answer {
-        if summary.is_empty() || summary.len() > MAX_SUMMARY {
+        if !summary_fits(summary) {
             return Answer::refused(Refusal::BadRequest);
         }
         match run_checkpoint(access, live, summary) {
@@ -330,16 +333,13 @@ impl Answerer for Judge {
     /// launch's, a change asked by a reviewer and a role whose credential
     /// is not installed, in that order; otherwise makes the call.
     fn answer(&self, forward: &Forward) -> Answer {
-        let Some(live) = self.live.live(&forward.launch) else {
+        let live = self.live.live(&forward.launch);
+        if let Some(refusal) = gate(live.as_ref().map(|live| live.role), forward) {
+            return Answer::refused(refusal);
+        }
+        let Some(live) = live else {
             return Answer::refused(Refusal::NotHeld);
         };
-        if live.role != forward.role {
-            return Answer::refused(Refusal::WrongRole);
-        }
-        let changes = matches!(forward.request, Request::Checkpoint { .. });
-        if changes && forward.role == Role::Reviewer {
-            return Answer::refused(Refusal::ReadOnly);
-        }
         let Some(access) = self.access(forward.role) else {
             return Answer::refused(Refusal::NoCredential);
         };
@@ -348,6 +348,29 @@ impl Answerer for Judge {
             Request::Checkpoint { summary } => self.checkpoint(access, &live, summary),
         }
     }
+}
+
+/// The refusal `forward` gets before any call is made for it, from a host
+/// that holds its launch in the role `held` (`None`: a launch it does not
+/// hold): [`Refusal::NotHeld`], then [`Refusal::WrongRole`] for a role that
+/// is not the launch's, then [`Refusal::ReadOnly`] for a change a reviewer
+/// asks for. `None` when the call may be made. Every answerer applies
+/// these in this order, so a refusal means the same whoever answers.
+pub fn gate(held: Option<Role>, forward: &Forward) -> Option<Refusal> {
+    let Some(role) = held else {
+        return Some(Refusal::NotHeld);
+    };
+    if role != forward.role {
+        return Some(Refusal::WrongRole);
+    }
+    let changes = matches!(forward.request, Request::Checkpoint { .. });
+    (changes && role == Role::Reviewer).then_some(Refusal::ReadOnly)
+}
+
+/// Whether `summary` is a checkpoint summary the host passes on: 1 to
+/// [`MAX_SUMMARY`] bytes.
+pub fn summary_fits(summary: &str) -> bool {
+    !summary.is_empty() && summary.len() <= MAX_SUMMARY
 }
 
 /// Runs the CLI's `checkpoint` of `live`'s attempt in its session, and the
@@ -464,12 +487,14 @@ pub fn respond(answerer: &dyn Answerer, caller: Option<Role>, line: &[u8]) -> An
 /// so a panic that unwound it would end the pipe for every launch until
 /// the service restarted. The panic's text never reaches the answer.
 fn answered(answerer: &dyn Answerer, forward: &Forward) -> Answer {
-    // Unwind safety: the service's one answerer is the judge
+    // Unwind safety: the service's answerer is the judge
     // (`supervisor_service::judge`), whose locks are the record of live
     // launches (`Live::lock`), each of whose changes is a single insert or
     // remove, and the CLI's one-at-a-time gate (`ProcessCli::run`), which
     // guards no data; both recover from poisoning, so no half-made change
-    // outlives a panic.
+    // outlives a panic. In probe mode it is the probe round's answerer,
+    // whose one lock guards its record of held launches, changed the same
+    // way and recovered the same way (`ProbeCalls::held`).
     let answering = std::panic::AssertUnwindSafe(|| answerer.answer(forward));
     std::panic::catch_unwind(answering).unwrap_or_else(|_| {
         eprintln!("agentc-supervisor launch calls: answering a call panicked");

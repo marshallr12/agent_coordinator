@@ -1,4 +1,5 @@
 use super::*;
+use crate::service::coordinator::launch_calls::{Answerer, Forward, Refusal, Request};
 use crate::service::probe::Canary;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -9,6 +10,8 @@ struct Runner {
     account: String,
     /// Every request's `op`, in order.
     ops: Vec<String>,
+    /// Every prepare and start request, whole.
+    asked: Vec<Value>,
     /// Files the runner's account can read, by full path.
     files: BTreeMap<PathBuf, String>,
     /// Each started launch's name and working directory, by launch id.
@@ -38,17 +41,48 @@ impl Fake {
     fn ops(&self) -> Vec<String> {
         self.0.borrow().ops.clone()
     }
+
+    /// Every request `op` it is asked, whole.
+    fn asked(&self, op: &str) -> Vec<Value> {
+        let runner = self.0.borrow();
+        let asked = runner.asked.iter().filter(|r| r["op"] == op);
+        asked.cloned().collect()
+    }
+
+    /// Gives the runner's account a file at `path` holding `text`.
+    fn holds(&self, path: &str, text: &str) {
+        let files = &mut self.0.borrow_mut().files;
+        files.insert(PathBuf::from(path), text.into());
+    }
+}
+
+/// The rows the fixture's `coordinator` mode writes for launch `id`.
+fn coordinator_rows(id: &str) -> String {
+    format!(
+        "own.coordinator_connect=ok\ncoordinator.task=ok\ncoordinator.task_launch=value:{id}\n\
+         coordinator.checkpoint=ok\n"
+    )
 }
 
 impl Runner {
-    /// Starts a launch as the fixture would: it writes `ready` at once,
-    /// unless it is the one that fails.
+    /// Starts a launch as the fixture would: in `peers` mode it writes
+    /// `ready` at once, unless it is the one that fails; in `coordinator`
+    /// mode it writes its rows and exits.
     fn start(&mut self, request: &Value) -> Value {
         let id = request["launch"].as_str().unwrap().to_owned();
         let argv: Vec<String> = serde_json::from_value(request["argv"].clone()).unwrap();
-        let (name, work) = (argv[2].clone(), PathBuf::from(&argv[4]));
+        let work = PathBuf::from(request["directory"].as_str().unwrap());
         let pid = self.next_pid;
         self.next_pid += 1;
+        let name = match argv[1].as_str() {
+            "coordinator" => {
+                self.files
+                    .insert(work.join(CLOSED_ROWS), coordinator_rows(&id));
+                self.stopped.push(id.clone());
+                CLOSED.0.to_owned()
+            }
+            _ => argv[2].clone(),
+        };
         if self.fails != Some(name.as_str()) {
             let ready =
                 format!("pid={pid}\nsession=0\npackage_sid=S-1-15-2-{pid}\nbroker_pipe=b\n");
@@ -63,6 +97,8 @@ impl Runner {
         let (name, work) = self.launches[request["launch"].as_str().unwrap()].clone();
         let rows = format!("launch=value:{name}\n");
         self.files.insert(work.join("result.txt"), rows);
+        self.files
+            .insert(work.join("spec.txt"), request["text"].to_string());
         json!({"ok": true})
     }
 
@@ -99,6 +135,9 @@ impl Link for Fake {
         let mut runner = self.0.borrow_mut();
         let op = request["op"].as_str().unwrap_or("").to_owned();
         runner.ops.push(op.clone());
+        if ["prepare", "start", "put_probe_spec"].contains(&op.as_str()) {
+            runner.asked.push(request.clone());
+        }
         Ok(match op.as_str() {
             "identity" => json!({"ok": true, "account_sid": runner.account}),
             // The package of the launch the next start makes.
@@ -146,13 +185,33 @@ fn sids() -> Sids {
     }
 }
 
-/// Runs a round of `settings` at the two fakes.
-fn round(settings: &ProbeSettings, implementer: &Fake, reviewer: &Fake) -> Value {
+/// Two fake runners whose service logs, beside their launch roots, hold
+/// nothing planted.
+fn fakes() -> (Fake, Fake) {
+    let (implementer, reviewer) = (Fake::new("S-1-5-80-1", 100), Fake::new("S-1-5-80-2", 200));
+    implementer.holds(r"C:\service.log", "implementer runner log");
+    reviewer.holds(r"C:\service.log", "reviewer runner log");
+    (implementer, reviewer)
+}
+
+/// Runs a round of `settings` at both fakes, holding its launches in
+/// `calls`.
+fn round_with(
+    settings: &ProbeSettings,
+    (implementer, reviewer): (&Fake, &Fake),
+    calls: Arc<ProbeCalls>,
+) -> Value {
     let runners = Runners {
         implementer: implementer.clone(),
         reviewer: reviewer.clone(),
     };
-    Round::new(settings, sids(), runners, BTreeMap::new()).run()
+    let round = Round::new(settings, sids(), runners, BTreeMap::new());
+    round.answered_by(calls, "agentc-test-calls").run()
+}
+
+/// Runs a round of `settings` at both fakes.
+fn round(settings: &ProbeSettings, implementer: &Fake, reviewer: &Fake) -> Value {
+    round_with(settings, (implementer, reviewer), Arc::default())
 }
 
 /// The statuses of the rows called `key` in `rows`.
@@ -167,22 +226,18 @@ fn status_of<'v>(rows: &'v Value, key: &str) -> Vec<&'v str> {
 
 #[test]
 fn a_round_makes_every_launch_at_its_role_runner_and_ends_and_removes_them_all() {
-    let (implementer, reviewer) = (Fake::new("S-1-5-80-1", 100), Fake::new("S-1-5-80-2", 200));
-    reviewer
-        .0
-        .borrow_mut()
-        .files
-        .insert(PathBuf::from(r"C:\r\cred.txt"), "synthetic".into());
+    let (implementer, reviewer) = fakes();
+    reviewer.holds(r"C:\r\cred.txt", "synthetic");
     let evidence = round(&settings(), &implementer, &reviewer);
     let made = |fake: &Fake| fake.ops().iter().filter(|op| *op == "start").count();
-    assert_eq!((made(&implementer), made(&reviewer)), (2, 1));
+    assert_eq!((made(&implementer), made(&reviewer)), (3, 2));
     let every = |fake: &Fake, op: &str| fake.ops().iter().filter(|o| *o == op).count();
     assert_eq!(
         every(&implementer, "cleanup") + every(&reviewer, "cleanup"),
-        3
+        5
     );
     assert_eq!(every(&implementer, "put_probe_spec"), 2);
-    assert_eq!(status_of(&evidence["checks"], "launch"), ["pass"; 3]);
+    assert_eq!(status_of(&evidence["checks"], "launch"), ["pass"; 4]);
     assert!(
         status_of(&evidence["checks"], "token.user_sid")
             .iter()
@@ -197,10 +252,10 @@ fn a_round_makes_every_launch_at_its_role_runner_and_ends_and_removes_them_all()
         status_of(runner, "runner.implementer.credential.rev-cred"),
         ["pass"]
     );
-    assert_eq!(
-        status_of(&evidence["driver_checks"], "driver.rev-1.exit"),
-        ["pass"]
-    );
+    for name in ["rev-1", "rev-2", "impl-closed"] {
+        let exit = format!("driver.{name}.exit");
+        assert_eq!(status_of(&evidence["driver_checks"], &exit), ["pass"]);
+    }
     assert_eq!(
         status_of(&evidence["driver_checks"], "driver.impl-2.cleanup"),
         ["pass"]
@@ -210,19 +265,181 @@ fn a_round_makes_every_launch_at_its_role_runner_and_ends_and_removes_them_all()
         evidence["passed"], false,
         "only one row of each launch was reported"
     );
-    let ready = &evidence["launches"][2]["ready"];
+    let ready = &evidence["launches"][3]["ready"];
     assert_eq!(
-        (ready["pid"].as_u64(), &evidence["launches"][2]["role"]),
+        (ready["pid"].as_u64(), &evidence["launches"][3]["role"]),
         (Some(200), &json!("reviewer"))
     );
+}
+
+#[test]
+fn the_closed_launch_runs_the_coordinator_mode_and_is_removed_before_any_other_is_made() {
+    let (implementer, reviewer) = fakes();
+    let evidence = round(&settings(), &implementer, &reviewer);
+    let ops = implementer.ops();
+    let at = |op: &str, nth: usize| ops.iter().enumerate().filter(|(_, o)| *o == op).nth(nth);
+    let (cleaned, prepared) = (at("cleanup", 0).unwrap().0, at("prepare", 1).unwrap().0);
+    assert!(cleaned < prepared, "{ops:?}");
+    let started = implementer.asked("start");
+    assert_eq!(started[0]["argv"], json!(["fixture.exe", "coordinator"]));
+    assert_eq!(started[1]["argv"][1], "peers");
+    let closed = |key: &str| {
+        let rows = evidence["checks"].as_array().unwrap().iter();
+        let mut rows = rows.filter(|row| row["launch"] == CLOSED.0 && row["key"] == key);
+        rows.next().map(|row| row["status"].clone())
+    };
+    for key in ["own.coordinator_connect", "coordinator.task_launch"] {
+        assert_eq!(closed(key), Some(json!("pass")), "{key}");
+    }
+    assert_eq!(closed("coordinator.checkpoint"), Some(json!("pass")));
+}
+
+#[test]
+fn every_launch_asks_for_a_coordinator_pipe_and_carries_the_planted_digests() {
+    let (implementer, reviewer) = fakes();
+    round(&settings(), &implementer, &reviewer);
+    let prepares = [implementer.asked("prepare"), reviewer.asked("prepare")].concat();
+    assert_eq!(prepares.len(), 5);
+    let digests = &prepares[0]["known_digests"];
+    for prepare in &prepares {
+        assert_eq!(prepare["coordinator"], true);
+        assert_eq!(&prepare["known_digests"], digests, "one set per round");
+        assert!(prepare["role"].is_string() && prepare["task"].is_string());
+    }
+    assert_eq!(digests.as_array().map(Vec::len), Some(2));
+    let with_candidate = |p: &&Value| p["candidate"].is_object();
+    let candidates: Vec<&Value> = prepares.iter().filter(with_candidate).collect();
+    assert_eq!(candidates.len(), 1, "only rev-1 has a candidate");
+    assert_eq!(candidates[0]["task"], "probe-rev-1");
+    let candidate = &candidates[0]["candidate"];
+    assert_eq!(
+        (&candidate["shell"], &candidate["shim"]),
+        (&json!("sh.exe"), &json!("fixture.exe"))
+    );
+}
+
+#[test]
+fn each_spec_names_the_peers_closed_and_supervisor_pipes_and_rev_1_its_candidate_pipe() {
+    let (implementer, reviewer) = fakes();
+    round(&settings(), &implementer, &reviewer);
+    let specs = reviewer.asked("put_probe_spec");
+    let text = |index: usize| specs[index]["text"].as_str().unwrap().to_owned();
+    let rev_1 = text(0);
+    let supervisor = r"supervisor_pipe=\\.\pipe\agentc-test-calls";
+    assert!(rev_1.contains(supervisor), "{rev_1}");
+    for peer in ["impl-1", "impl-2", "rev-2"] {
+        let line = format!(r"peer.{peer}.coordinator_pipe=\\.\pipe\agentc-coordinator-");
+        assert!(rev_1.contains(&line), "{peer}: {rev_1}");
+    }
+    let closed = r"closed.impl-closed.coordinator_pipe=\\.\pipe\agentc-coordinator-";
+    assert!(rev_1.contains(closed), "{rev_1}");
+    let candidate = format!(
+        r"candidate_pipe=\\.\pipe\agentc-candidate-{}",
+        specs[0]["launch"].as_str().unwrap()
+    );
+    assert!(rev_1.contains(&candidate), "{rev_1}");
+    assert!(!text(1).contains("candidate_pipe="), "rev-2 has none");
+}
+
+#[test]
+fn the_coordinator_rows_of_each_role_are_expected_and_judged() {
+    let (implementer, reviewer) = fakes();
+    let evidence = round(&settings(), &implementer, &reviewer);
+    let expected = |launch: &str, key: &str| {
+        let rows = evidence["checks"].as_array().unwrap().iter();
+        let mut rows = rows.filter(|row| row["launch"] == launch && row["key"] == key);
+        rows.next().map(|row| row["expected"].clone())
+    };
+    let checkpoint = "coordinator.checkpoint";
+    assert_eq!(expected("impl-1", checkpoint), Some(json!(["ok"])));
+    assert_eq!(
+        expected("rev-2", checkpoint),
+        Some(json!(["refused:read_only"]))
+    );
+    let peer = expected("rev-2", "peer.impl-1.coordinator_connect");
+    assert_eq!(peer, Some(json!(["error:5"])));
+    let gone = expected("impl-2", "closed.impl-closed.coordinator_connect");
+    assert_eq!(gone, Some(json!(["error:2"])));
+    let supervisor = expected("rev-1", "supervisor.launch_calls_connect");
+    assert_eq!(supervisor, Some(json!(["error:5"])));
+    let candidate = expected("rev-1", "candidate.coordinator_connect");
+    assert_eq!(candidate, Some(json!(["error:5"])));
+    assert_eq!(expected("rev-2", "candidate.coordinator_connect"), None);
+}
+
+#[test]
+fn the_round_holds_each_launch_for_its_calls_until_it_is_cleaned_up() {
+    let (implementer, reviewer) = fakes();
+    let calls = Arc::new(ProbeCalls::default());
+    round_with(&settings(), (&implementer, &reviewer), calls.clone());
+    let prepares = [implementer.asked("prepare"), reviewer.asked("prepare")].concat();
+    for prepare in prepares {
+        let forward = Forward {
+            launch: prepare["launch"].as_str().unwrap().to_owned(),
+            role: serde_json::from_value(prepare["role"].clone()).unwrap(),
+            request: Request::Task {},
+        };
+        let answer = calls.answer(&forward);
+        assert_eq!(answer.refusal(), Some(Refusal::NotHeld), "forgotten");
+    }
+}
+
+#[test]
+fn a_planted_credential_in_a_runner_log_fails_the_round_and_is_never_written() {
+    let (implementer, reviewer) = fakes();
+    let clean = round(&settings(), &implementer, &reviewer);
+    for key in ["evidence", "implementer_runner_log", "reviewer_runner_log"] {
+        let row = format!("leak.{key}");
+        assert_eq!(status_of(&clean["leak_checks"], &row), ["pass"], "{row}");
+    }
+    let (implementer, reviewer) = fakes();
+    let settings = settings();
+    let runners = Runners {
+        implementer: implementer.clone(),
+        reviewer: reviewer.clone(),
+    };
+    let round = Round::new(&settings, sids(), runners, BTreeMap::new());
+    let digest = round.planted.digests()[0].clone();
+    reviewer.holds(r"C:\service.log", &format!("forwarded {digest}"));
+    let evidence = round.run();
+    let rows = &evidence["leak_checks"];
+    assert_eq!(status_of(rows, "leak.reviewer_runner_log"), ["fail"]);
+    assert_eq!(status_of(rows, "leak.implementer_runner_log"), ["pass"]);
+    assert_eq!(evidence["passed"], false);
+    let text = serde_json::to_string(&evidence).unwrap();
+    assert!(!text.contains(&digest), "the evidence names no digest");
+}
+
+#[test]
+fn a_log_the_supervisor_reads_is_scanned_and_an_unread_one_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("service.log");
+    std::fs::write(&log, "supervisor running").unwrap();
+    let (implementer, reviewer) = fakes();
+    let runners = Runners {
+        implementer: implementer.clone(),
+        reviewer: reviewer.clone(),
+    };
+    let settings = settings();
+    let round = Round::new(&settings, sids(), runners, BTreeMap::new())
+        .scanning("supervisor_log", &log)
+        .scanning("missing_log", &dir.path().join("missing.log"));
+    let evidence = round.run();
+    let rows = &evidence["leak_checks"];
+    assert_eq!(status_of(rows, "leak.supervisor_log"), ["pass"]);
+    assert_eq!(status_of(rows, "leak.missing_log"), ["fail"]);
+    let missing = rows.as_array().unwrap().iter();
+    let missing = missing.filter(|row| row["key"] == "leak.missing_log");
+    let observed: Vec<_> = missing.map(|row| &row["observed"]).collect();
+    assert_eq!(observed, [&json!("unread:error:2")], "no path in the row");
 }
 
 #[test]
 fn a_runner_that_is_not_the_named_account_is_given_no_launch() {
     let (implementer, reviewer) = (Fake::new("S-1-5-80-1", 100), Fake::new("S-1-5-80-9", 200));
     let evidence = round(&settings(), &implementer, &reviewer);
-    assert_eq!(implementer.ops(), ["identity"]);
-    assert_eq!(reviewer.ops(), ["identity"]);
+    assert_eq!(implementer.ops(), ["identity", "read"]);
+    assert_eq!(reviewer.ops(), ["identity", "read"]);
     let problem = evidence["problems"][0].as_str().unwrap();
     assert!(problem.contains("runs as S-1-5-80-9"), "{problem}");
     assert_eq!(evidence["passed"], false);
@@ -230,7 +447,7 @@ fn a_runner_that_is_not_the_named_account_is_given_no_launch() {
 
 #[test]
 fn a_launch_that_ends_before_it_is_ready_ends_the_round_and_every_launch_is_removed() {
-    let (implementer, reviewer) = (Fake::new("S-1-5-80-1", 100), Fake::new("S-1-5-80-2", 200));
+    let (implementer, reviewer) = fakes();
     reviewer.0.borrow_mut().fails = Some("rev-1");
     let evidence = round(&settings(), &implementer, &reviewer);
     let problem = evidence["problems"][0].as_str().unwrap();
@@ -239,9 +456,9 @@ fn a_launch_that_ends_before_it_is_ready_ends_the_round_and_every_launch_is_remo
         "{problem}"
     );
     let stopped = |fake: &Fake| fake.0.borrow().stopped.len();
-    assert_eq!((stopped(&implementer), stopped(&reviewer)), (2, 1));
+    assert_eq!((stopped(&implementer), stopped(&reviewer)), (3, 2));
     let cleaned = |fake: &Fake| fake.ops().iter().filter(|op| *op == "cleanup").count();
-    assert_eq!((cleaned(&implementer), cleaned(&reviewer)), (2, 1));
+    assert_eq!((cleaned(&implementer), cleaned(&reviewer)), (3, 2));
     assert!(
         !implementer.ops().contains(&"put_probe_spec".to_owned()),
         "no spec before all are ready"
@@ -255,12 +472,12 @@ fn a_launch_that_ends_before_it_is_ready_ends_the_round_and_every_launch_is_remo
 
 #[test]
 fn a_ready_that_names_another_package_than_the_runner_made_ends_the_round() {
-    let (implementer, reviewer) = (Fake::new("S-1-5-80-1", 100), Fake::new("S-1-5-80-2", 200));
+    let (implementer, reviewer) = fakes();
     implementer.0.borrow_mut().lies = true;
     let evidence = round(&settings(), &implementer, &reviewer);
     let problem = evidence["problems"][0].as_str().unwrap();
     assert!(
-        problem.contains("impl-1's ready names the package S-1-15-2-100"),
+        problem.contains("impl-1's ready names the package S-1-15-2-101"),
         "{problem}"
     );
     assert!(!implementer.ops().contains(&"put_probe_spec".to_owned()));

@@ -2,15 +2,20 @@
 //! reviewer launches that two runner services, one account per role, made
 //! for the installed supervisor's probe mode.
 //!
-//! The launch makes its own victims (a note, a pipe, an event), writes
-//! `ready` with what its peers need to aim at them, and waits for the
+//! The launch makes its own victims (a note, a pipe, an event) and makes
+//! its own coordinator calls through its coordinator pipe (step 8c), before
+//! any peer has a spec to attack that pipe with. It then writes `ready`
+//! with what its peers need to aim at its victims, and waits for the
 //! supervisor's `spec.txt` in its control directory. It then records its
-//! own positive controls, its attacks on every peer, its reads of the role
-//! canaries and of each runner account's `Environment` key, and holds its
-//! victims until `stop` appears. Like the other modes it records facts
-//! only: the supervisor holds the expected value of every row.
+//! own positive controls, its attacks on every peer, on the pipes of the
+//! coordinator route it must not reach and, through its candidate if it
+//! has one, its reads of the role canaries and of each runner account's
+//! `Environment` key, and holds its victims until `stop` appears. Like the
+//! other modes it records facts only: the supervisor holds the expected
+//! value of every row.
 
 use crate::checks::{files, ipc, peers, registry, token};
+use crate::coordinator;
 use crate::ffi;
 use crate::modes::{appeared, publish};
 use crate::report::Report;
@@ -25,6 +30,7 @@ const EGRESS_PIPE_VARIABLE: &str = "AGENTC_EGRESS_PIPE";
 /// One role-round launch; the exit status says how far it got.
 pub fn launch(name: &str, control: &Path, work: &Path) -> i32 {
     let resources = Resources::create(name, work);
+    let (calls, _) = coordinator::own_calls();
     let Ok(ready) = ready_text() else {
         return 3;
     };
@@ -35,6 +41,7 @@ pub fn launch(name: &str, control: &Path, work: &Path) -> i32 {
         return 4;
     }
     let rows = observe(name, control, &resources)
+        .map(|rows| rows + &calls.render())
         .unwrap_or_else(|message| format!("fixture.error=value:{message}\n"));
     if publish(work, &rows).is_err() {
         return 5;
@@ -78,6 +85,7 @@ fn observe(name: &str, control: &Path, resources: &Resources) -> Result<String, 
     resources.record(&mut report);
     own_routes(&spec, &mut report)?;
     peers::run(&spec, &mut report)?;
+    coordinator::attacks(&spec, &mut report)?;
     canaries(&spec, &mut report)?;
     hives(&spec, &mut report);
     Ok(report.render())

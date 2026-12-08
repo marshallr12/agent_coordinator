@@ -12,11 +12,14 @@
 //! service over its pipe ([`super::remote::RemoteHost`]) and run the
 //! configured fixture command. With the role probe enabled (alone), the
 //! service runs one probe round through both runners
-//! ([`super::probe_round`]) and then takes no work. The stand-in's work comes from a local
+//! ([`super::probe_round`]) and then takes no work; during the round it
+//! serves its launch-calls pipe ([`LaunchCallsServer`]) with the probe's
+//! answerer ([`ProbeCalls`]), which answers the round's launches without a
+//! coordinator or a credential. The stand-in's work comes from a local
 //! queue; a coordinator's from its project, claimed with the supervisor's
 //! own credential ([`crate::service::coordinator`]). With a coordinator the
-//! service also serves its launch-calls pipe ([`LaunchCallsServer`]), which
-//! answers each launch's own coordinator calls with its role's credential,
+//! service serves its launch-calls pipe while the loop runs, answering
+//! each launch's own coordinator calls with its role's credential,
 //! and names every credential it holds in each launch's `prepare` so that
 //! no candidate may carry one. With neither the
 //! service claims nothing, because no provider harness is supported on
@@ -26,6 +29,7 @@ use super::authority_pipe::AuthorityServer;
 use super::job::Limits;
 use super::launch_calls_pipe::LaunchCallsServer;
 use super::launcher::LaunchSpec;
+use super::probe_round::ProbeCalls;
 use super::process::Command;
 use super::remote::{PipeLink, RemoteHost};
 use super::scm::{self, Host};
@@ -83,7 +87,7 @@ fn serve(config: &Config, host: &Host) -> Result<bool> {
     eprintln!("agentc-supervisor windows-service: supervisor running");
     let pace = ServicePace::new(host, &settings);
     if settings.probe.enabled {
-        super::probe_round::serve(&settings, environment())?;
+        probe(&settings)?;
         without_harness(&config, host, pace)?;
     } else if settings.stand_in.enabled {
         with_stand_in(&config, &settings, host, pace)?;
@@ -94,6 +98,15 @@ fn serve(config: &Config, host: &Host) -> Result<bool> {
     }
     eprintln!("agentc-supervisor windows-service: supervisor stopped");
     Ok(true)
+}
+
+/// Runs the probe round once, serving the launch-calls pipe meanwhile with
+/// the probe's answerer, which holds the round's launches and calls no
+/// coordinator. The pipe is removed once the round has ended.
+fn probe(settings: &SupervisorSettings) -> Result<()> {
+    let calls = Arc::new(ProbeCalls::default());
+    let _calls = Serving::launch_calls(settings, calls.clone())?;
+    super::probe_round::serve(settings, environment(), calls)
 }
 
 /// The loop's configuration: this service's state directory and, while
