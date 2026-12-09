@@ -14,7 +14,9 @@
 //!
 //! One test **registers, starts, stops and deletes five services**: it
 //! installs a throwaway host, updates it to a second build, rolls it back
-//! and uninstalls it, all through the built binary. It is ignored and also
+//! and uninstalls it, all through the built binary. Its install adds a
+//! persistent launch network policy to the Windows filter engine, under keys
+//! of its own, and its uninstall removes it. It is ignored and also
 //! refuses to run unless `AGENTC_INSTALLER_STARTS_SERVICES=1` is set: a
 //! machine's owner must ask for it. Its host has a random service prefix
 //! and lives in `C:\agentc-t<id>`, beside any real host. Windows keeps the
@@ -787,7 +789,7 @@ fn every_start_logged(host: &Registered) -> bool {
 }
 
 #[test]
-#[ignore = "registers, starts, stops and deletes five services; needs the owner's consent and an elevated session"]
+#[ignore = "registers, starts, stops and deletes five services and adds and removes a persistent WFP policy; needs the owner's consent and an elevated session"]
 fn a_registered_host_updates_rolls_back_and_uninstalls() {
     if !asked_to_start() || !elevated("the registered host") {
         return;

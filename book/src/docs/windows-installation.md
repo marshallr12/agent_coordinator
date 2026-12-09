@@ -316,7 +316,7 @@ their defaults are empty, which has a runner ask for no launch network
 policy: they name the host's service prefix, from which the policy's keys
 follow, and the two runner accounts the policy applies to. A runner that has
 them prepares and starts a launch only while the filter engine holds the
-whole policy (see [the launch network policy](windows-host-design.md#step-8e-the-launch-network-policy)).
+whole policy (see [the launch network policy](windows-host-design.md#step-8e-the-launch-network-policy-decided-2026-12-08)).
 
 With a coordinator, the file also has a `[windows_supervisor.coordinator]`
 table: `enabled = true`, `service_url`, `project_id` and `fixture` as

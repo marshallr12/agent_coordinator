@@ -3,16 +3,21 @@
 //!
 //! The tests that only run `status` change nothing and run anywhere. The
 //! one that installs **registers five services** with the Service Control
-//! Manager, so it is ignored and also refuses to run unless
+//! Manager and **adds a persistent launch network policy** to the Windows
+//! filter engine, under keys of its own that name only its own services'
+//! accounts, so it is ignored and also refuses to run unless
 //! `AGENTC_INSTALLER_REGISTERS_SERVICES=1` is set: a machine's owner must
 //! ask for it. It needs an elevated session. It installs beside any real
 //! host, never over it: a random service prefix and a temporary program
 //! and state tree. The services are never started, the key is synthetic,
-//! and the services and the tree are removed when the test ends.
+//! and the services, the policy and the tree are removed when the test ends.
 #![cfg(windows)]
 
 use agentc_supervisor::host_runtime::windows::installer::tokens;
 use agentc_supervisor::host_runtime::windows::scm;
+use agentc_supervisor::host_runtime::windows::wfp::Engine;
+use agentc_supervisor::host_runtime::windows::wfp::policy::{Keys, Policy, State};
+use agentc_supervisor::windows_installer::service_sid::service_sid;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -104,6 +109,14 @@ impl Fixture {
         self.text("downloaded.pem")
     }
 
+    /// This installation's launch network policy: its own keys, and the
+    /// accounts of its two runners.
+    fn policy(&self) -> Policy {
+        let runners = ["runner-implementer", "runner-reviewer"];
+        let accounts = runners.map(|role| service_sid(&self.service(role)));
+        Policy::new(Keys::of(&self.prefix), &accounts).unwrap()
+    }
+
     /// Whether any of the five services is registered.
     fn any_registered(&self) -> bool {
         ROLES
@@ -113,11 +126,15 @@ impl Fixture {
 }
 
 impl Drop for Fixture {
-    /// Deletes whatever services the test registered; the temporary
-    /// directory removes the tree.
+    /// Deletes whatever services the test registered and removes its
+    /// network policy, when this session may open the filter engine to
+    /// write; the temporary directory removes the tree.
     fn drop(&mut self) {
         for role in ROLES {
             sc(&["delete", &self.service(role)]);
+        }
+        if let Ok(engine) = Engine::open(false) {
+            let _ = self.policy().remove(&engine);
         }
     }
 }
@@ -551,11 +568,31 @@ fn nothing_holds_the_key(fixture: &Fixture) {
     );
 }
 
-/// Registers five throwaway services, so it runs only when the machine's
+/// Removes the installation's network policy from the filter engine, then
+/// checks that `status` names it and changes nothing and that `install`
+/// puts back exactly it, readable by both runner accounts.
+fn policy_drift_is_reported_then_repaired(fixture: &mut Fixture) {
+    let (policy, engine) = (fixture.policy(), Engine::open(false).unwrap());
+    assert_eq!(policy.audited(&engine).unwrap(), State::Present);
+    assert!(policy.remove(&engine).unwrap());
+    let status = fixture.run("status", &[]);
+    assert_eq!(status.code, 1, "{}", status.errors);
+    let expected = ["apply_network_policy"];
+    assert_eq!(actions(&status.report["pending"]), expected);
+    assert_eq!(policy.audited(&engine).unwrap(), State::Absent);
+    let repair = fixture.run("install", &[]);
+    assert_eq!(repair.code, 0, "{}", repair.errors);
+    assert_eq!(actions(&repair.report["applied"]), expected);
+    assert_eq!(policy.audited(&engine).unwrap(), State::Present);
+    assert_eq!(fixture.run("status", &[]).code, 0);
+}
+
+/// Registers five throwaway services and adds a network policy of its own
+/// to the filter engine, so it runs only when the machine's
 /// owner asks: `AGENTC_INSTALLER_REGISTERS_SERVICES=1 cargo test -p
 /// agentc-supervisor --test windows_installer -- --ignored`.
 #[test]
-#[ignore = "registers five services; needs the owner's consent and an elevated session"]
+#[ignore = "registers five services and adds a persistent WFP policy; needs the owner's consent and an elevated session"]
 fn install_registers_the_host_once_and_repairs_only_what_drifts() {
     if !asked_for() {
         return;
@@ -573,7 +610,7 @@ fn install_registers_the_host_once_and_repairs_only_what_drifts() {
     assert_eq!(first.code, 0, "{}\n{}", first.errors, first.report);
     assert_eq!(
         actions(&first.report["applied"]).len(),
-        32,
+        33,
         "{}",
         first.report
     );
@@ -602,5 +639,6 @@ fn install_registers_the_host_once_and_repairs_only_what_drifts() {
     drift_is_reported_then_repaired(&mut fixture);
     drift_services(&fixture);
     service_drift_is_reported_then_repaired(&mut fixture);
+    policy_drift_is_reported_then_repaired(&mut fixture);
     nothing_holds_the_key(&fixture);
 }

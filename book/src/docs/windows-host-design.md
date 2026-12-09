@@ -2380,6 +2380,137 @@ this step's own remainder is the run with real credentials (the
 follow-up task above), and whether a candidate reaches the provider
 credential its harness holds is step 8d's half of that row.
 
+#### Step 8e: the launch network policy (decided 2026-12-08)
+
+Task `bcbd3f91-17b6-459f-a2e5-3dbb337dfdaa`, on MiniAir.
+
+Until this step a launch was kept off the network only by its token: an
+AppContainer with no network capability. Nothing was installed that would
+still refuse it a socket if that ever changed, and a stopped firewall
+service was untested. This step has `windows-host install` put a Windows
+Filtering Platform (WFP) policy into the filter engine, and has each
+runner refuse to begin a launch without it.
+
+**The owner's decision.** The task asked for a policy keyed to the launches'
+package SIDs. Every launch gets a new AppContainer profile named by a new
+UUID, so its package SID does not exist when the host is installed. The
+choice put to the owner on 2026-12-08 was a persistent policy keyed to the
+runner accounts, filters added per launch by package SID, or both. The
+owner chose the first: one persistent policy keyed to the two runner
+accounts, which every launch runs as.
+
+**What a filter matches.** A dynamic-session spike on MiniAir (2026-12-08,
+elevated, as the owner, each launch given `internetClient` so that only the
+test's filter could refuse it, filters scoped to one remote IPv4 address at
+`FWPM_LAYER_ALE_AUTH_CONNECT_V4`) found:
+
+| Conditions | The launch | The host process |
+| --- | --- | --- |
+| None | connected | connected |
+| `ALE_PACKAGE_ID` equals the launch's package | error 10013 | connected |
+| `ALE_USER_ID` matches `O:SYG:SYD:(A;;CC;;;ACCOUNT)` | connected | error 10013 |
+| The same descriptor plus `(A;;CC;;;AC)(A;;CC;;;S-1-15-2-2)` | error 10013 | error 10013 |
+| That descriptor, and `ALE_PACKAGE_ID` not equal to `S-1-0-0` | error 10013 | connected |
+
+A descriptor that names only the account does not match a less-privileged
+AppContainer token of that account; it does once it also grants the group
+of all packages and of all restricted packages. The package condition then
+leaves alone every process of the account that is not in an AppContainer,
+which is how the runner services themselves keep their network.
+
+**The policy.** One provider, one sublayer of the highest weight and eight
+filters, all persistent, each filter a block that no other sublayer can
+undo (`FWPM_FILTER_FLAG_CLEAR_ACTION_RIGHT`). The filters sit at the ALE
+connect, receive-accept, listen and resource-assignment layers, for IPv4
+and for IPv6, and carry the last row's two conditions with both runner
+accounts in the descriptor. They name no address, port or protocol, so
+TCP, UDP, DNS, loopback and the local network are all covered. A launch
+reaches its brokers over named pipes, which these layers do not filter.
+Every object has a fixed key derived from the host's service prefix
+(`windows_installer/network_policy.rs`), so the default host has the same
+keys on every machine and a test host installed beside it has its own.
+Each filter stores a mark: the policy's version, its descriptor and
+whether it is narrowed to one package, which only a test's policy is.
+
+**Who may read it.** On MiniAir the filter engine and its filter, provider
+and sublayer containers grant everyone only the rights to open the engine
+and to be classified (`(A;OICI;RPDT;;;WD)`); reading a filter takes an
+administrator or one of the firewall's own services. A runner is neither,
+and a runner that could not read the policy could not check it. Each
+object is therefore added with an access list that lets the two runner
+accounts read it, `D:(A;;LO;;;RUNNER)(A;;LO;;;REVIEWER)`, passed to the
+call that adds the object so that the whole policy is still one
+transaction. Windows keeps the entries the object inherits. Nothing about
+the engine itself, or about any other object, is changed.
+
+**The installer.** The desired state names the policy. `install` observes
+it, and plans one change, `apply_network_policy`, when the engine holds
+none of it or holds it damaged: an object missing, a filter at another
+layer or sublayer, not a final block, not persistent, with other
+conditions or another mark, or an access list that does not let a runner
+account read it. The change replaces whatever is under the policy's keys
+with the whole policy. It is planned after the files and before the first
+service is registered, so an install that stops part-way leaves no runner
+without it. `status` reports the same change as pending and changes
+nothing. `uninstall` removes the policy after it has deleted the services,
+finds it by the prefix alone, and writes nothing to the engine when the
+engine holds none of it. `update` and `rollback` do not touch the policy
+or the configuration: a host installed before this step gets the policy,
+and its runners the two entries below, from the next `install`.
+
+**The runners.** `[windows_service]` and `[windows_reviewer_service]` each
+have `network_policy`, the service prefix whose policy the runner asks for,
+and `network_policy_accounts`, the accounts it names. Both are empty in
+code, which has a runner ask for no policy, as in development and in the
+native tests; the installer writes both for both runners. A runner that
+has them opens a session with the engine and reads the policy by key
+before it prepares a launch and again before it starts one. Unless every
+object is there and as installed, it does neither, and answers the
+supervisor with the refusal `network_policy_not_in_place` and what it
+found. A policy that was removed, a damaged one, an object it may no
+longer read, and an engine that does not answer (the Base Filtering Engine
+stopped) are all the same refusal. A launch that already runs is not
+ended: its token has no network capability, as before this step.
+
+**Shown in development, on MiniAir, elevated, as the owner.** These are
+checks of the mechanism in dynamic sessions, which Windows empties when
+the session ends; none is acceptance evidence.
+
+- The spike's table above.
+- The policy narrowed to one launch's package: that launch's TCP connection
+  and its listener both failed with error 10013 while a second launch and
+  the host process connected. The policy read back as absent before it was
+  applied, present after, damaged when read as another policy under the
+  same keys, and absent once removed.
+- A token of the owner's account with the administrators group deny-only
+  and its privileges removed, which is how a service's virtual account
+  stands to the engine, read all eight filters of a policy that names the
+  account. Once one filter's access list no longer named it, the
+  installer's reading reported that filter and the token was refused it
+  with error 5.
+- The same token, before any access list named it, was refused a filter
+  with error 5: the default access list does not let a runner read.
+
+The platform-neutral tests cover the plan's order, that a failed policy
+change registers no service, that `status` reports and `install` repairs
+only the policy, that a second install changes nothing, that `uninstall`
+removes it after the services and once, and that each runner is told to
+ask for exactly the policy the installer installs.
+
+**Not yet shown.** Everything the acceptance criteria ask of the installed
+host: the policy installed, reported and repaired by the installed binary
+and removed by its uninstall; a launch of each real runner account denied
+direct TCP and UDP over IPv4 and IPv6, DNS, loopback and the local network
+while its broker route works, also with every firewall profile disabled
+and with the firewall service (`MpsSvc`) stopped; and the runners refusing
+new launches once the policy is removed or damaged while the services run.
+The development checks ran as the owner, with launches that were given a
+network capability, in dynamic sessions; none of them counts toward those.
+
+**Status.** Built and tested natively in development; the installed run
+is outstanding. The step 7d row for `check_egress` and the parent's
+criterion 5 stay *In part* until it is recorded here.
+
 ## Local broker contracts
 
 Named pipes are local-only, reject remote clients, and have an explicit DACL.
