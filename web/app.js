@@ -3010,13 +3010,29 @@
     view.finish('Record reconciliation', (values, dialog) => { dialog.close(); workflowMutation(`${projectPath()}/workflow-activities/${encodeURIComponent(activity.id)}/publication-reconciliation`, {submission_id:submission.id, ...Object.fromEntries(values)}, 'publication reconciliation'); });
   }
 
+  // What the integrator last reported about an entry's declared input paths (the service cannot read the
+  // repository, so only the integrator's mirror can say a path is absent). Text, not colour, carries it.
+  function inputObservationStatus(policy, identity, saved, typed) {
+    const current = typed.split('\n').map(line => line.trim()).filter(Boolean);
+    if (!current.length) return {text: '', warn: false};
+    if (current.length !== saved.length || current.some((path, index) => path !== saved[index])) return {text: 'Not yet checked: edited paths are checked on the next integrator cycle after saving.', warn: false};
+    const seen = (policy.input_observations || []).filter(item => item.roster_revision === policy.revision && (item.checks || []).some(entry => entry.identity === identity));
+    if (!seen.length) return {text: 'Not yet checked: the integrator has not reported on these paths for this roster revision; it checks on its next cycle.', warn: false};
+    const lines = [], absent = [];
+    for (const item of seen) {
+      const missing = item.checks.find(entry => entry.identity === identity).missing.filter(path => saved.includes(path)), where = `the tip of ${item.target_branch} (${String(item.x).slice(0, 12)})`;
+      if (missing.length) absent.push(`Warning: not found at ${where}: ${missing.join(', ')}`); else lines.push(`All declared paths exist at ${where}.`);
+    }
+    return {text: (absent.length ? absent : lines).join(' '), warn: absent.length > 0};
+  }
+
   async function openWorkflowSettings() {
     const projectId = state.projectId, currentActor = actorId();
     if (!projectId) { setGlobalAlert('Choose a project before opening its settings.', 'error'); return; }
     try {
       const [policyReply, orientationReply] = await Promise.all([
         request(`${projectPath(projectId)}/workflow-policy`).catch(error => {
-          if (error.code === 'workflow_policy_required') return {data:{revision:0,canonical_repository_key:'',required_checks:[]}};
+          if (error.code === 'workflow_policy_required') return {data:{revision:0,canonical_repository_key:'',required_checks:[],input_observations:[]}};
           throw error;
         }),
         request(`${projectPath(projectId)}/orientation`)
@@ -3046,6 +3062,9 @@
         const inputsWrap = el('div', 'check-inputs'), inputsId = `check-${row.dataset.row}-inputs`, inputsCaption = el('label', '', 'Declared inputs (optional, one path per line)'), inputsField = el('textarea');
         inputsCaption.htmlFor = inputsId; inputsField.id = inputsId; inputsField.name = 'inputs'; inputsField.rows = 2; inputsField.spellcheck = false; inputsField.value = (check.inputs || []).join('\n');
         add(inputsWrap, inputsCaption); add(inputsWrap, inputsField); contextualHelp(inputsWrap, inputsField, 'Declared inputs', SETUP_HELP.inputs, helpPanels);
+        const savedInputs = check.inputs || [], savedIdentity = check.identity, inputStatus = el('p', 'muted check-input-status'); inputStatus.setAttribute('role', 'status'); add(inputsWrap, inputStatus);
+        const showStatus = () => { const status = inputObservationStatus(policy, savedIdentity, savedInputs, inputsField.value); setText(inputStatus, status.text); inputStatus.className = `${status.warn ? 'inline-alert warning' : 'muted'} check-input-status`; show(inputStatus, Boolean(status.text)); };
+        inputsField.addEventListener('input', showStatus); showStatus();
         const remove = el('button', 'button subtle', 'Remove'); remove.type = 'button'; remove.addEventListener('click', () => row.remove()); add(row, remove); add(row, inputsWrap); add(row, helpPanels); add(rows, row);
       };
       const checks = policy.required_checks || []; (checks.length ? checks : [{}]).forEach(addRow);

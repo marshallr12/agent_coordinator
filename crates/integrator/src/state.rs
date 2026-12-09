@@ -130,6 +130,10 @@ pub struct LoopState {
     /// Pushes the remote refused, per [`LoopState::refusal_key`].
     #[serde(default)]
     refusals: BTreeMap<String, PushRefusal>,
+    /// The last input observation posted per target key, as a fingerprint of
+    /// what it said; per process, so a restart posts each target once more.
+    #[serde(skip)]
+    input_posts: BTreeMap<String, String>,
     /// A detail for this cycle's log line; never persisted.
     #[serde(skip)]
     note: Option<String>,
@@ -331,6 +335,17 @@ impl LoopState {
     /// The results recorded by [`LoopState::record_published`] for `target`.
     pub fn published(&self, target: &str) -> &[Published] {
         self.published.get(target).map_or(&[], Vec::as_slice)
+    }
+
+    /// The fingerprint of the last input observation posted for `target`.
+    pub fn input_post(&self, target: &str) -> Option<&str> {
+        self.input_posts.get(target).map(String::as_str)
+    }
+
+    /// Remembers that the input observation `fingerprint` was posted for
+    /// `target`.
+    pub fn record_input_post(&mut self, target: &str, fingerprint: String) {
+        self.input_posts.insert(target.into(), fingerprint);
     }
 
     /// Remembers the latest observed tip.

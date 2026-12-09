@@ -59,7 +59,7 @@ fn file_checks(mirror: &Path, t0: &str, path: &str) -> Result<Vec<RosterCheck>> 
 /// `inputs`, or none when it has no entry, none declared, or any declared
 /// path is not a plain relative file path (a malformed declaration never
 /// widens what may land).
-fn declared_inputs(service: &ServiceRoster, identity: &str) -> Vec<String> {
+pub(crate) fn declared_inputs(service: &ServiceRoster, identity: &str) -> Vec<String> {
     let entry = service
         .required_checks
         .iter()

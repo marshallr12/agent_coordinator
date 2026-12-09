@@ -14,6 +14,7 @@ mod exempt;
 mod flake;
 mod gates;
 mod git;
+mod inputs;
 mod integrate;
 mod landing;
 mod local_actions;

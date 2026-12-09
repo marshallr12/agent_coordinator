@@ -55,6 +55,8 @@ struct Mock {
     exemption_refusal: Option<String>,
     /// The exemptions the mock recorded.
     exemptions: Vec<Value>,
+    /// The input observations the mock accepted, in order.
+    input_observations: Vec<Value>,
     /// The `target-passed` bodies the mock accepted, with the report id.
     target_passed: Vec<Value>,
     results: Vec<Value>,
@@ -336,6 +338,18 @@ async fn exemptions(
     })
 }
 
+/// Stores each input observation.
+async fn input_observations(
+    State(mock): State<Shared>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Reply {
+    idempotent(&mock, &headers, body, |mock, body| {
+        mock.input_observations.push(body.clone());
+        ok(body.clone())
+    })
+}
+
 /// Resolves the report and records the passing run.
 async fn target_passed(
     State(mock): State<Shared>,
@@ -447,6 +461,10 @@ async fn serve(mock: Shared) -> String {
             post(target_passed),
         )
         .route(&format!("{base}/exemptions"), post(exemptions))
+        .route(
+            &format!("{base}/input-observations"),
+            post(input_observations),
+        )
         .route(&format!("{base}/human-ships"), post(human_ships))
         .route(
             &format!("{base}/reverts/{{id}}/candidate"),
@@ -2345,6 +2363,50 @@ async fn declared_harness(inputs: &[&str]) -> (Harness, Remote) {
     let (h, remote) = pinned_harness().await;
     h.mock.lock().unwrap().roster_inputs = inputs.iter().map(|p| (*p).to_owned()).collect();
     (h, remote)
+}
+
+#[tokio::test]
+async fn a_declared_input_missing_at_the_tip_is_observed_once() {
+    let (remote, _) = seeded_remote();
+    commit(&remote.source, "Cargo.lock", "lock\n");
+    git(&remote.source, &["push", "--quiet", "origin", "main"]);
+    let mut h = Harness::idle(&remote).await;
+    h.checks(None, &RULES);
+    h.mock.lock().unwrap().roster_inputs = vec!["Cargo.lock".into(), "missing.toml".into()];
+    assert_eq!(h.cycle().await, Step::Idle);
+    let tip = remote_main(&remote);
+    let posted = h.peek(|m| m.input_observations.clone());
+    assert_eq!(posted.len(), 1, "{posted:?}");
+    assert_eq!(
+        posted[0],
+        json!({"repository_url": remote.url, "target_branch": "main", "x": tip,
+            "roster_revision": 1, "checks": [{"identity": "tests", "missing": ["missing.toml"]}]})
+    );
+    assert_eq!(h.cycle().await, Step::Idle);
+    assert_eq!(h.peek(|m| m.input_observations.len()), 1, "unchanged");
+    let moved = advance_main(&remote, "other.txt");
+    assert_eq!(h.cycle().await, Step::Idle);
+    let posted = h.peek(|m| m.input_observations.clone());
+    assert_eq!(posted.len(), 2, "a moved tip is observed again");
+    assert_eq!(posted[1]["x"], json!(moved));
+    commit(&remote.source, "missing.toml", "now here\n");
+    git(&remote.source, &["push", "--quiet", "origin", "main"]);
+    assert_eq!(h.cycle().await, Step::Idle);
+    let posted = h.peek(|m| m.input_observations.clone());
+    assert_eq!(
+        posted[2]["checks"],
+        json!([{"identity": "tests", "missing": []}]),
+        "an input that now exists is reported as nothing missing"
+    );
+}
+
+#[tokio::test]
+async fn no_declared_inputs_post_no_observation() {
+    let (remote, _) = seeded_remote();
+    let mut h = Harness::idle(&remote).await;
+    h.checks(None, &RULES);
+    assert_eq!(h.cycle().await, Step::Idle);
+    assert!(h.peek(|m| m.input_observations.is_empty()));
 }
 
 /// Runs cycles until one is not `ChecksPending`, at most `limit`.

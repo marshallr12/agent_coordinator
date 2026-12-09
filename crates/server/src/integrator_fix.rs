@@ -18,6 +18,11 @@
 //!   recording and again when push authority is asked, from the service's own
 //!   records: the roster's declared inputs, the receipts of the check on R,
 //!   and the target report. A forged or stale record never passes.
+//!
+//! A fourth, advisory part: the integrator reports which declared input paths
+//! are absent at each target tip (`POST …/integrator/input-observations`), the
+//! one tree fact only its mirror can read, so the Required checks dialog can
+//! warn about a mistyped path. It never affects an exemption.
 use crate::{
     auth::Auth,
     error::AppError,
@@ -56,6 +61,10 @@ pub fn routes() -> Router<AppState> {
         .route(
             "/api/v1/projects/{p}/integrator/exemptions",
             post(record_exemption),
+        )
+        .route(
+            "/api/v1/projects/{p}/integrator/input-observations",
+            post(record_input_observation),
         )
 }
 
@@ -706,4 +715,122 @@ async fn subject_task(c: &mut SqliteConnection, result: &str) -> Result<Value, A
     Ok(row.map_or(Value::Null, |row| {
         json!({"task_id": row.get::<String, _>("id"), "title": row.get::<String, _>("title")})
     }))
+}
+
+/// The most checks one input observation may name.
+const MAX_OBSERVED_CHECKS: usize = 100;
+
+/// One check's declared input paths that are absent at the observed tip.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ObservedCheck {
+    identity: String,
+    missing: Vec<String>,
+}
+
+/// The integrator's report of declared input paths absent at a target tip.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct InputObservation {
+    repository_url: String,
+    target_branch: String,
+    x: String,
+    roster_revision: i64,
+    checks: Vec<ObservedCheck>,
+}
+
+impl InputObservation {
+    /// Checks identities and bounds before any state is read.
+    fn validate(&self) -> Result<(), AppError> {
+        bounded(&self.repository_url, "repository_url", 500, true)?;
+        bounded(&self.target_branch, "target_branch", 255, true)?;
+        revision(&self.x, "x")?;
+        if self.roster_revision < 1 {
+            return Err(AppError::bad_request(
+                "roster_revision must be a positive revision.",
+            ));
+        }
+        if self.checks.len() > MAX_OBSERVED_CHECKS {
+            return Err(AppError::bad_request(&format!(
+                "checks must name at most {MAX_OBSERVED_CHECKS} checks."
+            )));
+        }
+        for (index, check) in self.checks.iter().enumerate() {
+            bounded(&check.identity, "identity", 200, true)?;
+            if self.checks[..index]
+                .iter()
+                .any(|other| other.identity == check.identity)
+            {
+                return Err(AppError::bad_request("Each identity may appear once."));
+            }
+            coordinator_core::validate_check_inputs(&check.missing)
+                .map_err(|reason| AppError::bad_request(&reason))?;
+        }
+        Ok(())
+    }
+}
+
+/// `POST …/integrator/input-observations`: stores the declared input paths
+/// the integrator found absent at a target's tip, one row per project and
+/// target (a newer observation replaces the older one).
+async fn record_input_observation(
+    State(s): State<AppState>,
+    auth: Auth,
+    Path(p): Path<String>,
+    headers: HeaderMap,
+    body: Result<Json<InputObservation>, JsonRejection>,
+) -> Reply {
+    let input = payload(body)?;
+    input.validate()?;
+    let op = format!("POST /api/v1/projects/{p}/integrator/input-observations");
+    let mut m = Mutation::begin(&s, &auth, &headers, &op, &input).await?;
+    if let Some(v) = m.replay.take() {
+        return Ok(response(v));
+    }
+    require_integrator_project(&mut m.tx, &p).await?;
+    let checks = serde_json::to_string(&input.checks)?;
+    sqlx::query("INSERT INTO integrator_input_observations(project_id,repository_url,target_branch,x,roster_revision,checks_json,observed_at) VALUES(?,?,?,?,?,?,?) ON CONFLICT(project_id,repository_url,target_branch) DO UPDATE SET x=excluded.x,roster_revision=excluded.roster_revision,checks_json=excluded.checks_json,observed_at=excluded.observed_at")
+        .bind(&p).bind(&input.repository_url).bind(&input.target_branch).bind(&input.x)
+        .bind(input.roster_revision).bind(&checks).bind(m.now)
+        .execute(&mut *m.tx).await?;
+    let value = json!({"repository_url": input.repository_url,
+        "target_branch": input.target_branch, "x": input.x,
+        "roster_revision": input.roster_revision,
+        "observed_at": coordinator_core::timestamp(m.now), "checks": input.checks});
+    let record = format!("{}#{}", input.repository_url, input.target_branch);
+    Ok(response(
+        m.finish(
+            value,
+            Some(&p),
+            "integrator.input_observation_recorded",
+            &record,
+        )
+        .await?,
+    ))
+}
+
+/// The project's input observations, one per target, for the workflow policy.
+pub(crate) async fn input_observations(
+    c: &mut SqliteConnection,
+    p: &str,
+) -> Result<Vec<Value>, AppError> {
+    let rows = sqlx::query(
+        "SELECT * FROM integrator_input_observations WHERE project_id=? \
+         ORDER BY repository_url,target_branch",
+    )
+    .bind(p)
+    .fetch_all(&mut *c)
+    .await?;
+    rows.iter()
+        .map(|row| {
+            Ok(
+                json!({"repository_url": row.get::<String, _>("repository_url"),
+                "target_branch": row.get::<String, _>("target_branch"),
+                "x": row.get::<String, _>("x"),
+                "roster_revision": row.get::<i64, _>("roster_revision"),
+                "observed_at": coordinator_core::timestamp(row.get("observed_at")),
+                "checks": serde_json::from_str::<Value>(&row.get::<String, _>("checks_json"))?}),
+            )
+        })
+        .collect()
 }

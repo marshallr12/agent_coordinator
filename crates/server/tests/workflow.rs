@@ -9929,3 +9929,111 @@ async fn a_closed_designated_session_needs_a_human_reopen_and_replacements_keep_
     let offered = next_action(&f, &f.c, &p, "reviewer").await;
     assert_eq!(offered["action"]["kind"], "claim_review", "{offered}");
 }
+
+/// An input observation body for the fixture target at `tip`.
+fn input_observation_body(tip: &str, revision: i64, missing: &[&str]) -> Value {
+    json!({"repository_url": "https://example.test/observed.git", "target_branch": "main",
+        "x": tip, "roster_revision": revision,
+        "checks": [{"identity": "workspace-tests", "missing": missing}]})
+}
+
+#[tokio::test]
+async fn input_observations_are_integrator_only_bounded_and_upserted_per_target() {
+    let f = Fixture::new().await;
+    let (p, _, _, i) = integrator_task(&f, "input-observations").await;
+    let policy_path = format!("/api/v1/projects/{p}/workflow-policy");
+    let (status, v) = f.call(&f.admin, "GET", &policy_path, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["data"]["input_observations"], json!([]), "{v}");
+    let revision = v["data"]["revision"].as_i64().unwrap();
+
+    let (status, first) = integrator_post(
+        &f,
+        &i,
+        &p,
+        "input-observations",
+        input_observation_body(T0, revision, &["missing.toml"]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(
+        first["data"]["checks"][0]["missing"],
+        json!(["missing.toml"])
+    );
+    let (_, v) = f.call(&f.admin, "GET", &policy_path, json!({})).await;
+    let seen = v["data"]["input_observations"].as_array().unwrap();
+    assert_eq!(seen.len(), 1, "{v}");
+    assert_eq!(seen[0]["x"], T0);
+    assert_eq!(seen[0]["roster_revision"], revision);
+    assert_eq!(seen[0]["target_branch"], "main");
+    assert_eq!(seen[0]["checks"][0]["identity"], "workspace-tests");
+    assert!(seen[0]["observed_at"].is_string(), "{v}");
+
+    // A newer observation of the same target replaces the older one.
+    let (status, v) = integrator_post(
+        &f,
+        &i,
+        &p,
+        "input-observations",
+        input_observation_body(R, revision, &[]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let rows: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM integrator_input_observations WHERE project_id=?")
+            .bind(&p)
+            .fetch_one(&f.state.pool)
+            .await
+            .unwrap();
+    assert_eq!(rows, 1, "one row per project and target");
+    let (_, v) = f.call(&f.admin, "GET", &policy_path, json!({})).await;
+    assert_eq!(v["data"]["input_observations"][0]["x"], R, "{v}");
+    assert_eq!(
+        v["data"]["input_observations"][0]["checks"][0]["missing"],
+        json!([])
+    );
+
+    // Another target is a second row.
+    let mut other = input_observation_body(T0, revision, &["a.toml"]);
+    other["target_branch"] = json!("release");
+    let (status, v) = integrator_post(&f, &i, &p, "input-observations", other).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let (_, v) = f.call(&f.admin, "GET", &policy_path, json!({})).await;
+    assert_eq!(v["data"]["input_observations"].as_array().unwrap().len(), 2);
+
+    // Bounds: a hex tip, plain relative paths, at most 20 per identity.
+    let too_many: Vec<String> = (0..21).map(|n| format!("f{n}.toml")).collect();
+    let too_many: Vec<&str> = too_many.iter().map(String::as_str).collect();
+    for (what, body) in [
+        ("tip", input_observation_body("not-hex", revision, &[])),
+        (
+            "absolute",
+            input_observation_body(T0, revision, &["/etc/passwd"]),
+        ),
+        ("parent", input_observation_body(T0, revision, &["../x"])),
+        ("glob", input_observation_body(T0, revision, &["*.toml"])),
+        ("repeat", input_observation_body(T0, revision, &["a", "a"])),
+        ("count", input_observation_body(T0, revision, &too_many)),
+        ("revision", input_observation_body(T0, 0, &[])),
+    ] {
+        let (status, v) = integrator_post(&f, &i, &p, "input-observations", body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{what}: {v}");
+    }
+    let mut extra = input_observation_body(T0, revision, &[]);
+    extra["unexpected"] = json!(true);
+    let (status, _) = integrator_post(&f, &i, &p, "input-observations", extra).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Only the project's integrator may post, and only on an integrator-owned project.
+    let body = input_observation_body(T0, revision, &[]);
+    let (status, v) = integrator_post(&f, &f.a, &p, "input-observations", body.clone()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "agents cannot post: {v}");
+    let (status, v) = integrator_post(&f, &f.admin, &p, "input-observations", body.clone()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "humans cannot post: {v}");
+    let (agent_project, _, _) = integrating_code_task(&f, "agent-owned-observations").await;
+    let (status, v) = integrator_post(&f, &i, &agent_project, "input-observations", body).await;
+    assert_eq!(
+        (status, v["error"]["code"].clone()),
+        (StatusCode::CONFLICT, json!("integration_owned_by_agents"))
+    );
+}

@@ -313,6 +313,24 @@ pub struct NewExemption {
     pub inputs: Vec<InputBlobs>,
 }
 
+/// One check's declared input paths that are absent at the observed tip.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct MissingInputs {
+    pub identity: String,
+    pub missing: Vec<String>,
+}
+
+/// The declared input paths absent at a target's tip for one roster revision
+/// (`POST …/integrator/input-observations`).
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct InputObservation {
+    pub repository_url: String,
+    pub target_branch: String,
+    pub x: String,
+    pub roster_revision: i64,
+    pub checks: Vec<MissingInputs>,
+}
+
 /// A passing run of a check on the target tip, which resolves the open
 /// `target_failing` report of that check
 /// (`POST …/integrator/reports/{id}/target-passed`).
@@ -571,6 +589,20 @@ impl Service {
             &body_key("exemption", &body, ""),
         )
         .await
+    }
+
+    /// Reports which declared input paths are absent at a target's tip; the
+    /// service keeps the newest observation per target. Advisory only.
+    pub async fn record_input_observation(
+        &self,
+        project: &str,
+        observation: &InputObservation,
+    ) -> Result<Reply<Value>> {
+        let body = json!(observation);
+        // An upsert of the newest observation: a fresh key per call, so a
+        // replayed receipt never stands in for a later write.
+        let key = format!("input-observation-{}", uuid::Uuid::new_v4());
+        self.post(project, "input-observations", &body, &key).await
     }
 
     /// The project's open `fix_target` reports, oldest first.

@@ -387,6 +387,24 @@ result failed. A forged, tampered or stale record (a changed roster, a resolved
 report, another tip) is refused with `checks_not_passed`, and
 `details.exemption_refused` names why.
 
+**Mistyped input paths are reported, not refused.** The service cannot read the
+repository, so a declared path that does not exist is not rejected when the roster
+is saved. That matters because an absent path compares equal to an absent path, so
+a mistyped entry would silently let a candidate that changes the real input pass
+the comparison. Instead, once per cycle after it watches the targets, the
+integrator looks up each declared path at every watched target's tip and posts the
+absent ones (`POST …/integrator/input-observations`, stored one row per target and
+returned as `input_observations` by `GET …/workflow-policy`). It posts again only
+when the roster revision, the tip or the absent set changes; a restart posts each
+target once more. The **Required checks** dialog shows, under an entry's declared
+inputs, a text line beginning "Warning: not found at the tip of <branch>" that
+names the absent paths, "All declared paths exist" when none is absent, or "Not yet
+checked" when no observation is at the current roster revision. Saving a roster, or
+editing the paths in the open dialog, therefore shows "not yet checked" until the
+integrator's next cycle observes them: a **one-cycle delay**. The warning never
+blocks saving and never changes an exemption; check the path and edit the roster if
+it names one that should exist.
+
 An exemption does not bypass the hosting rules: if the target's ruleset requires the
 check on the pushed commit, the push is refused, the refusal reason is logged and the
 subject backs off. See *Refused pushes, and exempt subjects under a hosting rule that

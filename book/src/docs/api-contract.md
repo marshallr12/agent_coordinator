@@ -954,6 +954,24 @@ reports and only a human resolves one.
   as passed only under such a record, listing it as `deciding_runs[].exemption`;
   otherwise `checks_not_passed` names the check under `details.failed` and any
   refused record under `details.exemption_refused`.
+- `POST /api/v1/projects/{project_id}/integrator/input-observations` with
+  `{repository_url, target_branch, x, roster_revision, checks:[{identity,
+  missing:[path]}]}` (integrator only, integrator-owned projects only) reports
+  which declared input paths of each roster check do not exist in the tree of the
+  target tip `x`, as the integrator's mirror sees it (the service has no
+  repository tree read). `x` is a full hexadecimal revision; each `missing` list
+  follows the declared-input path rules (plain relative paths, none repeated, at
+  most 20 per identity); `checks` names each identity at most once and at most
+  100 checks. The service stores one row per project and target: a newer
+  observation replaces the older one (an upsert, not a history), and the call
+  never changes a roster, an exemption or push authority. It is advisory only.
+  `GET …/workflow-policy` returns `input_observations`, each `{repository_url,
+  target_branch, x, roster_revision, observed_at, checks}`. An observation whose
+  `roster_revision` is older than the policy's `revision` describes an earlier
+  roster; clients treat it as not yet checked. The integrator posts only when the
+  (target, roster revision, tip, missing set) differs from its process's last
+  post, after it watches the targets in a cycle, so a saved roster is observed on
+  the integrator's next cycle, not at save time.
 - While a subject is in integration and an open `requires_human` report blocks
   it, the task's workflow view (`workflow` in `tasks show`, the workflow route,
   orientation and the console task page) carries `integration_blocked`, else

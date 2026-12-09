@@ -6,8 +6,11 @@
 // roster entry declares inputs and one does not. The test opens the dialog and checks that the inputs
 // are shown; saves without touching them and checks that the PUT body carries the same paths and no
 // `inputs` key for the entry without any; adds, changes and removes inputs; and has the service refuse
-// a roster, checking that the dialog stays open with its values and shows the service's reason. Only
-// Node's standard library and Chrome are used.
+// a roster, checking that the dialog stays open with its values and shows the service's reason. It also
+// checks the integrator's observation of absent input paths: a text warning on the entry whose declared
+// path is absent at the observed tip, none on an entry without inputs, "not yet checked" once the
+// roster revision is newer than the observation or the paths are edited, and an unchanged save body.
+// Only Node's standard library and Chrome are used.
 import { createServer } from 'node:http';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -29,6 +32,9 @@ let roster = [
   { identity: 'workspace-tests', version: 'v1', environment: 'linux-ci' },
 ];
 let revision = 4;
+const TIP = '0123456789abcdef0123456789abcdef01234567';
+// What the integrator saw at roster revision 4: one declared path of the audit check is absent.
+const observations = [{ repository_url: 'https://example.invalid/alpha.git', target_branch: 'main', x: TIP, roster_revision: 4, observed_at: '2026-01-01T00:00:00Z', checks: [{ identity: 'dependency-audit', missing: ['.cargo/audit.toml'] }] }];
 const puts = [];
 let refusal = null;
 
@@ -56,7 +62,7 @@ async function route(request, response) {
       roster = body.required_checks; revision += 1;
       return json(response, { revision, canonical_repository_key: 'example.invalid/alpha', required_checks: roster });
     }
-    return json(response, { revision, canonical_repository_key: 'example.invalid/alpha', required_checks: roster });
+    return json(response, { revision, canonical_repository_key: 'example.invalid/alpha', required_checks: roster, input_observations: observations });
   }
   if (path === '/api/v1/projects/p1/tasks' || path === '/api/v1/projects/p1/tasks/archived') return json(response, { items: [], next_cursor: null });
   if (path.startsWith('/api/v1/')) return json(response, { items: [], next_cursor: null });
@@ -156,6 +162,7 @@ async function main() {
     const dialogOpen = () => evaluate("Boolean(document.querySelector('dialog[open] .check-row'))");
     const refusalText = () => evaluate("(() => { const node = document.querySelector('dialog[open] [role=alert]'); return node && !node.hidden ? node.textContent : ''; })()");
     const submit = () => evaluate("document.querySelector('dialog[open] form').requestSubmit()");
+    const statuses = () => evaluate("[...document.querySelectorAll('dialog[open] .check-row')].map((row) => { const node = row.querySelector('.check-input-status'); return node && !node.hidden ? node.textContent : ''; })");
     const openDialog = async () => { await click('#workflow-settings'); await waitPage("document.querySelector('dialog[open] .check-row')", 'required checks dialog'); };
 
     await click('.project-open');
@@ -167,6 +174,17 @@ async function main() {
     assert(JSON.stringify(values) === JSON.stringify([['dependency-audit', 'v1', 'linux-ci', 'Cargo.lock\n.cargo/audit.toml'], ['workspace-tests', 'v1', 'linux-ci', '']]), `Dialog showed ${JSON.stringify(values)}.`);
     const help = await evaluate("document.querySelector('dialog[open]').textContent");
     assert(help.includes('every repository path the check reads'), 'The dialog does not say the list must name every path the check reads.');
+    // The observation is at the current revision: a text warning names only the absent path, on the entry that declares it.
+    let status = await statuses();
+    assert(status[0] === `Warning: not found at the tip of main (${TIP.slice(0, 12)}): .cargo/audit.toml`, `Warning text was ${JSON.stringify(status[0])}.`);
+    assert(status[1] === '', `An entry without inputs showed ${JSON.stringify(status[1])}.`);
+    assert(await evaluate("document.querySelector('dialog[open] .check-row .check-input-status').textContent.startsWith('Warning:')"), 'The warning does not say so in text.');
+    // Editing the paths says when they are checked, and restoring them brings the report back.
+    await setValue('dialog[open] .check-row:nth-child(1) textarea[name=inputs]', 'Cargo.lock\n.cargo/audit.toml\nextra.toml');
+    status = await statuses();
+    assert(status[0].startsWith('Not yet checked') && status[0].includes('next integrator cycle after saving'), `Edited paths showed ${JSON.stringify(status[0])}.`);
+    await setValue('dialog[open] .check-row:nth-child(1) textarea[name=inputs]', 'Cargo.lock\n.cargo/audit.toml');
+    assert((await statuses())[0].startsWith('Warning: not found'), 'Restoring the paths did not restore the report.');
     await setValue('dialog[open] .check-row:nth-child(2) input[name=version]', 'v2');
     await submit(); await sleep(300);
     assert(puts.length === 1, `Expected one PUT, saw ${puts.length}.`);
@@ -175,6 +193,19 @@ async function main() {
       { identity: 'workspace-tests', version: 'v2', environment: 'linux-ci' },
     ]), `Unrelated edit sent ${JSON.stringify(puts[0].required_checks)}.`);
     assert(!(await dialogOpen()), 'The dialog stayed open after a successful save.');
+
+    // ---- The roster is now newer than the observation ----------------------------------------------
+    await openDialog();
+    status = await statuses();
+    assert(status[0].startsWith('Not yet checked') && !status[0].includes('Warning'), `An older observation showed ${JSON.stringify(status[0])}.`);
+    assert(status[1] === '', 'An entry without inputs showed a status.');
+    // The integrator catches up: nothing absent is reported as a plain statement.
+    observations[0].roster_revision = revision; observations[0].checks = [{ identity: 'dependency-audit', missing: [] }];
+    await evaluate("document.querySelector('dialog[open]').close()");
+    await openDialog();
+    status = await statuses();
+    assert(status[0].startsWith('All declared paths exist') && !status[0].includes('Warning'), `A clean observation showed ${JSON.stringify(status[0])}.`);
+    await evaluate("document.querySelector('dialog[open]').close()");
 
     // ---- Add, change and remove inputs -------------------------------------------------------------
     await openDialog();

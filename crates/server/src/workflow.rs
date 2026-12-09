@@ -289,12 +289,14 @@ async fn workflow_policy_value(c: &mut SqliteConnection, project: &str) -> Resul
                 "A human must configure an explicit required-check roster; the repository identity is derived from its URL.",
             )
         })?;
+    let input_observations = crate::integrator_fix::input_observations(c, project).await?;
     Ok(json!({
         "project_id":project,
         "revision":row.get::<i64,_>("revision"),
         "canonical_repository_key":row.get::<String,_>("canonical_repository_key"),
         "required_checks":serde_json::from_str::<Value>(&row.get::<String,_>("required_checks_json"))?,
-        "updated_at":timestamp(row.get("updated_at"))
+        "updated_at":timestamp(row.get("updated_at")),
+        "input_observations":input_observations
     }))
 }
 
