@@ -22,10 +22,11 @@ use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::Path;
 use std::time::Duration;
 use support::{
-    Launch, Trees, child_main, client_tools, finish, in_a_new_session, outcome, start_client,
+    Launch, ROLE, Trees, child_main, client_tools, finish, in_a_new_session, outcome, start_client,
 };
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, LocalFree};
 use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::FWPM_LAYER_ALE_AUTH_CONNECT_V4;
+use windows_sys::Win32::Networking::WinSock::WSAStartup;
 use windows_sys::Win32::Security::Authorization::ConvertStringSidToSidW;
 use windows_sys::Win32::Security::{
     CreateRestrictedToken, DISABLE_MAX_PRIVILEGE, DuplicateTokenEx, RevertToSelf,
@@ -69,6 +70,16 @@ fn filter_conditions_are_probed_against_a_launch_with_the_network() {
     in_a_new_session("conditions");
 }
 
+/// Adds no filter. A launch with no capability, as the installed host's
+/// are, cannot start Winsock at all; one that may read the registry, as a
+/// candidate may, starts it and is refused a connection. So only the
+/// second kind ever reaches the policy's filters.
+#[test]
+#[ignore = "starts launches in a new logon session; run with the tests above"]
+fn winsock_starts_only_in_a_launch_that_may_read_the_registry() {
+    in_a_new_session("winsock");
+}
+
 /// The child's side, in a new logon session or inside a launch.
 #[test]
 #[ignore = "started by the tests above in a new logon session"]
@@ -77,6 +88,8 @@ fn child_in_a_new_logon_session() {
         "policy" => policy(),
         "conditions" => probe_conditions(),
         "client" => client(),
+        "winsock" => winsock(),
+        "sockets" => sockets(),
         other => panic!("no such role: {other}"),
     });
 }
@@ -106,7 +119,48 @@ fn said(attempt: std::io::Result<()>) -> String {
     }
 }
 
+/// What starting Winsock gives, and only if it starts, a connection to
+/// the target and a lookup of [`NAME`]'s host.
+fn sockets() -> String {
+    let mut data = [0u8; 1024];
+    // SAFETY: the buffer is larger than WSADATA and lives through the call.
+    let started = unsafe { WSAStartup(0x0202, data.as_mut_ptr().cast()) };
+    if started != 0 {
+        return format!("winsock = error:{started}");
+    }
+    let target: SocketAddr = std::env::var(TARGET).unwrap().parse().unwrap();
+    let lookup = NAME.to_socket_addrs().map(|_| ());
+    format!(
+        "winsock = ok\ntcp = {}\ndns = {}",
+        connect(target),
+        said(lookup)
+    )
+}
+
 // ---- The host's side, in the new logon session ----
+
+/// The winsock role: see [`winsock_starts_only_in_a_launch_that_may_read_the_registry`].
+fn winsock() -> String {
+    let dir = tempfile::tempdir().unwrap();
+    let (trees, mut launcher) = (Trees::new(&dir), Launcher::new().unwrap());
+    let bare = launch_with(&mut launcher, &trees, "bare", &[]);
+    let reader = launch_with(&mut launcher, &trees, "reader", &["registryRead"]);
+    let tools = client_tools(&trees, &[&bare.package, &reader.package]);
+    let mut seen = Vec::new();
+    for launch in [&bare, &reader] {
+        let variables = vec![
+            (TARGET, target().1.to_string()),
+            (ROLE, "sockets".to_owned()),
+        ];
+        let report = start_client(&mut launcher, launch, &tools, variables);
+        seen.push(finish(&mut launcher, launch, &report));
+        launcher.cleanup(&launch.id).unwrap();
+    }
+    assert_eq!(outcome(&seen[0], "winsock"), "error:10107", "{seen:?}");
+    assert_eq!(outcome(&seen[1], "winsock"), "ok", "{seen:?}");
+    assert_eq!(outcome(&seen[1], "tcp"), REFUSED, "{seen:?}");
+    format!("no capability {:?}; registryRead {:?}", seen[0], seen[1])
+}
 
 /// The first IPv4 address of [`NAME`].
 fn target() -> (Ipv4Addr, SocketAddr) {
@@ -120,11 +174,16 @@ fn target() -> (Ipv4Addr, SocketAddr) {
 
 /// A less-privileged launch that has the `internetClient` capability.
 fn networked(launcher: &mut Launcher, trees: &Trees, id: &str) -> Launch {
+    launch_with(launcher, trees, id, &["registryRead", "internetClient"])
+}
+
+/// A less-privileged launch that has `capabilities`.
+fn launch_with(launcher: &mut Launcher, trees: &Trees, id: &str, capabilities: &[&str]) -> Launch {
     let limits = json!({"processes": 16, "process_memory_mb": 512, "job_memory_mb": 1024});
     let spec = LaunchSpec {
         profile: format!("agentc.test.{}", uuid::Uuid::new_v4().simple()),
         less_privileged: true,
-        capabilities: vec!["registryRead".into(), "internetClient".into()],
+        capabilities: capabilities.iter().map(|name| (*name).to_owned()).collect(),
         limits: serde_json::from_value(limits).unwrap(),
         control: trees.at(&format!("{id}-control")),
         work: trees.at(&format!("{id}-work")),
