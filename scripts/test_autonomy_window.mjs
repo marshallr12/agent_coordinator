@@ -235,7 +235,7 @@ async function main() {
     // ---- 1. Controls, defaults and no request before the button ------------------------------------
     await goTo('.project-settings-button', 'project');
     await goTo('#autonomy-button', 'autonomy');
-    await waitPage("document.querySelectorAll('#autonomy-content .autonomy-card').length === 7", 'autonomy cards');
+    await waitPage("document.querySelectorAll('#autonomy-content .autonomy-card').length === 8", 'autonomy cards');
     assert(windowRequests.length === 0, 'Opening the view must not read a window.');
     const controls = await evaluate(`(() => ['autonomy-exact-start', 'autonomy-exact-end'].map((id) => { const input = document.getElementById(id); const label = document.querySelector('label[for=' + id + ']'); return [input.type, label && label.textContent, input.value, input.offsetParent !== null]; }))()`);
     assert(controls[0][0] === 'datetime-local' && controls[1][0] === 'datetime-local', 'The window inputs must be datetime-local.');
@@ -307,7 +307,7 @@ async function main() {
     await read('2026-10-12T00:00', '2026-10-20T00:00');
     text = await cardText();
     assert(text.includes('end_ms is in the future; an exact window must already be closed.'), `window_not_closed should show its message: ${text}`);
-    assert(await evaluate("document.querySelectorAll('#autonomy-content .autonomy-card').length") === 7, 'The rest of the view must still render beside an error.');
+    assert(await evaluate("document.querySelectorAll('#autonomy-content .autonomy-card').length") === 8, 'The rest of the view must still render beside an error.');
     assert(await evaluate("document.querySelector('#autonomy-content h2') !== null && [...document.querySelectorAll('#autonomy-content h2')].some((heading) => heading.textContent.startsWith('Cost against'))"), 'The other cards disappeared after an error.');
     windowReply = { error: { code: 'invalid_request', message: 'start_ms must not be negative and end_ms must not precede start_ms.' } };
     await read('2026-10-05T00:00', '2026-10-01T00:00');

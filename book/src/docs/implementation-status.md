@@ -483,12 +483,20 @@ defined by [PLAN.md](../PLAN.md); this document records current behavior.
   filesystem or execute Git itself.
 - Task queue and Completed sorting in the dashboard: a **Sort** select (Priority
   then oldest, Oldest first, Newest first, Longest ready, Most recent progress,
-  Least recent progress) orders the whole filtered list client-side, with the
+  Least recent progress, Next scheduled opening) orders the whole filtered list client-side, with the
   task id as the final tie-break and tasks without progress last for the progress
   sorts. Task list items carry `last_progress_at` (newest checkpoint time or
   `null`), so no per-task detail request is made. The choice is kept in
   `localStorage` (`agent-coordinator.task-sort`) and falls back to the default
   when storage is unavailable. `scripts/test_task_sort.mjs` covers it.
+- Scheduled openings in the dashboard: a planned task row with `not_before`
+  says "Opens <time>" (or "Scheduled, held by the weekly agent-task budget"), the
+  **Next scheduled opening** sort puts scheduled planned tasks soonest first and
+  the rest last, a line above the queue counts the planned tasks opening in the
+  next 7 days from the loaded list and its button applies Status Planned and that
+  sort, and the Autonomy view's **Scheduled openings** card reads the
+  `scheduled_openings` section of `GET .../telemetry/autonomy`.
+  `scripts/test_upcoming_openings.mjs` covers the page.
 - Saved task views in the dashboard: a **Views** control under the task toolbar
   saves the current status, kind, origin, delivery, search and sort under a name
   (at most 60 characters, 20 per project), applies, renames and deletes it

@@ -8,7 +8,7 @@
     try { return localStorage.getItem(TASK_AUTO_REFRESH_KEY) === 'true'; } catch { return false; }
   }
   const TASK_SORT_KEY = 'agent-coordinator.task-sort';
-  const TASK_SORTS = ['priority', 'oldest', 'newest', 'longest-ready', 'recent-progress', 'least-recent-progress'];
+  const TASK_SORTS = ['priority', 'oldest', 'newest', 'longest-ready', 'recent-progress', 'least-recent-progress', 'next-opening'];
   function savedTaskSort() {
     try { const saved = localStorage.getItem(TASK_SORT_KEY); return TASK_SORTS.includes(saved) ? saved : TASK_SORTS[0]; } catch { return TASK_SORTS[0]; }
   }
@@ -827,6 +827,12 @@
     if (left === null || right === null) return left === right ? 0 : left === null ? 1 : -1;
     return left === right ? 0 : (left < right) === !descending ? -1 : 1;
   };
+  // A planned task's scheduled opening in milliseconds, or null when it is not planned or has no schedule.
+  const scheduledOpening = (task) => task?.lifecycle === 'planned' ? taskTime(task.not_before) : null;
+  const OPENING_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
+  // Planned tasks of the loaded queue that open after now and within the next seven days. A task whose time has
+  // passed (held by the weekly agent-task budget, or not opened yet) is not counted: it has no opening ahead of it.
+  const upcomingOpenings = (tasks, now = Date.now()) => tasks.filter((task) => { const at = scheduledOpening(task); return at !== null && !task.archived_at && at > now && at <= now + OPENING_WINDOW_MS; });
   const taskPriority = (task) => Number.isFinite(task.priority) ? task.priority : null;
   const TASK_SORT_KEYS = {
     priority: (a, b) => compareValues(taskPriority(a), taskPriority(b)) || compareValues(taskTime(a.ready_since), taskTime(b.ready_since)),
@@ -835,6 +841,7 @@
     'longest-ready': (a, b) => compareValues(taskTime(a.ready_since), taskTime(b.ready_since)),
     'recent-progress': (a, b) => compareValues(taskTime(a.last_progress_at), taskTime(b.last_progress_at), true),
     'least-recent-progress': (a, b) => compareValues(taskTime(a.last_progress_at), taskTime(b.last_progress_at)),
+    'next-opening': (a, b) => compareValues(scheduledOpening(a), scheduledOpening(b)),
   };
   const sortTasks = (tasks) => [...tasks].sort((a, b) => TASK_SORT_KEYS[state.taskSort](a, b) || compareValues(text(a.id), text(b.id)));
   // Kind, Origin and Delivery filter the already loaded list items; changing one makes no request.
@@ -1106,7 +1113,18 @@
     const count = activeTaskFilterCount();
     show($('task-filter-bar'), count > 0);
     setText($('task-filter-count'), `${count} ${count === 1 ? 'filter' : 'filters'} active`);
-    renderTaskViews();
+    renderUpcomingOpenings(); renderTaskViews();
+  }
+  // "N planned tasks open in the next 7 days", from the loaded queue, with a button that lists them soonest first.
+  function renderUpcomingOpenings() {
+    const count = state.taskView === 'completed' ? 0 : upcomingOpenings(state.queueTasks).length;
+    show($('upcoming-openings'), count > 0);
+    setText($('upcoming-openings-text'), `${countFormat.format(count)} planned ${count === 1 ? 'task opens' : 'tasks open'} in the next 7 days`);
+  }
+  function showUpcomingOpenings() {
+    state.taskSort = 'next-opening'; setProp($('tasks-sort'), 'value', state.taskSort);
+    try { localStorage.setItem(TASK_SORT_KEY, state.taskSort); } catch { /* The sort still applies for this page. */ }
+    setProp($('status-filter'), 'value', 'planned'); state.taskPageIndex = 0; renderTaskFilterBar(); rebuildQueuePages(); showTaskPage(0);
   }
   function syncTaskFilterControls() {
     Object.entries(state.taskFilters).forEach(([name, value]) => setProp($(`${name}-filter`), 'value', value));
@@ -1273,6 +1291,8 @@
     const progressAt = taskTime(task.last_progress_at);
     const progress = progressAt === null ? el('time', 'task-progress project-meta', 'No progress yet') : timeEl(task.last_progress_at, 'task-progress project-meta', 'Last progress ');
     add(title, progress);
+    // A planned task with a schedule says when it opens, or that the weekly agent-task budget holds it.
+    if (scheduledOpening(task) !== null) add(title, task.held_by_budget ? el('span', 'task-opening project-meta task-opening-held', 'Scheduled, held by the weekly agent-task budget') : timeEl(task.not_before, 'task-opening project-meta', 'Opens '));
     const identity = el('span', 'task-queue-id'); add(identity, el('span', '', 'Task ID · ')); add(identity, el('span', 'task-id-value', task.id));
     const created = timeEl(task.created_at, 'task-created project-meta', 'Created ');
     const meta = el('span', 'task-meta');
@@ -2131,6 +2151,7 @@
     if (state.taskView !== 'completed') rebuildQueuePages();
     showTaskPage(0);
   });
+  $('show-upcoming-openings').addEventListener('click', showUpcomingOpenings);
   $('status-filter').addEventListener('change', () => { state.taskPageIndex = 0; rebuildQueuePages(); showTaskPage(0); });
   const applyTaskFilters = () => { if (state.taskView === 'completed') showTaskPage(0); else { rebuildQueuePages(); showTaskPage(0); } };
   document.querySelectorAll('[data-task-filter]').forEach((select) => select.addEventListener('change', () => { state.taskFilters[select.dataset.taskFilter] = select.value; applyTaskFilters(); }));
@@ -3745,12 +3766,37 @@
         add(card, dataTable(['When', 'Outcome', 'Harness', 'Host', 'Duration', 'Task'], canaryItems.map(item => [timeEl(item.occurred_at), outcomeBadge(item.outcome), item.harness, item.host, `${Math.round(item.duration_seconds)} s`, taskButton(projectId, item.task_id)])));
         if (canaries.next_before) add(card, el('p', 'muted', 'Older runs are available from the source.'));
       }, ['Reported canary results', 'canaries']),
+      autonomyCard('scheduled', 'Scheduled openings', ['autonomy'], autonomy.scheduled_openings, sources, card => renderScheduledOpenings(card, projectId, autonomy.scheduled_openings), ['Planned tasks with a schedule', 'autonomy']),
       autonomyCard('digest', 'Digest status', ['digest'], [digest.last_read_at, digest.digest_sender, digest.held_agent_tasks, digest.agent_task_weekly_budget], sources, card => {
         add(card, factList([['Last read', digest.last_read_at ? timeEl(digest.last_read_at) : 'Never read'], ['Designated sender', digest.digest_sender || 'None designated'], ['Last sent', 'Not recorded: the service sees when the digest is read, not when it is sent'], ['Held agent tasks', text((digest.held_agent_tasks || []).length)], ['Weekly agent-task budget', digest.agent_task_weekly_budget ? `${text(digest.agent_task_weekly_budget.admitted_this_week)} of ${text(digest.agent_task_weekly_budget.limit)} admitted this week` : '']]));
         const open = el('button', 'button subtle', 'Open the attention digest'); open.type = 'button'; open.addEventListener('click', openDigest); add(card, open);
       }, ['Attention digest', 'digest']),
     ]);
     if (noSupervisor) setState($('autonomy-state'), AUTONOMY_NO_SUPERVISOR); else show($('autonomy-state'), false);
+  }
+  // The planned tasks scheduled to open: those opening in the next seven days by local day, those held or due now,
+  // and a count of later ones. `section` may be missing (an older service), which says so rather than failing.
+  function renderScheduledOpenings(card, projectId, section) {
+    if (!section || typeof section !== 'object') { add(card, el('p', 'muted', 'This service does not report scheduled openings.')); return; }
+    const items = Array.isArray(section.items) ? section.items : [], count = Number(section.count) || 0;
+    if (!count && !items.length) { add(card, el('p', 'muted', 'No planned task is scheduled to open.')); return; }
+    const now = Date.now(), within = Number(section.within_7_days) || 0, overdue = Number(section.overdue) || 0;
+    const due = items.filter(item => { const at = taskTime(item.not_before); return at !== null && at <= now; });
+    const soon = items.filter(item => { const at = taskTime(item.not_before); return at !== null && at > now && at <= now + OPENING_WINDOW_MS; });
+    add(card, el('p', '', `${countFormat.format(within)} ${within === 1 ? 'task opens' : 'tasks open'} in the next 7 days.`));
+    if (due.length) {
+      add(card, el('h3', '', `Due now or held (${countFormat.format(overdue)})`));
+      add(card, dataTable(['Task', 'Scheduled for', 'Status'], due.map(item => [taskButton(projectId, item.task_id, item.title), timeEl(item.not_before), item.held_by_budget ? 'Held by the weekly agent-task budget' : 'Opens at the next sweep'])));
+    }
+    const dayFormat = new Intl.DateTimeFormat([], { weekday: 'short', month: 'short', day: 'numeric', ...(timeZone === 'utc' ? { timeZone: 'UTC' } : {}) }), days = new Map();
+    soon.forEach(item => { const key = dayFormat.format(new Date(item.not_before)); days.set(key, [...(days.get(key) || []), item]); });
+    days.forEach((group, day) => {
+      add(card, el('h3', '', day));
+      add(card, dataTable(['Task', 'Opens'], group.map(item => [taskButton(projectId, item.task_id, item.title), timeEl(item.not_before, '', '', '', 'clock')])));
+    });
+    const later = Math.max(0, count - overdue - within);
+    if (later) add(card, el('p', 'muted', `${countFormat.format(later)} more ${later === 1 ? 'task opens' : 'tasks open'} later than 7 days from now.`));
+    if (section.truncated) add(card, el('p', 'muted', 'The list is cut off at the first 100 openings; the counts above cover them all.'));
   }
   // The cap a project's hosts allow a role per day: the sum of reported caps, null when none was reported, 0 when a host has none.
   function combinedCap(caps, field) {

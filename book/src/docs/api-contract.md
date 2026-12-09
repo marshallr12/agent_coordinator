@@ -1253,7 +1253,14 @@ only what hosts report, per project, attributed to the reporting principal and
   `approved_first_pass`, a task's first submission with no change requested;
   `revised`, a submission with a requested change; `disagreements`, a
   submission one reviewer approved and another sent back; `decisions`); and
-  `caps`, the latest report of each host. Stalls have no recorded start, so
+  `caps`, the latest report of each host; and `scheduled_openings`, the
+  planned, scheduled tasks (`not_before` set; not archived, deleted or canary)
+  in `not_before`, then id order: `count` (all of them), `within_7_days` (those
+  opening after now and no later than seven days from now), `overdue` (those
+  whose `not_before` has passed, which a weekly agent-task budget is holding),
+  `items` (up to 100, each with `task_id`, `title`, `origin`, `not_before`,
+  `not_before_by` and `held_by_budget`) and `truncated`. Stalls have no
+  recorded start, so
   they are not part of `human_required`; the digest reports the current ones.
   Reads accept any authenticated reader.
 - `GET /autonomy/window?start_ms=&end_ms=` returns exact fixed-window autonomy

@@ -616,3 +616,7 @@ time[datetime]:focus-visible::after { content: attr(datetime); position: absolut
 .schedule-result { padding: 6px 0; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
 .schedule-result.refused, .schedule-result.uncertain { color: var(--red); }
 @media (max-width: 620px) { .schedule-dialog form { padding: 16px; } .schedule-pattern { grid-template-columns: 1fr; } .schedule-row { grid-template-columns: 1fr; } .schedule-current, .schedule-row .button { grid-column: 1; grid-row: auto; justify-self: start; } .schedule-dialog .dialog-actions .button { flex: 1 1 auto; } .schedule-row .button { width: auto; } .schedule-pattern-actions .button { flex: 1 1 auto; } }
+.upcoming-openings { margin: 0 0 16px; display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; color: var(--muted); font-size: 12px; font-weight: 700; }
+.upcoming-openings .button { min-height: 32px; padding: 4px 12px; font-size: 12px; }
+.task-opening { display: block; max-width: 100%; margin: 0; overflow: hidden; color: var(--muted); font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
+.task-opening-held { font-weight: 700; }

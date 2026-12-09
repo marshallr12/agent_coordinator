@@ -820,6 +820,70 @@ async fn an_empty_project_reads_zeros_and_empty_lists() {
 }
 
 #[tokio::test]
+async fn autonomy_lists_scheduled_openings_soonest_first() {
+    let f = Fixture::new().await;
+    let p = f.project("telemetry-scheduled").await;
+    let url = format!("/api/v1/projects/{p}/telemetry/autonomy");
+    let (_, empty) = f.get(&f.other, &url).await;
+    assert_eq!(
+        empty["data"]["scheduled_openings"],
+        json!({"count":0,"within_7_days":0,"overdue":0,"truncated":false,"items":[]})
+    );
+    let (soon, later, held, unscheduled, open) = (
+        f.task(&p, "Opens in two days").await,
+        f.task(&p, "Opens in ten days").await,
+        f.task(&p, "Held past its time").await,
+        f.task(&p, "Planned, unscheduled").await,
+        f.task(&p, "Already open").await,
+    );
+    let now = f.clock.0.load(Ordering::SeqCst);
+    for (id, at, held_at) in [
+        (&soon, Some(now + 2 * DAY_MS), None),
+        (&later, Some(now + 10 * DAY_MS), None),
+        (&held, Some(now - HOUR_MS), Some(now - HOUR_MS)),
+        (&unscheduled, None, None),
+    ] {
+        sqlx::query("UPDATE tasks SET lifecycle='planned',not_before=?,not_before_by=?,budget_held_at=? WHERE id=?")
+            .bind(at).bind(at.map(|_| f.admin.principal.clone())).bind(held_at).bind(id)
+            .execute(&f.state.pool).await.unwrap();
+    }
+    let (status, value) = f.get(&f.other, &url).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    let section = &value["data"]["scheduled_openings"];
+    assert_eq!(section["count"], 3, "{section}");
+    assert_eq!(section["within_7_days"], 1);
+    assert_eq!(section["overdue"], 1);
+    assert_eq!(section["truncated"], false);
+    let items = section["items"].as_array().unwrap();
+    let ids: Vec<&str> = items
+        .iter()
+        .map(|i| i["task_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, [held.as_str(), soon.as_str(), later.as_str()]);
+    assert!(!ids.contains(&unscheduled.as_str()) && !ids.contains(&open.as_str()));
+    assert_eq!(items[0]["held_by_budget"], true);
+    assert_eq!(items[1]["held_by_budget"], false);
+    assert_eq!(items[1]["title"], "Opens in two days");
+    assert_eq!(items[1]["origin"], "human");
+    assert_eq!(items[1]["not_before"], timestamp(now + 2 * DAY_MS));
+    assert_eq!(items[1]["not_before_by"], f.admin.principal);
+    // An archived task and a canary task are not listed.
+    sqlx::query("UPDATE tasks SET archived_at=? WHERE id=?")
+        .bind(now)
+        .bind(&later)
+        .execute(&f.state.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE tasks SET budget_exempt='canary' WHERE id=?")
+        .bind(&soon)
+        .execute(&f.state.pool)
+        .await
+        .unwrap();
+    let (_, value) = f.get(&f.other, &url).await;
+    assert_eq!(value["data"]["scheduled_openings"]["count"], 1);
+}
+
+#[tokio::test]
 async fn autonomy_counts_finished_tasks_interventions_reviews_and_parked_items() {
     let f = Fixture::new().await;
     let p = f.project("telemetry-autonomy").await;

@@ -848,6 +848,61 @@ pub(crate) async fn parked_now(
     Ok(parked)
 }
 
+/// The most scheduled openings `GET …/telemetry/autonomy` lists.
+const SCHEDULED_OPENINGS_LIMIT: i64 = 100;
+
+/// The planned, scheduled tasks of a project (not archived, deleted or
+/// canary), soonest `not_before` first with the id as tie-break. `count` is all
+/// of them; `within_7_days` those that open after `now` and no later than seven
+/// days from it; `overdue` those whose time has passed (held by the weekly
+/// agent-task budget, or waiting for the next opening sweep). `items` lists up
+/// to [`SCHEDULED_OPENINGS_LIMIT`] and `truncated` says more exist.
+async fn scheduled_openings(
+    c: &mut SqliteConnection,
+    p: &str,
+    now: i64,
+) -> Result<Value, AppError> {
+    macro_rules! scheduled_from {
+        () => {
+            "FROM tasks WHERE project_id=? AND lifecycle='planned' AND not_before IS NOT NULL \
+             AND archived_at IS NULL AND deleted_at IS NULL AND budget_exempt IS NULL"
+        };
+    }
+    let (count, within, overdue): (i64, i64, i64) = sqlx::query_as(concat!(
+        "SELECT count(*), coalesce(sum(not_before>? AND not_before<=?),0), coalesce(sum(not_before<=?),0) ",
+        scheduled_from!()
+    ))
+    .bind(now)
+    .bind(now + 7 * crate::autonomy::DAY_MS)
+    .bind(now)
+    .bind(p)
+    .fetch_one(&mut *c)
+    .await?;
+    let rows = sqlx::query(concat!(
+        "SELECT id,title,origin,not_before,not_before_by,budget_held_at IS NOT NULL AS held ",
+        scheduled_from!(),
+        " ORDER BY not_before,id LIMIT ?"
+    ))
+    .bind(p)
+    .bind(SCHEDULED_OPENINGS_LIMIT)
+    .fetch_all(&mut *c)
+    .await?;
+    let items: Vec<Value> = rows
+        .iter()
+        .map(|r| {
+            json!({"task_id": r.get::<String, _>("id"), "title": r.get::<String, _>("title"),
+                   "origin": r.get::<String, _>("origin"),
+                   "not_before": coordinator_core::timestamp(r.get("not_before")),
+                   "not_before_by": r.get::<Option<String>, _>("not_before_by"),
+                   "held_by_budget": r.get::<i64, _>("held") != 0})
+        })
+        .collect();
+    Ok(json!({
+        "count": count, "within_7_days": within, "overdue": overdue,
+        "truncated": count > items.len() as i64, "items": items,
+    }))
+}
+
 /// `GET …/telemetry/autonomy?days=N` (default 14, at most 90): the figures the
 /// console's autonomy view shows besides cost and canaries, each computed from
 /// the service's own records. `finished` counts code tasks whose workflow
@@ -856,7 +911,8 @@ pub(crate) async fn parked_now(
 /// divides by `finished` (`per_finished_task` is null with nothing finished);
 /// `parked` lists the open tasks the revise limit holds from agents now;
 /// `reviews` classifies the submissions reviewed in the window; `caps` are the
-/// daily caps hosts reported. Canary tasks are left out of every figure, as
+/// daily caps hosts reported; `scheduled_openings` lists the planned tasks
+/// scheduled to open. Canary tasks are left out of every figure, as
 /// the digest leaves them out.
 async fn read_autonomy(
     State(s): State<AppState>,
@@ -937,6 +993,7 @@ async fn read_autonomy(
         })
         .collect();
     let parked = parked_now(&mut c, &p, now).await?;
+    let scheduled = scheduled_openings(&mut c, &p, now).await?;
     Ok(response(json!({
         "project_id": p, "window_days": days,
         "since": coordinator_core::timestamp(since), "until": coordinator_core::timestamp(now),
@@ -951,5 +1008,6 @@ async fn read_autonomy(
             "approved_first_pass": first_pass, "revised": revised, "disagreements": disagreements,
         },
         "caps": caps,
+        "scheduled_openings": scheduled,
     })))
 }
