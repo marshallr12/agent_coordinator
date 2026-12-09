@@ -64,6 +64,15 @@
 # An installed host runs this runner for implementers and the one below for
 # reviewers; "any" is a single runner for both, as in development.
 # serves = "any"
+# The service prefix of the host whose launch network policy must be in the
+# Windows filter engine before this runner prepares or starts a launch; the
+# policy's keys follow from it. Empty: the runner asks for no policy, as in
+# development; a launch's token still has no network capability.
+# `windows-host install` installs the policy and sets both entries.
+# network_policy = ""
+# The accounts that policy names, as SID text: the two runners'. Required
+# with network_policy.
+# network_policy_accounts = []
 
 [windows_reviewer_service]
 # The reviewer runner (`... windows-service --role runner-reviewer`). It has
@@ -84,6 +93,8 @@
 # publication_broker_sid = ""
 # launch_calls_pipe = "agentc-supervisor-launch-calls"
 # serves = "reviewer"
+# network_policy = ""
+# network_policy_accounts = []
 
 [windows_supervisor]
 # The service's name in the Service Control Manager.

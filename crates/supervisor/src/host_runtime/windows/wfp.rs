@@ -5,8 +5,11 @@
 //! found again by key alone. [`conditions`] says what a filter applies to;
 //! [`policy`] is the one policy the host installs for its launches.
 pub mod conditions;
+pub mod guard;
 pub mod policy;
+pub mod security;
 
+use super::sys::Descriptor;
 use super::text::wide;
 use anyhow::{Result, bail, ensure};
 use conditions::{Condition, Held};
@@ -40,6 +43,9 @@ pub struct Block<'a> {
     pub conditions: &'a [Condition],
     /// Bytes stored with the filter and read back with it.
     pub mark: &'a [u8],
+    /// The access list the filter gets besides what it inherits, as
+    /// SDDL; `None` leaves it what it inherits.
+    pub access: Option<&'a str>,
 }
 
 /// What the engine holds for one filter.
@@ -109,22 +115,31 @@ impl Engine {
         done
     }
 
-    /// Adds the provider `key`, which only labels what belongs together.
-    pub fn add_provider(&self, key: u128, name: &str) -> Result<()> {
-        let mut name = wide(name)?;
+    /// Adds the provider `key`, which only labels what belongs together,
+    /// with the access list `access` besides what it inherits.
+    pub fn add_provider(&self, key: u128, name: &str, access: Option<&str>) -> Result<()> {
+        let (mut name, access) = (wide(name)?, descriptor(access)?);
         // SAFETY: an all-zero provider is valid.
         let mut provider: FWPM_PROVIDER0 = unsafe { std::mem::zeroed() };
         provider.providerKey = GUID::from_u128(key);
         provider.displayData.name = name.as_mut_ptr();
         provider.flags = self.flag(FWPM_PROVIDER_FLAG_PERSISTENT);
-        // SAFETY: the provider and its name outlive the call.
-        let status = unsafe { FwpmProviderAdd0(self.handle, &provider, std::ptr::null_mut()) };
+        // SAFETY: the provider, its name and the descriptor outlive the call.
+        let status = unsafe { FwpmProviderAdd0(self.handle, &provider, pointer(&access)) };
         succeeded(status, "FwpmProviderAdd0")
     }
 
-    /// Adds the sublayer `key` of `provider` with the highest weight.
-    pub fn add_sublayer(&self, key: u128, provider: u128, name: &str) -> Result<()> {
+    /// Adds the sublayer `key` of `provider` with the highest weight and
+    /// the access list `access` besides what it inherits.
+    pub fn add_sublayer(
+        &self,
+        key: u128,
+        provider: u128,
+        name: &str,
+        access: Option<&str>,
+    ) -> Result<()> {
         let (mut name, mut provider) = (wide(name)?, GUID::from_u128(provider));
+        let access = descriptor(access)?;
         // SAFETY: an all-zero sublayer is valid.
         let mut sublayer: FWPM_SUBLAYER0 = unsafe { std::mem::zeroed() };
         sublayer.subLayerKey = GUID::from_u128(key);
@@ -133,7 +148,7 @@ impl Engine {
         sublayer.providerKey = &mut provider;
         sublayer.weight = u16::MAX;
         // SAFETY: the sublayer and all it points at outlive the call.
-        let status = unsafe { FwpmSubLayerAdd0(self.handle, &sublayer, std::ptr::null_mut()) };
+        let status = unsafe { FwpmSubLayerAdd0(self.handle, &sublayer, pointer(&access)) };
         succeeded(status, "FwpmSubLayerAdd0")
     }
 
@@ -143,6 +158,7 @@ impl Engine {
         let mut held = Held::default();
         let mut list = held.all(block.conditions)?;
         let (mut name, mut mark) = (wide(block.name)?, block.mark.to_vec());
+        let access = descriptor(block.access)?;
         let mut provider = GUID::from_u128(block.owner.map_or(0, |(_, provider)| provider));
         let mut filter = block_filter(block, &mut name, &mut list, &mut mark);
         filter.flags |= self.flag(FWPM_FILTER_FLAG_PERSISTENT);
@@ -150,11 +166,10 @@ impl Engine {
             filter.providerKey = &mut provider;
         }
         // SAFETY: the filter and all it points at (`name`, `list`, `held`,
-        // `mark`, `provider`) outlive the call; the engine copies them.
-        let status = unsafe {
-            let (none, no_id) = (std::ptr::null_mut(), std::ptr::null_mut());
-            FwpmFilterAdd0(self.handle, &filter, none, no_id)
-        };
+        // `mark`, `provider`, `access`) outlive the call; the engine copies
+        // them.
+        let status =
+            unsafe { FwpmFilterAdd0(self.handle, &filter, pointer(&access), std::ptr::null_mut()) };
         succeeded(status, "FwpmFilterAdd0")
     }
 
@@ -241,6 +256,18 @@ impl Drop for Engine {
         // SAFETY: the handle came from FwpmEngineOpen0 and is closed once.
         unsafe { FwpmEngineClose0(self.handle) };
     }
+}
+
+/// The descriptor that holds the access list `sddl`, when there is one.
+fn descriptor(sddl: Option<&str>) -> Result<Option<Descriptor>> {
+    sddl.map(Descriptor::parse).transpose()
+}
+
+/// `descriptor` as the engine takes it: null for none.
+fn pointer(descriptor: &Option<Descriptor>) -> *mut c_void {
+    descriptor
+        .as_ref()
+        .map_or(std::ptr::null_mut(), Descriptor::pointer)
 }
 
 /// The engine's form of `block`; the result points into the other arguments.

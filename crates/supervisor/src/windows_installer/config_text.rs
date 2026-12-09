@@ -35,6 +35,8 @@ const RUNNER_ENTRIES: &[&str] = &[
     "publication_broker_sid",
     "launch_calls_pipe",
     "serves",
+    "network_policy",
+    "network_policy_accounts",
 ];
 
 /// The entries the installer manages, by table.
@@ -187,7 +189,8 @@ fn pipe(layout: &Layout, rest: &str) -> String {
 
 /// The runner `role` serves the supervisor, forwards its launches'
 /// coordinator calls to the supervisor's launch-calls pipe, prepares only
-/// its own role's launches and admits them through the egress broker. Only the
+/// its own role's launches, asks for the host's launch network policy, which
+/// names both runners, and admits its launches through the egress broker. Only the
 /// implementer runner is given the publication broker: a reviewer launch
 /// never publishes, and that broker does not serve the reviewer runner.
 fn runner(layout: &Layout, sids: &Sids, role: Role) -> ServiceSettings {
@@ -205,6 +208,8 @@ fn runner(layout: &Layout, sids: &Sids, role: Role) -> ServiceSettings {
         egress_control_pipe: pipe(layout, "egress-control"),
         egress_broker_sid: sids.egress.clone(),
         launch_calls_pipe: pipe(layout, "supervisor-launch-calls"),
+        network_policy: layout.prefix.clone(),
+        network_policy_accounts: Role::RUNNERS.map(|r| sids.get(r).to_owned()).into(),
         ..ServiceSettings::default()
     };
     if !reviewer {

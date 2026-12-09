@@ -19,6 +19,7 @@ use super::process::Command;
 use super::reader::{Part, PathRefused, validated_read};
 use super::recovery;
 use super::text::wide;
+use super::wfp::guard::{Guard, PolicyNotInPlace};
 use crate::candidate::capability::Runner as Readiness;
 use crate::host_runtime::Recovery;
 use crate::service::drain::Fleet;
@@ -285,6 +286,9 @@ pub struct Runner {
     /// The supervisor's launch-calls pipe the coordinator pipes forward
     /// to; `None` has them answer every call `coordinator_unavailable`.
     launch_calls: Option<Route>,
+    /// The launch network policy that must be in the filter engine before
+    /// a launch is prepared or started; a new runner asks for none.
+    network: Guard,
 }
 
 /// A reviewer launch's candidate and the threads that serve its pipe.
@@ -322,7 +326,15 @@ impl Runner {
             serves: Serves::Any,
             coordinators: BTreeMap::new(),
             launch_calls: None,
+            network: Guard::default(),
         })
+    }
+
+    /// This runner, preparing and starting a launch only while the filter
+    /// engine holds the whole of the launch network policy `guard` asks for.
+    pub fn with_network_policy(mut self, guard: Guard) -> Self {
+        self.network = guard;
+        self
     }
 
     /// This runner, forwarding its launches' coordinator calls on `route`;
@@ -489,6 +501,7 @@ impl Runner {
             self.serves,
             role.map_or("no role".to_owned(), |r| format!("the role {r}")),
         );
+        self.network.check()?;
         ensure!(
             self.journal.load(launch).is_none(),
             "launch {launch} is already journaled; recover it instead of preparing it again"
@@ -739,6 +752,7 @@ impl Runner {
     /// fails gives up the brokers' admissions again.
     fn start(&mut self, launch: &str, command: &Command, listed: &[u64]) -> Result<Value> {
         let entry = self.entry(launch)?;
+        self.network.check()?;
         refuse_credentials(launch, &command.environment, &entry.known_digests)?;
         ensure!(!self.launcher.runs(launch)?, "launch {launch} already runs");
         self.refuse_broken_candidate(launch)?;
@@ -1065,6 +1079,8 @@ pub fn answer(outcome: Result<Value>) -> Value {
                 Some("path_refused")
             } else if error.downcast_ref::<Refused>().is_some() {
                 Some("service_stopping")
+            } else if error.downcast_ref::<PolicyNotInPlace>().is_some() {
+                Some("network_policy_not_in_place")
             } else {
                 None
             };
@@ -1119,6 +1135,20 @@ mod tests {
             panic!("not a prepare request");
         };
         role
+    }
+
+    #[test]
+    fn a_policy_that_is_not_in_place_is_answered_with_its_own_refusal() {
+        let missing = PolicyNotInPlace("no bind v6 filter".into());
+        let line = answer(Err(anyhow::Error::new(missing).context("prepare l1")));
+        assert_eq!(line["ok"], false);
+        assert_eq!(line["refusal"], "network_policy_not_in_place");
+        assert!(
+            line["error"]
+                .as_str()
+                .unwrap()
+                .contains("no bind v6 filter")
+        );
     }
 
     #[test]

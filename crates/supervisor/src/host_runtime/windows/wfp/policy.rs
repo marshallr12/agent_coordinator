@@ -1,22 +1,21 @@
-//! The network policy for launches: block filters that leave an
-//! AppContainer process of a runner account no socket at all.
+//! The launch network policy in the filter engine: block filters that
+//! leave an AppContainer process of a runner account no socket at all.
+//! What the policy says is [`Spec`], which calls nothing; this module adds
+//! it to the engine, reads it back and removes it. A launch reaches its
+//! brokers over named pipes, which these layers do not filter.
 //!
-//! A launch's package SID does not exist before the launch does, so the
-//! policy is keyed to what is fixed: the runner accounts every launch runs
-//! as (the owner's decision of 2026-12-08). A filter applies where the
-//! token passes an access check against a descriptor that names those
-//! accounts, and where the token is in an AppContainer at all. The
-//! descriptor also grants the two groups of all packages, without which no
-//! AppContainer token passes; the runner services themselves are not in an
-//! AppContainer and are left alone. A launch reaches its brokers over named
-//! pipes, which these layers do not filter.
-//!
-//! Every object has a fixed key, and each filter stores the policy's
-//! [`Policy::mark`], so [`Policy::state`] can tell a complete policy from a
-//! missing or damaged one by key alone.
+//! Every object has a fixed key, and each filter stores the policy's mark,
+//! so [`Policy::state`] can tell a complete policy from a missing or
+//! damaged one by key alone. Each object's access list lets the policy's
+//! accounts read it ([`super::security`]), so a runner can make that check
+//! itself; [`Policy::audited`] also reads the access lists, which only an
+//! administrator can.
 use super::conditions::{Condition, NO_PACKAGE};
+use super::security::Object;
 use super::{Block, Engine, Stored, number};
-use anyhow::{Result, ensure};
+use crate::windows_installer::network_policy::{FILTERS, NAME, Spec};
+pub use crate::windows_installer::network_policy::{Keys, State};
+use anyhow::Result;
 use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::{
     FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_CONNECT_V6, FWPM_LAYER_ALE_AUTH_LISTEN_V4,
     FWPM_LAYER_ALE_AUTH_LISTEN_V6, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,
@@ -25,14 +24,9 @@ use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::{
 };
 use windows_sys::core::GUID;
 
-/// What the policy's objects are called in the engine's listings.
-const NAME: &str = "Agentc launch network policy";
-/// The version of the policy's shape; part of every filter's mark.
-const VERSION: &str = "agentc-launch-policy-1";
-
 /// The layers the policy blocks at: outbound connections, inbound ones,
 /// listening, and binding a port, each for IPv4 and IPv6.
-fn layers() -> [(GUID, &'static str); 8] {
+fn layers() -> [(GUID, &'static str); FILTERS] {
     [
         (FWPM_LAYER_ALE_AUTH_CONNECT_V4, "connect v4"),
         (FWPM_LAYER_ALE_AUTH_CONNECT_V6, "connect v6"),
@@ -45,128 +39,59 @@ fn layers() -> [(GUID, &'static str); 8] {
     ]
 }
 
-/// The keys of a policy's objects.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Keys {
-    pub provider: u128,
-    pub sublayer: u128,
-    /// The first filter's key; the others follow it.
-    pub filters: u128,
-}
+/// One object of a policy: its kind, its key and what a fault calls it.
+type Named = (Object, u128, String);
 
-impl Keys {
-    /// The keys of the installed host's policy, the same on every host.
-    pub const fn installed() -> Self {
-        Self {
-            provider: 0xacbc_d977_f366_452b_99c0_a922_e00e_8967,
-            sublayer: 0xc90a_d159_2846_46d4_a708_85dc_3a6d_2362,
-            filters: 0x0fbb_0427_83a5_40da_800d_b04f_5190_7f00,
-        }
-    }
-
-    /// Keys nothing else has, for a test's own policy.
-    pub fn fresh() -> Self {
-        let new = || uuid::Uuid::new_v4().as_u128();
-        Self {
-            provider: new(),
-            sublayer: new(),
-            filters: new() & !0xff,
-        }
-    }
-
-    /// The key of the filter at the layer `index`.
-    fn filter(&self, index: usize) -> u128 {
-        self.filters + index as u128
-    }
-}
-
-/// What the engine holds of a policy.
+/// A policy as the filter engine holds it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum State {
-    /// None of its objects.
-    Absent,
-    /// Some of it, or something else under its keys; each entry names one
-    /// thing that is wrong.
-    Damaged(Vec<String>),
-    /// All of it, as [`Policy::apply`] adds it.
-    Present,
-}
-
-/// The policy for the launches of some accounts.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Policy {
-    keys: Keys,
-    accounts: Vec<String>,
-    package: Option<String>,
-}
+pub struct Policy(Spec);
 
 impl Policy {
     /// The policy with `keys` for AppContainer processes of `accounts`,
     /// each a SID as `S-1-...` text.
     pub fn new(keys: Keys, accounts: &[String]) -> Result<Self> {
-        ensure!(!accounts.is_empty(), "a network policy names an account");
-        for account in accounts {
-            let digits = |text: &str| text.chars().all(|c| c.is_ascii_digit() || c == '-');
-            let sid = account.strip_prefix("S-1-").filter(|rest| digits(rest));
-            ensure!(sid.is_some(), "{account} is not a SID");
-        }
-        let (accounts, package) = (accounts.to_vec(), None);
-        Ok(Self {
-            keys,
-            accounts,
-            package,
-        })
+        Spec::new(keys, accounts).map(Self)
     }
 
-    /// The same policy for the one package `sid` alone, so that a test
-    /// touches nothing but its own launch. The installed policy is never
-    /// narrowed.
-    pub fn narrowed_to(mut self, sid: &str) -> Self {
-        self.package = Some(sid.to_owned());
-        self
+    /// The policy `spec` describes.
+    pub fn of(spec: Spec) -> Self {
+        Self(spec)
     }
 
-    /// The descriptor a token must match: each account, and the groups of
-    /// all packages and of all restricted packages.
-    pub fn descriptor(&self) -> String {
-        let grant = |sid: &str| format!("(A;;CC;;;{sid})");
-        let accounts: String = self.accounts.iter().map(|sid| grant(sid)).collect();
-        format!("O:SYG:SYD:{accounts}{}{}", grant("AC"), grant("S-1-15-2-2"))
-    }
-
-    /// What every filter of this policy stores: its shape's version and
-    /// exactly who it applies to.
-    pub fn mark(&self) -> Vec<u8> {
-        let package = self.package.as_deref().unwrap_or("any");
-        format!("{VERSION} {} package {package}", self.descriptor()).into_bytes()
+    /// The same policy for the one package `sid` alone ([`Spec::narrowed_to`]).
+    pub fn narrowed_to(self, sid: &str) -> Self {
+        Self(self.0.narrowed_to(sid))
     }
 
     /// Replaces whatever the engine holds under this policy's keys with the
-    /// whole policy, in one transaction.
+    /// whole policy, readable by its accounts, in one transaction.
     pub fn apply(&self, engine: &Engine) -> Result<()> {
+        let keys = &self.0.keys;
         engine.transact(|| {
+            let readers = self.0.readers();
             self.clear(engine)?;
-            engine.add_provider(self.keys.provider, NAME)?;
-            engine.add_sublayer(self.keys.sublayer, self.keys.provider, NAME)?;
-            self.add_filters(engine)
+            engine.add_provider(keys.provider, NAME, Some(&readers))?;
+            engine.add_sublayer(keys.sublayer, keys.provider, NAME, Some(&readers))?;
+            self.add_filters(engine, &readers)
         })
     }
 
     /// Removes everything under this policy's keys, in one transaction;
-    /// `false` when there was nothing.
+    /// `false` when there was nothing, and then nothing is written.
     pub fn remove(&self, engine: &Engine) -> Result<bool> {
+        if self.state(engine)? == State::Absent {
+            return Ok(false);
+        }
         engine.transact(|| self.clear(engine))
     }
 
-    /// What the engine holds of this policy.
+    /// What the engine holds of this policy, as any account that may read
+    /// its objects sees it.
     pub fn state(&self, engine: &Engine) -> Result<State> {
-        let mut faults = Vec::new();
-        let mut found = 0;
-        for (present, what) in self.objects(engine, &mut faults)? {
+        let (mut faults, mut found) = (Vec::new(), 0);
+        for (object, key, what) in self.named() {
+            let present = self.present(engine, object, key, &what, &mut faults)?;
             found += usize::from(present);
-            if !present {
-                faults.push(format!("no {what}"));
-            }
         }
         Ok(match (found, faults.is_empty()) {
             (0, _) => State::Absent,
@@ -175,41 +100,102 @@ impl Policy {
         })
     }
 
-    /// Whether each object is there, with its name; what is wrong with a
-    /// filter that is there goes to `faults`.
-    fn objects(&self, engine: &Engine, faults: &mut Vec<String>) -> Result<Vec<(bool, String)>> {
-        let mut objects = vec![
-            (
-                engine.has_provider(self.keys.provider)?,
-                "provider".to_owned(),
-            ),
-            (
-                engine.has_sublayer(self.keys.sublayer)?,
-                "sublayer".to_owned(),
-            ),
-        ];
-        for (index, (layer, name)) in layers().into_iter().enumerate() {
-            let stored = engine.filter(self.keys.filter(index))?;
-            if let Some(stored) = &stored {
-                faults.extend(
-                    self.fault(stored, layer, engine.dynamic())
-                        .map(|fault| format!("{name} filter: {fault}")),
-                );
-            }
-            objects.push((stored.is_some(), format!("{name} filter")));
+    /// [`Policy::state`], and also damaged where an object's access list
+    /// does not let one of the accounts read it. Reading an access list
+    /// takes an administrator.
+    pub fn audited(&self, engine: &Engine) -> Result<State> {
+        let mut faults = match self.state(engine)? {
+            State::Absent => return Ok(State::Absent),
+            State::Damaged(faults) => faults,
+            State::Present => Vec::new(),
+        };
+        for (object, key, what) in self.named() {
+            faults.extend(self.unreadable(engine, object, key, &what)?);
         }
-        Ok(objects)
+        Ok(match faults.is_empty() {
+            true => State::Present,
+            false => State::Damaged(faults),
+        })
     }
 
-    /// What differs between `stored` and this policy's filter at `layer`.
-    fn fault(&self, stored: &Stored, layer: GUID, dynamic: bool) -> Option<&'static str> {
+    /// Every object of the policy: the provider, the sublayer and the
+    /// filter of each layer.
+    fn named(&self) -> Vec<Named> {
+        let keys = &self.0.keys;
+        let mut all = vec![
+            (Object::Provider, keys.provider, "provider".to_owned()),
+            (Object::Sublayer, keys.sublayer, "sublayer".to_owned()),
+        ];
+        let filters = layers().into_iter().enumerate();
+        all.extend(filters.map(|(index, (_, name))| {
+            (Object::Filter, keys.filter(index), format!("{name} filter"))
+        }));
+        all
+    }
+
+    /// Whether the engine has the object; that it is missing, or what is
+    /// wrong with a filter that is there, goes to `faults`.
+    fn present(
+        &self,
+        engine: &Engine,
+        object: Object,
+        key: u128,
+        what: &str,
+        faults: &mut Vec<String>,
+    ) -> Result<bool> {
+        let present = match object {
+            Object::Provider => engine.has_provider(key)?,
+            Object::Sublayer => engine.has_sublayer(key)?,
+            Object::Filter => match engine.filter(key)? {
+                Some(stored) => {
+                    let fault = self.fault(&stored, key, engine.dynamic());
+                    faults.extend(fault.map(|fault| format!("{what}: {fault}")));
+                    true
+                }
+                None => false,
+            },
+        };
+        if !present {
+            faults.push(format!("no {what}"));
+        }
+        Ok(present)
+    }
+
+    /// Each account the access list of the object, if the engine has it,
+    /// does not let read it.
+    fn unreadable(
+        &self,
+        engine: &Engine,
+        object: Object,
+        key: u128,
+        what: &str,
+    ) -> Result<Vec<String>> {
+        let there = match object {
+            Object::Provider => engine.has_provider(key)?,
+            Object::Sublayer => engine.has_sublayer(key)?,
+            Object::Filter => engine.filter(key)?.is_some(),
+        };
+        if !there {
+            return Ok(Vec::new());
+        }
+        let list = engine.access(object, key)?;
+        let denied = |account: &&String| !list.contains(&Spec::reader(account));
+        let accounts = self.0.accounts.iter().filter(denied);
+        Ok(accounts
+            .map(|account| format!("{what}: {account} may not read it"))
+            .collect())
+    }
+
+    /// What differs between `stored` and this policy's filter with `key`.
+    fn fault(&self, stored: &Stored, key: u128, dynamic: bool) -> Option<&'static str> {
+        let index = (key - self.0.keys.filters) as usize;
         let checks = [
-            (stored.layer == number(layer), "another layer"),
-            (stored.sublayer == self.keys.sublayer, "another sublayer"),
+            (stored.layer == number(layers()[index].0), "another layer"),
+            (stored.sublayer == self.0.keys.sublayer, "another sublayer"),
             (stored.blocks, "not a final block"),
             (stored.persistent != dynamic, "not persistent"),
             (stored.conditions == 2, "other conditions"),
-            (stored.mark == self.mark(), "another policy's mark"),
+            (stored.mark == self.0.mark(), "another policy's mark"),
         ];
         checks
             .into_iter()
@@ -217,18 +203,20 @@ impl Policy {
             .map(|(_, fault)| fault)
     }
 
-    /// Adds the filter of every layer.
-    fn add_filters(&self, engine: &Engine) -> Result<()> {
-        let package = match &self.package {
+    /// Adds the filter of every layer, each with the access list `readers`.
+    fn add_filters(&self, engine: &Engine, readers: &str) -> Result<()> {
+        let package = match &self.0.package {
             Some(sid) => Condition::PackageIs(sid.clone()),
             None => Condition::PackageIsNot(NO_PACKAGE.into()),
         };
-        let conditions = [Condition::UserMatches(self.descriptor()), package];
-        let (owner, mark) = (Some((self.keys.sublayer, self.keys.provider)), self.mark());
+        let conditions = [Condition::UserMatches(self.0.descriptor()), package];
+        let keys = &self.0.keys;
+        let (owner, mark) = (Some((keys.sublayer, keys.provider)), self.0.mark());
         for (index, (layer, _)) in layers().into_iter().enumerate() {
-            let (key, name, mark) = (self.keys.filter(index), NAME, mark.as_slice());
+            let (key, name, mark) = (keys.filter(index), NAME, mark.as_slice());
+            let access = Some(readers);
             #[rustfmt::skip]
-            engine.add(&Block { key, name, layer, owner, conditions: &conditions, mark })?;
+            engine.add(&Block { key, name, layer, owner, conditions: &conditions, mark, access })?;
         }
         Ok(())
     }
@@ -237,56 +225,13 @@ impl Policy {
     /// since a sublayer or provider in use cannot go. `false` when there
     /// was none.
     fn clear(&self, engine: &Engine) -> Result<bool> {
+        let keys = &self.0.keys;
         let mut any = false;
-        for index in 0..layers().len() {
-            any |= engine.delete_filter(self.keys.filter(index))?;
+        for index in 0..FILTERS {
+            any |= engine.delete_filter(keys.filter(index))?;
         }
-        any |= engine.delete_sublayer(self.keys.sublayer)?;
-        any |= engine.delete_provider(self.keys.provider)?;
+        any |= engine.delete_sublayer(keys.sublayer)?;
+        any |= engine.delete_provider(keys.provider)?;
         Ok(any)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A policy for `accounts` with the installed keys.
-    fn policy(accounts: &[&str]) -> Result<Policy> {
-        let accounts: Vec<String> = accounts.iter().map(|sid| sid.to_string()).collect();
-        Policy::new(Keys::installed(), &accounts)
-    }
-
-    #[test]
-    fn the_descriptor_names_each_account_and_both_package_groups() {
-        let policy = policy(&["S-1-5-80-1", "S-1-5-80-2"]).unwrap();
-        let expected = "O:SYG:SYD:(A;;CC;;;S-1-5-80-1)(A;;CC;;;S-1-5-80-2)\
-                        (A;;CC;;;AC)(A;;CC;;;S-1-15-2-2)";
-        assert_eq!(policy.descriptor(), expected);
-    }
-
-    #[test]
-    fn no_account_and_text_that_is_not_a_sid_are_refused() {
-        assert!(policy(&[]).is_err());
-        assert!(policy(&["WD"]).is_err());
-        assert!(policy(&["S-1-5-80-1)(A;;CC;;;WD"]).is_err());
-    }
-
-    #[test]
-    fn the_mark_differs_with_the_accounts_and_with_a_narrowing() {
-        let (one, other) = (
-            policy(&["S-1-5-80-1"]).unwrap(),
-            policy(&["S-1-5-80-2"]).unwrap(),
-        );
-        assert_ne!(one.mark(), other.mark());
-        assert_ne!(one.mark(), one.clone().narrowed_to("S-1-15-2-9").mark());
-    }
-
-    #[test]
-    fn the_filters_have_distinct_keys_beside_the_first() {
-        let keys = Keys::fresh();
-        assert_eq!(keys.filter(0), keys.filters);
-        assert_eq!(keys.filter(7), keys.filters + 7);
-        assert_ne!(Keys::installed().filter(7), Keys::installed().sublayer);
     }
 }

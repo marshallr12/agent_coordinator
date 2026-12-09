@@ -15,6 +15,7 @@ use agentc_supervisor::host_runtime::windows::launcher::{LaunchSpec, Launcher};
 use agentc_supervisor::host_runtime::windows::token;
 use agentc_supervisor::host_runtime::windows::wfp::conditions::{Condition, NO_PACKAGE};
 use agentc_supervisor::host_runtime::windows::wfp::policy::{Keys, Policy, State};
+use agentc_supervisor::host_runtime::windows::wfp::security::Object;
 use agentc_supervisor::host_runtime::windows::wfp::{Block, Engine};
 use serde_json::json;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
@@ -23,7 +24,15 @@ use std::time::Duration;
 use support::{
     Launch, Trees, child_main, client_tools, finish, in_a_new_session, outcome, start_client,
 };
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, LocalFree};
 use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::FWPM_LAYER_ALE_AUTH_CONNECT_V4;
+use windows_sys::Win32::Security::Authorization::ConvertStringSidToSidW;
+use windows_sys::Win32::Security::{
+    CreateRestrictedToken, DISABLE_MAX_PRIVILEGE, DuplicateTokenEx, RevertToSelf,
+    SID_AND_ATTRIBUTES, SecurityImpersonation, TOKEN_ALL_ACCESS, TOKEN_ASSIGN_PRIMARY,
+    TOKEN_DUPLICATE, TOKEN_QUERY, TokenImpersonation,
+};
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken, SetThreadToken};
 
 /// The address the client in a launch connects to.
 const TARGET: &str = "AGENTC_WFP_TEST_TARGET";
@@ -238,9 +247,107 @@ fn one(launcher: &mut Launcher, launch: &Launch, tools: &Path) -> (String, Strin
             FWPM_LAYER_ALE_AUTH_CONNECT_V4,
         );
         #[rustfmt::skip]
-        let block = Block { key, name: "agentc test", layer, owner: None, conditions: &list, mark: &[] };
+        let block = Block { key, name: "agentc test", layer, owner: None, conditions: &list, mark: &[], access: None };
         engine.add(&block).unwrap();
     }
     let lines = attempt(launcher, launch, tools);
     (outcome(&lines, "tcp").to_owned(), connect(target().1))
+}
+
+// ---- Who may read the policy ----
+
+/// A package SID no launch has: a policy narrowed to it blocks nothing.
+const NOBODY: &str = "S-1-15-2-1-2-3-4-5-6-7";
+
+/// An account that is no administrator and that the policy names reads the
+/// whole policy, as a runner does; once a filter's access list no longer
+/// names it, the installer's reading says so and the account is refused the
+/// filter. Blocks nothing: the policy is narrowed to a package nothing has.
+#[test]
+#[ignore = "adds dynamic WFP filters; needs an elevated session and the owner's consent"]
+fn a_plain_account_the_policy_names_reads_it_until_an_access_list_drops_it() {
+    let (engine, keys) = (Engine::open(true).unwrap(), Keys::fresh());
+    let user = token::current_user_sid().unwrap();
+    let policy = Policy::new(keys, std::slice::from_ref(&user)).unwrap();
+    let policy = policy.narrowed_to(NOBODY);
+    policy.apply(&engine).unwrap();
+    eprintln!("{}", engine.access(Object::Filter, keys.filters).unwrap());
+    assert_eq!(policy.audited(&engine).unwrap(), State::Present);
+    let seen = as_a_plain_account(|| plain_reading(&policy));
+    // A session that is not dynamic sees each filter as not persistent,
+    // which it can only say of a filter it read.
+    let all_read = seen.matches("not persistent").count() == 8 && !seen.contains("no ");
+    assert!(all_read, "{seen}");
+    engine
+        .set_access(Object::Filter, keys.filters, "D:(A;;LO;;;S-1-5-18)")
+        .unwrap();
+    let audited = policy.audited(&engine).unwrap();
+    let dropped = as_a_plain_account(|| plain_reading(&policy));
+    assert!(policy.remove(&engine).unwrap());
+    eprintln!("named: {seen}\naudited once dropped: {audited:?}\ndropped: {dropped}");
+    let State::Damaged(faults) = audited else {
+        panic!("the dropped account is not reported");
+    };
+    assert_eq!(
+        faults,
+        [format!("connect v4 filter: {user} may not read it")]
+    );
+    assert!(dropped.contains("0x00000005"), "{dropped}");
+}
+
+/// What this thread's account reads of `policy` in a session of its own
+/// that is not dynamic, as a runner's is.
+fn plain_reading(policy: &Policy) -> String {
+    let state = Engine::open(false).and_then(|engine| policy.state(&engine));
+    match state {
+        Ok(state) => format!("{state:?}"),
+        Err(error) => format!("{error:#}"),
+    }
+}
+
+/// Runs `work` on this thread as this account without its administrators
+/// group and without its privileges, as a service's virtual account is.
+fn as_a_plain_account<T>(work: impl FnOnce() -> T) -> T {
+    let token = plain_token();
+    // SAFETY: the token is a live impersonation token; the thread goes
+    // back to the process's token before it is closed.
+    unsafe {
+        assert_ne!(SetThreadToken(std::ptr::null(), token), 0);
+        let done = work();
+        assert_ne!(RevertToSelf(), 0);
+        CloseHandle(token);
+        done
+    }
+}
+
+/// An impersonation token of this process's account with the
+/// administrators group deny-only and every privilege it may lose removed.
+fn plain_token() -> HANDLE {
+    let admins: Vec<u16> = "S-1-5-32-544\0".encode_utf16().collect();
+    let (mut sid, mut own, mut plain, mut thread) = (null(), null(), null(), null());
+    // SAFETY: every pointer is to a live local; each handle is closed once.
+    unsafe {
+        assert_ne!(ConvertStringSidToSidW(admins.as_ptr(), &mut sid), 0);
+        let access = TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY;
+        assert_ne!(OpenProcessToken(GetCurrentProcess(), access, &mut own), 0);
+        #[rustfmt::skip]
+        let disabled = [SID_AND_ATTRIBUTES { Sid: sid, Attributes: 0 }];
+        let (flags, none, no_sid) = (DISABLE_MAX_PRIVILEGE, std::ptr::null(), std::ptr::null());
+        #[rustfmt::skip]
+        let made = CreateRestrictedToken(own, flags, 1, disabled.as_ptr(), 0, none, 0, no_sid, &mut plain);
+        assert_ne!(made, 0);
+        let (level, kind) = (SecurityImpersonation, TokenImpersonation);
+        #[rustfmt::skip]
+        let copied = DuplicateTokenEx(plain, TOKEN_ALL_ACCESS, std::ptr::null(), level, kind, &mut thread);
+        assert_ne!(copied, 0);
+        CloseHandle(own);
+        CloseHandle(plain);
+        LocalFree(sid);
+    }
+    thread
+}
+
+/// A null handle or pointer to fill in.
+fn null() -> *mut std::ffi::c_void {
+    std::ptr::null_mut()
 }
