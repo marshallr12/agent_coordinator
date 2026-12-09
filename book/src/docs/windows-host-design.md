@@ -2507,6 +2507,17 @@ new launches once the policy is removed or damaged while the services run.
 The development checks ran as the owner, with launches that were given a
 network capability, in dynamic sessions; none of them counts toward those.
 
+An installed launch has no network capability, so Windows refuses it a
+socket with or without the policy, and a refusal there does not by itself
+show which of the two refused. Windows' own record does not settle it on
+MiniAir: with the engine's event options as they are (`netevents = on`,
+`keywords = none`), `netsh wfp show netevents` held no drop event for a
+launch the narrowed policy refused (2026-12-08), and `netsh` cannot turn
+on the keywords for AppContainer traffic. The installed run therefore has
+to say which it shows: that the policy was in place and the launch was
+denied, or, with a control launch that asks for no policy, what Windows
+alone refuses in the same state.
+
 **Status.** Built and tested natively in development; the installed run
 is outstanding. The step 7d row for `check_egress` and the parent's
 criterion 5 stay *In part* until it is recorded here.

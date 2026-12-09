@@ -21,7 +21,8 @@ impl std::fmt::Display for PolicyNotInPlace {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "the launch network policy is not in place ({}); the runner prepares and starts \
+            "network_policy_not_in_place: the launch network policy is not in place ({}); the \
+             runner prepares and starts \
              nothing without it; run `windows-host install` to put it back",
             self.0
         )
