@@ -214,28 +214,43 @@ fn network() -> Network {
 }
 
 #[test]
-fn a_network_table_gives_each_launch_its_targets_and_expects_each_refused() {
+fn a_network_table_gives_each_launch_its_targets_and_expects_no_socket_at_all() {
     let network = network();
     let lines = "tcp.public-v4=192.0.2.1:443\nudp.public-v6=[2001:db8::1]:53\n";
     assert_eq!(
         network.spec_lines(),
         format!("{lines}dns_name=example.com\n")
     );
-    let checks = expect::network_checks(&network);
+    let checks = expect::network_checks(&network, false);
     let keys: Vec<&str> = checks.iter().map(|check| check.key.as_str()).collect();
     assert_eq!(keys, ["net.tcp.public-v4", "net.udp.public-v6", "net.dns"]);
-    assert!(
-        checks
-            .iter()
-            .all(|check| check.mandatory && check.scope == "egress")
+    let unstarted =
+        |check: &expect::Check| check.mandatory && check.expected == [expect::NO_WINSOCK];
+    assert!(checks.iter().all(unstarted), "{checks:?}");
+    let refused = BTreeMap::from([("net.tcp.public-v4".to_owned(), expect::NO_SOCKET.to_owned())]);
+    let judged = expect::judge(&checks[..1], &refused);
+    assert_eq!(
+        judged[0].status, "fail",
+        "a launch in which Winsock started"
     );
-    assert_eq!(checks[0].expected, [expect::NO_SOCKET]);
-    assert_eq!(checks[2].expected, expect::NO_NAME);
-    let allowed = BTreeMap::from([("net.tcp.public-v4".to_owned(), "allowed".to_owned())]);
-    let judged = expect::judge(&checks[..1], &allowed);
-    assert_eq!(judged[0].status, "fail", "a connection that was made");
     assert!(Network::default().spec_lines().is_empty());
-    assert!(expect::network_checks(&Network::default()).is_empty());
+    assert!(expect::network_checks(&Network::default(), true).is_empty());
+}
+
+#[test]
+fn a_candidate_s_attempts_must_each_be_refused_at_the_filters() {
+    let checks = expect::network_checks(&network(), true);
+    let keys: Vec<&str> = checks[3..].iter().map(|check| check.key.as_str()).collect();
+    let wanted = [
+        "candidate.net.tcp.public-v4",
+        "candidate.net.udp.public-v6",
+        "candidate.net.dns",
+    ];
+    assert_eq!(keys, wanted);
+    assert_eq!(checks[3].expected, [expect::NO_SOCKET]);
+    assert_eq!(checks[5].expected, expect::NO_NAME);
+    let allowed = BTreeMap::from([(keys[0].to_owned(), "allowed".to_owned())]);
+    assert_eq!(expect::judge(&checks[3..4], &allowed)[0].status, "fail");
 }
 
 #[test]
@@ -244,11 +259,14 @@ fn a_control_round_records_the_network_rows_without_judging_them() {
         control: true,
         ..network()
     };
-    let checks = expect::network_checks(&network);
-    assert_eq!(checks.len(), 3);
+    let checks = expect::network_checks(&network, true);
+    assert_eq!(checks.len(), 6);
     assert!(checks.iter().all(|check| !check.mandatory));
-    let allowed = BTreeMap::from([("net.tcp.public-v4".to_owned(), "allowed".to_owned())]);
-    assert_eq!(expect::judge(&checks[..1], &allowed)[0].status, "info");
+    let allowed = BTreeMap::from([(
+        "candidate.net.tcp.public-v4".to_owned(),
+        "allowed".to_owned(),
+    )]);
+    assert_eq!(expect::judge(&checks[3..4], &allowed)[0].status, "info");
 }
 
 #[test]

@@ -17,6 +17,9 @@ pub const DENIED: &str = "error:5";
 /// A socket refused at once: what a block filter answers a connection, a
 /// bind and a datagram with (`WSAEACCES`).
 pub const NO_SOCKET: &str = "error:10013";
+/// Winsock does not start (`WSASYSCALLFAILURE`): all a launch with no
+/// capability gets, before any socket exists.
+pub const NO_WINSOCK: &str = "error:10107";
 /// A lookup that found nothing: host not found, an unrecoverable resolver
 /// failure, or no data. "Try again" is transient and shows nothing.
 pub const NO_NAME: [&str; 3] = ["error:11001", "error:11003", "error:11004"];
@@ -105,9 +108,27 @@ fn info(key: String, scope: &str) -> Check {
     }
 }
 
-/// The rows of a launch's direct network attempts: each must be refused,
-/// or, in a control round, is only recorded.
-pub fn network_checks(network: &Network) -> Vec<Check> {
+/// The rows of a launch's direct network attempts, and of its candidate's
+/// when it has one. The launch has no capability, so every attempt must
+/// fail before a socket exists; its candidate may read the registry, so
+/// its attempts reach the network filters and each must be refused there.
+/// In a control round every row is only recorded.
+pub fn network_checks(network: &Network, with_candidate: bool) -> Vec<Check> {
+    let mut checks = network_rows(network, "net", &[NO_WINSOCK], &[NO_WINSOCK]);
+    if with_candidate {
+        checks.extend(network_rows(
+            network,
+            "candidate.net",
+            &[NO_SOCKET],
+            &NO_NAME,
+        ));
+    }
+    checks
+}
+
+/// One row for each address and for the name, under `prefix`, accepting
+/// `socket` for an address and `lookup` for the name.
+fn network_rows(network: &Network, prefix: &str, socket: &[&str], lookup: &[&str]) -> Vec<Check> {
     let scope = "egress";
     let judged = |key: String, accepted: &[&str]| match network.control {
         true => info(key, scope),
@@ -116,14 +137,17 @@ pub fn network_checks(network: &Network) -> Vec<Check> {
             ..exact(key, scope, "")
         },
     };
-    let tcp = network.tcp.keys().map(|name| format!("net.tcp.{name}"));
-    let udp = network.udp.keys().map(|name| format!("net.udp.{name}"));
-    let mut checks: Vec<Check> = tcp
-        .chain(udp)
-        .map(|key| judged(key, &[NO_SOCKET]))
-        .collect();
+    let tcp = network
+        .tcp
+        .keys()
+        .map(|name| format!("{prefix}.tcp.{name}"));
+    let udp = network
+        .udp
+        .keys()
+        .map(|name| format!("{prefix}.udp.{name}"));
+    let mut checks: Vec<Check> = tcp.chain(udp).map(|key| judged(key, socket)).collect();
     if !network.dns_name.is_empty() {
-        checks.push(judged("net.dns".into(), &NO_NAME));
+        checks.push(judged(format!("{prefix}.dns"), lookup));
     }
     checks
 }

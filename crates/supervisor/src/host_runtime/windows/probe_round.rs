@@ -637,7 +637,11 @@ impl<'a, L: Link> Round<'a, L> {
         if let Some(me) = round.iter().find(|p| p.name == member.name) {
             checks.extend(coordinator::checks(me, round, &closed[CLOSED_INDEX]));
         }
-        checks.extend(expect::network_checks(&self.settings.network));
+        let with_candidate = member.name == coordinator::WITH_CANDIDATE;
+        checks.extend(expect::network_checks(
+            &self.settings.network,
+            with_candidate,
+        ));
         let text = gathered.results.get(&member.name).map(String::as_str);
         self.judged(&member.name, &checks, text.unwrap_or(""))
     }

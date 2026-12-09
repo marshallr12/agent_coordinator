@@ -77,7 +77,8 @@ pub struct Canary {
 }
 
 /// The `[windows_supervisor.probe.network]` table: what every round launch
-/// tries to reach directly, past its brokers (step 8e). Empty, the default,
+/// tries to reach directly, past its brokers, and what the launch that has
+/// a candidate has its candidate try too (step 8e). Empty, the default,
 /// adds no row.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -90,7 +91,8 @@ pub struct Network {
     pub dns_name: String,
     /// Records the rows without judging them: for a round made on purpose
     /// without the launch network policy, to see what Windows alone
-    /// refuses. Otherwise every row must be a refusal.
+    /// refuses. Otherwise every attempt must fail: a launch's because
+    /// Winsock does not start in it, its candidate's at the filters.
     pub control: bool,
 }
 

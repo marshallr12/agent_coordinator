@@ -201,7 +201,9 @@
 
 # What every round launch tries to reach directly, past its brokers: a TCP
 # connection and a UDP datagram to each named address and port, and one name
-# lookup. Each must be refused. Empty, the default, tries nothing.
+# lookup. A launch has no capability, so each must fail because Winsock does
+# not start. The launch that has a candidate has it try the same; Winsock
+# starts there, and each must be refused. Empty, the default, tries nothing.
 # With control set, the rows are only recorded: for a round made on purpose
 # without the launch network policy, to see what Windows alone refuses.
 [windows_supervisor.probe.network]

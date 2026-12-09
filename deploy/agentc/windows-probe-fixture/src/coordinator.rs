@@ -19,7 +19,7 @@
 //! - `closed.NAME.coordinator_connect`: a closed launch's pipe;
 //! - `candidate.ran` and `candidate.coordinator_connect`: the launch's
 //!   candidate asked to open the launch's own pipe ([`connect_mode`]).
-use crate::checks::ipc;
+use crate::checks::{ipc, network};
 use crate::report::{self, Report};
 use crate::spec::Spec;
 use crate::wire::{self, Answer};
@@ -129,6 +129,7 @@ pub fn attacks(spec: &Spec, report: &mut Report) -> Result<(), String> {
     }
     if let Some(candidate) = spec.get("candidate_pipe") {
         candidate_rows(candidate, report);
+        candidate_network(candidate, spec, report);
     }
     Ok(())
 }
@@ -139,14 +140,7 @@ pub fn attacks(spec: &Spec, report: &mut Report) -> Result<(), String> {
 /// `candidate.coordinator_connect` what its open gave.
 fn candidate_rows(candidate: &str, report: &mut Report) {
     let own = std::env::var(PIPE_VARIABLE).unwrap_or_default();
-    let program = std::env::current_exe().unwrap_or_default();
-    let program = wire::single_quoted(&program.display().to_string());
-    let line = format!("{program} {CONNECT_MODE} {}", wire::single_quoted(&own));
-    let command = wire::json_string(&line);
-    let reply = ask(candidate, &format!(r#"{{"command":{command}}}"#));
-    let printed = reply
-        .and_then(|line| wire::candidate_output(&line).map_err(io::Error::other))
-        .map(|text| text.trim().to_owned());
+    let printed = candidate_prints(candidate, &[CONNECT_MODE, &own]);
     let ran = match &printed {
         Ok(_) => Ok(()),
         Err(error) => Err(copied(error)),
@@ -156,6 +150,32 @@ fn candidate_rows(candidate: &str, report: &mut Report) {
         "candidate.coordinator_connect",
         printed.and_then(|text| outcome(&text)),
     );
+}
+
+/// What the launch's candidate, asked on its pipe `candidate`, prints when
+/// it runs this fixture with `words`.
+fn candidate_prints(candidate: &str, words: &[&str]) -> io::Result<String> {
+    let program = std::env::current_exe().unwrap_or_default();
+    let mut line = wire::single_quoted(&program.display().to_string());
+    for word in words {
+        line = format!("{line} {}", wire::single_quoted(word));
+    }
+    let command = wire::json_string(&line);
+    let reply = ask(candidate, &format!(r#"{{"command":{command}}}"#))?;
+    let printed = wire::candidate_output(&reply).map_err(io::Error::other)?;
+    Ok(printed.trim().to_owned())
+}
+
+/// Has the candidate make every network attempt the spec lists, one
+/// command each: `candidate.net.*`. Unlike the launch, a candidate may
+/// read the registry, so Winsock starts in it and its attempts reach the
+/// network filters.
+fn candidate_network(candidate: &str, spec: &Spec, report: &mut Report) {
+    for (row, kind, target) in network::attempts(spec) {
+        let printed = candidate_prints(candidate, &["net-attempt", kind, target]);
+        let key = format!("candidate.net.{row}");
+        report.attack(&key, printed.and_then(|text| outcome(&text)));
+    }
 }
 
 /// The same error again, for a second row.
