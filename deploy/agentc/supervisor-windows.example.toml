@@ -199,6 +199,17 @@
 # key's value named "canary" holds at most 128 bytes.
 # canaries = []
 
+# What every round launch tries to reach directly, past its brokers: a TCP
+# connection and a UDP datagram to each named address and port, and one name
+# lookup. Each must be refused. Empty, the default, tries nothing.
+# With control set, the rows are only recorded: for a round made on purpose
+# without the launch network policy, to see what Windows alone refuses.
+[windows_supervisor.probe.network]
+# tcp = {}
+# udp = {}
+# dns_name = ""
+# control = false
+
 # The egress broker (`... windows-service --role egress`). It forwards a
 # launch's CONNECT requests to the hosts the Linux proxy allows
 # (egress_allow and egress_allow_extra) on public addresses only. It refuses

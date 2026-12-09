@@ -4,7 +4,7 @@ pub mod brokers;
 mod desktop;
 pub mod files;
 pub mod ipc;
-mod network;
+pub mod network;
 mod owner;
 mod paths;
 pub mod peers;

@@ -274,12 +274,16 @@ mod tests {
             .filter(|l| !l.starts_with('['))
             .count();
         let defaults = Config::default();
-        // A nested table counts by its own settings, not as one.
-        let settings = |table: toml::Table| {
-            let nested = table.values().filter_map(|value| value.as_table());
-            let (tables, inner) = nested.fold((0, 0), |(n, s), t| (n + 1, s + t.len()));
-            table.len() - tables + inner
-        };
+        // A nested table counts by its own settings, however deep, not as
+        // one; a table without any, such as an empty map, is one setting.
+        fn count(table: &toml::Table) -> usize {
+            let one = |value: &toml::Value| match value.as_table() {
+                Some(inner) if !inner.is_empty() => count(inner),
+                _ => 1,
+            };
+            table.values().map(one).sum()
+        }
+        let settings = |table: toml::Table| count(&table);
         let expected = settings(toml::Table::try_from(&defaults.windows_service).unwrap())
             + settings(toml::Table::try_from(&defaults.windows_reviewer_service).unwrap())
             + settings(toml::Table::try_from(&defaults.windows_supervisor).unwrap())

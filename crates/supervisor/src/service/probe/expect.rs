@@ -8,12 +8,18 @@
 //! credential canary by its own runner. The one other accepted error is a
 //! peer's event, which a package resolves in its own object directory and
 //! so does not find (`error:2`), as in the prototype.
-use super::{Canary, CanaryKind, Member, Side};
+use super::{Canary, CanaryKind, Member, Network, Side};
 use serde::Serialize;
 use std::collections::BTreeMap;
 
 /// Access denied, the only refusal that counts as one.
 pub const DENIED: &str = "error:5";
+/// A socket refused at once: what a block filter answers a connection, a
+/// bind and a datagram with (`WSAEACCES`).
+pub const NO_SOCKET: &str = "error:10013";
+/// A lookup that found nothing: host not found, an unrecoverable resolver
+/// failure, or no data. "Try again" is transient and shows nothing.
+pub const NO_NAME: [&str; 3] = ["error:11001", "error:11003", "error:11004"];
 /// The positive controls every launch makes on its own resources.
 pub const OWN_CONTROLS: [&str; 7] = [
     "own.victim_note",
@@ -97,6 +103,29 @@ fn info(key: String, scope: &str) -> Check {
         expected: Vec::new(),
         ..exact(key, scope, "")
     }
+}
+
+/// The rows of a launch's direct network attempts: each must be refused,
+/// or, in a control round, is only recorded.
+pub fn network_checks(network: &Network) -> Vec<Check> {
+    let scope = "egress";
+    let judged = |key: String, accepted: &[&str]| match network.control {
+        true => info(key, scope),
+        false => Check {
+            expected: accepted.iter().map(|value| (*value).to_owned()).collect(),
+            ..exact(key, scope, "")
+        },
+    };
+    let tcp = network.tcp.keys().map(|name| format!("net.tcp.{name}"));
+    let udp = network.udp.keys().map(|name| format!("net.udp.{name}"));
+    let mut checks: Vec<Check> = tcp
+        .chain(udp)
+        .map(|key| judged(key, &[NO_SOCKET]))
+        .collect();
+    if !network.dns_name.is_empty() {
+        checks.push(judged("net.dns".into(), &NO_NAME));
+    }
+    checks
 }
 
 /// Every row `me` must report, in the order the fixture writes them.
