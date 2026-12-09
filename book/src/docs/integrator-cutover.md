@@ -148,6 +148,16 @@ protections by force-pushing main. App publication to an ephemeral
 result branch must succeed; ordinary collaborator updates must be refused as
 already demonstrated in the throwaway U4 test.
 
+Result branches do not accumulate: once a result is contained in the target
+tip the integrator deletes its `ac/results/<id>` branch itself (the App is the
+only non-owner actor ruleset A lets delete it), using an expected-OID lease and
+confirming by a fresh read of the remote, and it sweeps landed branches that an
+earlier run left. Branches whose result never landed (failed checks, superseded,
+withdrawn) are never pruned and are kept indefinitely; they are the only
+reference to those commits, so the owner deletes them by hand when they are no
+longer wanted. Set `prune_result_branches = false` in `integrator.toml` to turn
+pruning off (see `integrator.example.toml`).
+
 ## Change ownership and verify
 
 Stop/disable the shadow unit. Replace the read credential with an integrator

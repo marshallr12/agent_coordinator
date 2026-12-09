@@ -18,6 +18,7 @@ mod integrate;
 mod landing;
 mod local_actions;
 mod privilege;
+mod prune;
 mod publish;
 mod revert;
 mod reverts;

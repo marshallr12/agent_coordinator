@@ -125,6 +125,22 @@ pub fn ls_remote(mirror: &Path, url: &str, refname: &str) -> Result<Option<Strin
     Ok(exact)
 }
 
+/// Every remote ref whose name starts with `prefix` (full ref names, such as
+/// `refs/heads/ac/results/`), as `(commit, name)` pairs in name order.
+pub fn remote_refs_under(mirror: &Path, url: &str, prefix: &str) -> Result<Vec<(String, String)>> {
+    let url = remote_url(url)?;
+    let pattern = format!("{prefix}*");
+    let output = run(mirror, ["ls-remote", "--refs", url, pattern.as_str()])?;
+    ensure!(output.status.success(), "ls-remote of {pattern} failed");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let pairs = stdout.lines().filter_map(|line| {
+        let (sha, name) = line.split_once('\t')?;
+        name.starts_with(prefix)
+            .then(|| (sha.to_owned(), name.to_owned()))
+    });
+    Ok(pairs.collect())
+}
+
 /// True when `ancestor` is reachable from `descendant` (both local).
 pub fn is_ancestor(mirror: &Path, ancestor: &str, descendant: &str) -> Result<bool> {
     exit_flag(
@@ -344,6 +360,26 @@ pub fn push_create_only(mirror: &Path, url: &str, sha: &str, refname: &str) -> R
     Ok(())
 }
 
+/// Deletes the remote ref `refname` if it is still at `expected` (an
+/// expected-OID lease) and confirms it by a fresh read of the remote, never
+/// by the push's exit status. An absent ref is success, so repeating is a
+/// no-op; a ref at another commit is an error and is left alone.
+pub fn delete_with_lease(mirror: &Path, url: &str, refname: &str, expected: &str) -> Result<()> {
+    let url = remote_url(url)?;
+    if ls_remote(mirror, url, refname)?.is_none() {
+        return Ok(());
+    }
+    let lease = format!("--force-with-lease={refname}:{expected}");
+    let _ = run(
+        mirror,
+        ["push", "--quiet", &lease, url, &format!(":{refname}")],
+    )?;
+    match ls_remote(mirror, url, refname)? {
+        None => Ok(()),
+        Some(now) => bail!("remote ref {refname} is still at {now}, not deleted"),
+    }
+}
+
 #[cfg(test)]
 pub mod testing {
     //! A local bare remote with one commit on `main`, for crate tests.
@@ -449,6 +485,21 @@ mod tests {
         push_create_only(&mirror, &remote.url, &next, "refs/heads/ac/results/1").unwrap();
         push_create_only(&mirror, &remote.url, &next, "refs/heads/ac/results/1").unwrap();
         assert!(push_create_only(&mirror, &remote.url, &main, "refs/heads/ac/results/1").is_err());
+        let listed = remote_refs_under(&mirror, &remote.url, "refs/heads/ac/results/").unwrap();
+        assert_eq!(
+            listed,
+            [(next.clone(), "refs/heads/ac/results/1".to_owned())]
+        );
+        let name = "refs/heads/ac/results/1";
+        assert!(delete_with_lease(&mirror, &remote.url, name, &main).is_err());
+        assert_eq!(
+            ls_remote(&mirror, &remote.url, name).unwrap(),
+            Some(next.clone()),
+            "a lease on another commit deletes nothing"
+        );
+        delete_with_lease(&mirror, &remote.url, name, &next).unwrap();
+        assert_eq!(ls_remote(&mirror, &remote.url, name).unwrap(), None);
+        delete_with_lease(&mirror, &remote.url, name, &next).unwrap();
     }
 
     #[test]

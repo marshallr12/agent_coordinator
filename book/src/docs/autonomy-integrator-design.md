@@ -109,6 +109,17 @@ results, reconciliations, journal attestations, human authorization, agent `PATC
 7. **Push authority** → re-observe tip == X → `publish_prepared` (CAS with lease X) → re-observe →
    post observation. Never trust the push exit code. Tip moved ⇒ back to 3 with the new X
    (roll-forward). Crash anywhere ⇒ restart resumes from the service's result + a fresh observation.
+8. **Prune result branches.** Nothing reads `ac/results/<id>` after the checks ran (checks and
+   receipts are found by commit). On every pass over a settled, unfrozen target the integrator lists
+   `refs/heads/<result_branch_prefix>*` and deletes each branch whose commit is contained in the
+   freshly fetched tip, with an expected-OID lease (`--force-with-lease=<ref>:<oid>`); it confirms the
+   deletion by reading the remote again, never by the push exit code. The pass also sweeps branches
+   earlier runs left, so a crash between publishing and deleting leaves no permanent orphan, and
+   repeating it is a no-op. A branch whose commit is not contained (failed checks, superseded,
+   withdrawn, in flight) is never deleted by the integrator: it holds the only reference to those
+   commits and is **kept indefinitely** until a person removes it (the ruleset's owner bypass). The
+   target's own branch is never pruned, an empty or non-directory prefix disables pruning, and
+   `prune_result_branches = false` in `integrator.toml` switches it off (default `true`).
 
 ## 4. Build order and sessions (estimate 4–6 sessions)
 

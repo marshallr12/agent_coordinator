@@ -17,6 +17,10 @@
 # while the target tip is unchanged; doubles per refusal up to an hour.
 # refused_push_wait_seconds = 120
 # result_branch_prefix = "ac/results/"
+# Delete a result branch once its commit is contained in the target tip, and
+# sweep such branches left by earlier runs. Branches whose result is not
+# contained (failed checks, superseded, withdrawn) are never deleted.
+# prune_result_branches = true
 # "github" (Actions check runs + rules API) or "fake" (local JSON file; with
 # no file nothing publishes). Production sets "github" and the [github] App.
 # checks = "fake"
