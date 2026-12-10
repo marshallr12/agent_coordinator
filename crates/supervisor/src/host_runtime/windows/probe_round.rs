@@ -51,6 +51,7 @@ const LIMITS: Limits = Limits {
     processes: 16,
     process_memory_mb: 512,
     job_memory_mb: 1024,
+    cpu_percent: 0,
 };
 /// How often a file the round waits for is looked for.
 const POLL: Duration = Duration::from_millis(250);

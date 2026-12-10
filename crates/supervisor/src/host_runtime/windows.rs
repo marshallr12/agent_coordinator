@@ -177,6 +177,14 @@ impl<P: Planner> HostRuntime for WindowsHost<P> {
         }
     }
 
+    /// The bounds of its job the launch ran into; the launcher's look has
+    /// killed such a launch.
+    fn exceeded(&mut self, launch: &Launch) -> Vec<String> {
+        let id = launch.session_id.to_string();
+        let names = self.launcher.exceeded(&id).unwrap_or_default();
+        names.into_iter().map(str::to_owned).collect()
+    }
+
     /// Puts the stop marker in the launch's control directory.
     fn request_stop(&mut self, launch: &Launch) {
         let id = launch.session_id.to_string();

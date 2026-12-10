@@ -247,6 +247,14 @@ impl<A: Api, C: Cli> CoordinatorWork<A, C> {
 }
 
 impl<A: Api, C: Cli> Work for CoordinatorWork<A, C> {
+    /// Recorded in the coordinator ledger; a ledger that cannot be written
+    /// is reported, not fatal.
+    fn note(&mut self, event: &str, fields: Value) {
+        if let Err(error) = self.ledger.append(event, fields) {
+            eprintln!("agentc-supervisor run: ledger: {error:#}");
+        }
+    }
+
     fn project(&self) -> &str {
         &self.project
     }
