@@ -2826,8 +2826,8 @@ When `AGENTC_TEST_PROBE_FIXTURE` names a built probe fixture, the same
 test runs the fixture's `memhog` as a contained launch against a
 per-process bound and against a job-wide bound, twenty launches each,
 and requires every one to be killed and named. On 2026-12-10, in an
-elevated session at `1e849ca` plus this change, 20 of 20 were stopped at
-each bound. Without the variable the test says the memory bounds were
+elevated session, 20 of 20 were stopped at each bound, before and after
+the branch was rebased onto step 8e. Without the variable the test says the memory bounds were
 not checked, and the gate does not set it: this is a development check,
 not gate evidence. No native test measures a capped launch's processor
 time.
