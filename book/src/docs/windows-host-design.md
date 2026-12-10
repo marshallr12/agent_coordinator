@@ -2704,6 +2704,136 @@ as a pass, and by the owner's decision nothing further is planned for
 it. The step 7d row for `check_egress` and the parent's criterion 5 stay
 *In part*.
 
+#### Step 8f: resource caps and quiet hours (decided 2026-12-10)
+
+Task `0a2c6d66-21a3-4f20-98be-f562513aa916`, on MiniAir.
+
+**What Linux has.** The Linux host sets no per-launch bound on memory,
+processes or processor time, runs one launch at a time and has no setting
+for more. Its budget is `[run] budget_minutes` (a launch past it is no
+longer renewed and is drained) and the daily cost caps of `[health]`. Its
+quiet hours are an optional cron job, `agentc-quiet-hours`, that holds the
+kill switch outside a window of local time: nothing new is claimed and a
+running launch finishes. "In-code defaults matching Linux" therefore means
+defaults that change nothing: no processor cap, no quiet hours, one launch
+at a time, and for the bounds Windows already had (a fixture launch's job
+was created with constants) the same values, now settings.
+
+**The settings.** Two tables of the supervisor's configuration, both shown
+with their defaults in `deploy/agentc/supervisor-windows.example.toml`:
+
+| Setting | Default | What it does |
+|---|---|---|
+| `[windows_supervisor.caps] concurrent_launches` | 1 | The most launches admitted at once. The loop runs one launch at a time on both hosts, so only 1 and 0 (admit nothing) are accepted; a larger value is refused when the service starts |
+| `processes` | 16 | The job's active process limit |
+| `process_memory_mb` | 512 | The job's per-process commit limit |
+| `job_memory_mb` | 1024 | The job's commit limit for the whole launch |
+| `cpu_percent` | 0 (no cap) | A hard cap on the job's processor rate, as a percentage of all the host's processors together |
+| `[windows_supervisor.quiet_hours] window` | empty (none) | A span of the host's local time, `HH:MM-HH:MM`, which may pass midnight. Inside it nothing is admitted and a running launch is drained |
+
+The Linux script's `WINDOW` is the span in which work *is* claimed; this
+setting names the quiet span itself. A reviewer's candidate job gets the
+bounds its own request names, as before; its port is not read, so a
+candidate that runs into a bound is held by Windows but is not stopped
+or reported for it.
+
+**Job Object limits.** The supervisor puts the configured bounds in each
+launch's `prepare` request and the runner creates the job with them, as it
+did with the constants. Bounds Windows could not hold (no process, no
+memory, a byte count that overflows, more than 100 percent) are refused
+before a job is made. An older request without `cpu_percent` asks for no
+cap. What Windows does at each bound, from its documentation:
+
+- **Processes:** a process that would pass the limit is terminated as it
+  joins the job.
+- **Memory:** a commit that would pass the per-process or the job-wide
+  limit fails. The process is not ended by Windows.
+- **Processor:** with the hard cap, once the job has used its share of a
+  scheduling interval none of its threads run until the next. Nothing
+  exceeds this bound; a launch is slowed, not stopped, and there is
+  nothing to report.
+
+**Stopped and reported.** So that a launch which ran into the process or
+a memory bound is stopped, each job has an I/O completion port, associated
+while the job is empty. Each time the runner is asked to observe the
+launch it reads the port's waiting messages after it has looked at the
+root process, so a root that died of a refused commit is not reported as
+an ordinary exit first. A message for the active process limit, the
+process memory limit or the job memory limit kills every process of the
+job. The runner's `observe` answer then carries `exceeded`, the bounds by
+name (`processes`, `process_memory`, `job_memory`), and the supervisor
+writes one ledger line, `limit_exceeded` with `limits`, before the
+launch's `exited` line. The launch is then released and cleaned up like
+any launch that exited non-zero.
+
+Microsoft documents that delivery of these three messages to the port is
+not guaranteed. A lost message means a launch that ran into a bound is
+not stopped for it and no line is written; the bound itself still holds.
+The guaranteed kind of notification (`JobObjectNotificationLimitInformation`)
+covers job memory but neither the per-process limit nor the process
+count, and it fires only once usage is past its threshold, which a hard
+limit at the same value prevents; it is not used.
+
+**Admission.** The loop asks its driver before each poll whether the host
+admits a launch. The Windows driver refuses inside quiet hours and while
+the concurrency cap is reached (as many launch records held as the cap
+allows; with the cap at 0, always). The refusal is the poll's outcome in
+`heartbeat.json`, and the ledger of the work source gets one line when it
+begins or its reason changes, `admission_refused` with `reason`, and one
+when it ends, `admission_resumed`; not one line a poll. Because the loop
+is serial, a cap of 1 is never seen reached at admission in normal
+running: the earlier launch has been released before the next poll, and
+a launch an earlier supervisor left is already refused by recovery.
+
+**Quiet hours drain.** A launch still running when quiet hours begin is
+drained as on a service stop: the stop marker appears in its control
+directory, and `[run] drain_seconds` later (30 by default) every process
+of it is killed. Its attempt is released with a summary that names the
+quiet hours. The deadline is therefore the start of the span plus
+`drain_seconds`, plus the loop's one-second tick.
+
+**Budget.** `[run] budget_minutes` and the `[health]` cost caps are the
+shared loop's and applied to the Windows loop before this step; nothing
+was added for them. A fixture launch spends no money, so only the time
+budget can be reached on a Windows host today.
+
+**Native tests (MiniAir).** `service::caps` (the settings and the quiet
+span, across midnight); `service::supervisor` with a scripted host and a
+virtual clock: quiet hours refuse admission with one ledger line and
+resume, quiet hours drain a running launch no earlier than
+`drain_seconds` and name themselves in the release, a cap of 0 admits
+nothing, a `limit_exceeded` line precedes the exit, a launch past
+`budget_minutes` is drained and released saying so; `job` (bounds refused,
+the cap and the port set on a real job); and `tests/windows_host.rs`, in
+which a real contained launch nests ten shells under a bound of 8
+processes, is killed by the look that finds out, and the host names
+`processes`. No native test runs a launch into a memory bound or measures
+a capped launch's processor time: the fixture's `memhog` mode exists but
+no native test runs the fixture through a launcher.
+
+**Not shown yet.** Nothing of this step has run on the installed host.
+The installed run needs the owner's go-ahead, which the authorization
+for step 8e's run does not cover, and it needs step 8e integrated, since
+a host built without it has no launch network policy. Until then both
+acceptance criteria that name the installed host are **not
+demonstrated**. Three of their clauses cannot be shown as written even
+then, and are put to the owner rather than worked around:
+
+- *A launch that exceeds the CPU limit is stopped and reported.* A rate
+  cap cannot be exceeded. What can be shown is a capped launch's measured
+  processor time against wall-clock time.
+- *With a concurrency cap reached, further admissions are refused.* The
+  serial loop never holds a launch at admission. What can be shown is a
+  cap of 0 refusing everything, with its ledger line.
+- *With a budget cap reached, further admissions are refused.* The cost
+  caps need cost rows, which no fixture launch produces. What can be shown
+  is a launch past `budget_minutes` drained and released.
+
+**Status.** Built and tested natively; nothing demonstrated on the
+installed host. The step 7d rows that name this step ("Limits set from
+configured caps" under child cleanup, and "caps and quiet hours" under
+the parent's criterion 6) stay *In part*.
+
 ## Local broker contracts
 
 Named pipes are local-only, reject remote clients, and have an explicit DACL.
