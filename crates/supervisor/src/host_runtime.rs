@@ -124,6 +124,12 @@ pub trait HostRuntime {
     fn exceeded(&mut self, _launch: &Launch) -> Vec<String> {
         Vec::new()
     }
+    /// The processor time the launch has used, in milliseconds, as the
+    /// last [`HostRuntime::observe`] of it showed; `None` on a host that
+    /// does not measure it.
+    fn cpu_ms(&mut self, _launch: &Launch) -> Option<u64> {
+        None
+    }
     /// Asks the launch to end by itself.
     fn request_stop(&mut self, launch: &Launch);
     /// Ends the launch and everything it started, without asking.

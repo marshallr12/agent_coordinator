@@ -185,6 +185,12 @@ impl<P: Planner> HostRuntime for WindowsHost<P> {
         names.into_iter().map(str::to_owned).collect()
     }
 
+    /// The processor time the launch's job has used, as last read.
+    fn cpu_ms(&mut self, launch: &Launch) -> Option<u64> {
+        let id = launch.session_id.to_string();
+        self.launcher.cpu_ms(&id).ok().flatten()
+    }
+
     /// Puts the stop marker in the launch's control directory.
     fn request_stop(&mut self, launch: &Launch) {
         let id = launch.session_id.to_string();

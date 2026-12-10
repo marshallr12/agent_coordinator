@@ -111,6 +111,9 @@ pub struct RemoteHost<P: Planner, L: Link> {
     /// The job bounds each launch ran into, as the runner's last answer
     /// about it said; forgotten with the launch's cleanup.
     exceeded: BTreeMap<Uuid, Vec<String>>,
+    /// The processor time each launch had used, by the runner's last
+    /// answer that said; forgotten with the launch's cleanup.
+    cpu_ms: BTreeMap<Uuid, u64>,
 }
 
 impl<P: Planner, L: Link> RemoteHost<P, L> {
@@ -123,6 +126,7 @@ impl<P: Planner, L: Link> RemoteHost<P, L> {
             planned: BTreeMap::new(),
             quiet: RefCell::new(Quiet::default()),
             exceeded: BTreeMap::new(),
+            cpu_ms: BTreeMap::new(),
         }
     }
 
@@ -304,6 +308,9 @@ impl<P: Planner, L: Link> HostRuntime for RemoteHost<P, L> {
                 if !exceeded.is_empty() {
                     self.exceeded.insert(launch.session_id, exceeded);
                 }
+                if let Some(used) = answer["cpu_ms"].as_u64() {
+                    self.cpu_ms.insert(launch.session_id, used);
+                }
                 exit_in(&answer)
             }
             Err(error) => self.unobserved(launch, &error),
@@ -315,6 +322,11 @@ impl<P: Planner, L: Link> HostRuntime for RemoteHost<P, L> {
     fn exceeded(&mut self, launch: &Launch) -> Vec<String> {
         let known = self.exceeded.get(&launch.session_id);
         known.cloned().unwrap_or_default()
+    }
+
+    /// The processor time the runner last said the launch's job had used.
+    fn cpu_ms(&mut self, launch: &Launch) -> Option<u64> {
+        self.cpu_ms.get(&launch.session_id).copied()
     }
 
     /// Has the runner put the stop marker in the launch's control directory.
@@ -367,6 +379,7 @@ impl<P: Planner, L: Link> HostRuntime for RemoteHost<P, L> {
         let id = launch.session_id.to_string();
         self.planned.remove(&launch.session_id);
         self.exceeded.remove(&launch.session_id);
+        self.cpu_ms.remove(&launch.session_id);
         let op = match self.standing(&id)? {
             Standing::Absent => return Ok(Removed::Nothing),
             Standing::Held { .. } => "cleanup",

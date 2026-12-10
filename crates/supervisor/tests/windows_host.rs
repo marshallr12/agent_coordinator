@@ -132,8 +132,10 @@ fn is_stopped_for_its_process_bound(host: &mut impl HostRuntime) {
     host.prepare(&greedy).unwrap();
     assert_eq!(host.exceeded(&greedy), Vec::<String>::new());
     host.start(&greedy).unwrap();
+    assert_eq!(host.cpu_ms(&greedy), None, "not looked at yet");
     assert_eq!(exit_code(host, &greedy, 30), Some(1), "killed, not exited");
     assert_eq!(host.exceeded(&greedy), ["processes"]);
+    assert!(host.cpu_ms(&greedy).is_some(), "its job's processor time");
     assert_eq!(host.cleanup(&greedy).unwrap(), Removed::Launch);
 }
 

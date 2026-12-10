@@ -100,6 +100,9 @@ struct Slot {
     /// The bounds of its job the current start ran into, each once, in the
     /// order they were first seen.
     exceeded: Vec<Exceeded>,
+    /// The processor time the current start's job had used when it was
+    /// last read: at each look, and as its job was terminated.
+    cpu_ms: Option<u64>,
 }
 
 /// The directories made so far for a launch that is not prepared yet.
@@ -213,6 +216,7 @@ impl Launcher {
             held: Vec::new(),
             watched: None,
             exceeded: Vec::new(),
+            cpu_ms: None,
         };
         self.launches.insert(id.to_owned(), slot);
         Ok(prepared)
@@ -263,7 +267,7 @@ impl Launcher {
             created: running.created,
         };
         (slot.job, slot.root) = (Some(job), Some(running));
-        slot.exceeded.clear();
+        (slot.exceeded, slot.cpu_ms) = (Vec::new(), None);
         Ok(started)
     }
 
@@ -285,6 +289,7 @@ impl Launcher {
         let millis = u32::try_from(patience.as_millis()).unwrap_or(u32::MAX - 1);
         let ended = ended_within(running.process.raw(), millis)?;
         let stopped = slot.stop_if_exceeded();
+        slot.read_cpu();
         if !ended {
             if stopped {
                 eprintln!(
@@ -307,6 +312,13 @@ impl Launcher {
     pub fn exceeded(&mut self, id: &str) -> Result<Vec<&'static str>> {
         let slot = self.slot(id)?;
         Ok(slot.exceeded.iter().map(|bound| bound.name()).collect())
+    }
+
+    /// The processor time the launch's current start has used, in
+    /// milliseconds, as last read from its job; `None` before the first
+    /// look or when Windows would not say.
+    pub fn cpu_ms(&mut self, id: &str) -> Result<Option<u64>> {
+        Ok(self.slot(id)?.cpu_ms)
     }
 
     /// Asks the launch to end by itself: the stop marker appears in its
@@ -340,7 +352,9 @@ impl Launcher {
         let Some(job) = slot.job.take() else {
             return Ok(true);
         };
-        Ok(job.terminate(TERMINATE_PATIENCE))
+        let emptied = job.terminate(TERMINATE_PATIENCE);
+        slot.cpu_ms = job.cpu_ms().or(slot.cpu_ms);
+        Ok(emptied)
     }
 
     /// Kills every process of the launch's current start without waiting
@@ -457,6 +471,13 @@ pub struct Detached {
 }
 
 impl Slot {
+    /// Reads the job's processor time while the job is still held.
+    fn read_cpu(&mut self) {
+        if let Some(job) = &self.job {
+            self.cpu_ms = job.cpu_ms().or(self.cpu_ms);
+        }
+    }
+
     /// Takes the job's waiting messages; when one names a bound not seen
     /// before, remembers it and kills every process of the launch. True
     /// when this call killed.

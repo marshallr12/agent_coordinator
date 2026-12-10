@@ -335,6 +335,7 @@ impl<H: HostRuntime> HostRuntime for Recorded<H> {
             Observation::Exited { code } => ("exited", json!({"code": code})),
             Observation::Gone => ("gone", json!({})),
         };
+        let event = (event.0, with_cpu(event.1, self.inner.cpu_ms(launch)));
         if self.exited.insert(session.clone()) {
             self.note(event.0, &session, event.1);
         }
@@ -343,6 +344,10 @@ impl<H: HostRuntime> HostRuntime for Recorded<H> {
 
     fn exceeded(&mut self, launch: &Launch) -> Vec<String> {
         self.inner.exceeded(launch)
+    }
+
+    fn cpu_ms(&mut self, launch: &Launch) -> Option<u64> {
+        self.inner.cpu_ms(launch)
     }
 
     fn request_stop(&mut self, launch: &Launch) {
@@ -378,6 +383,15 @@ impl<H: HostRuntime> HostRuntime for Recorded<H> {
         self.note("cleanup", &launch.session_id.to_string(), outcome);
         cleaned
     }
+}
+
+/// `fields` of a launch's end, with the processor time it used (`cpu_ms`)
+/// where the host measured it.
+fn with_cpu(mut fields: Value, cpu_ms: Option<u64>) -> Value {
+    if let Some(used) = cpu_ms {
+        fields["cpu_ms"] = json!(used);
+    }
+    fields
 }
 
 /// What [`judge`] has gathered from the ledger so far, by session.

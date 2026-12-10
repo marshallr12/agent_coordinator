@@ -808,17 +808,21 @@ impl Runner {
         Ok(serde_json::to_value(started)?)
     }
 
-    /// Whether the launch's root process ended within `wait_ms`, and the
+    /// Whether the launch's root process ended within `wait_ms`, the
     /// bounds of its job it ran into (`exceeded`, by name; empty for a
-    /// launch within them). A launch that ran into one was killed by the
-    /// launcher's look.
+    /// launch within them) and the processor time its job has used
+    /// (`cpu_ms`; null when unknown). A launch that ran into a bound was
+    /// killed by the launcher's look.
     fn observe(&mut self, launch: &str, wait_ms: u64) -> Result<Value> {
         let seen = (self.launcher).observe(launch, Duration::from_millis(wait_ms))?;
         let exceeded = self.launcher.exceeded(launch)?;
-        Ok(match seen {
-            Seen::Running => json!({ "state": "running", "exceeded": exceeded }),
-            Seen::Exited(code) => json!({ "state": "exited", "code": code, "exceeded": exceeded }),
-        })
+        let mut answer = match seen {
+            Seen::Running => json!({ "state": "running" }),
+            Seen::Exited(code) => json!({ "state": "exited", "code": code }),
+        };
+        answer["exceeded"] = json!(exceeded);
+        answer["cpu_ms"] = json!(self.launcher.cpu_ms(launch)?);
+        Ok(answer)
     }
 
     /// Stops the launch's coordinator pipe, empties the launch's job and
