@@ -8,7 +8,7 @@ pub mod network;
 mod owner;
 mod paths;
 pub mod peers;
-mod process;
+pub mod process;
 pub mod registry;
 pub mod scheduler;
 pub mod token;
