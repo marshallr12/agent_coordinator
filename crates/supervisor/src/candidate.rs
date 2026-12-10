@@ -439,7 +439,10 @@ mod tests {
             .into_iter()
             .map(|a| a.into_string().unwrap())
             .collect();
-        let evidence = "/var/lib/agentc/rev/runs/r1/evidence";
+        // Joined as the code joins it, so the test also holds where the
+        // separator is not `/` (the Windows build of this crate).
+        let joined = std::path::Path::new("/var/lib/agentc/rev/runs/r1").join(run_files::EVIDENCE);
+        let evidence = joined.to_str().unwrap();
         let at = args.iter().position(|a| a == evidence).unwrap();
         // `--ro-bind-try SRC DST` with the same path on both sides, once.
         assert_eq!(args[at - 1], "--ro-bind-try");
