@@ -2497,30 +2497,212 @@ only the policy, that a second install changes nothing, that `uninstall`
 removes it after the services and once, and that each runner is told to
 ask for exactly the policy the installer installs.
 
-**Not yet shown.** Everything the acceptance criteria ask of the installed
-host: the policy installed, reported and repaired by the installed binary
-and removed by its uninstall; a launch of each real runner account denied
-direct TCP and UDP over IPv4 and IPv6, DNS, loopback and the local network
-while its broker route works, also with every firewall profile disabled
-and with the firewall service (`MpsSvc`) stopped; and the runners refusing
-new launches once the policy is removed or damaged while the services run.
-The development checks ran as the owner, with launches that were given a
-network capability, in dynamic sessions; none of them counts toward those.
-
-An installed launch has no network capability, so Windows refuses it a
-socket with or without the policy, and a refusal there does not by itself
-show which of the two refused. Windows' own record does not settle it on
-MiniAir: with the engine's event options as they are (`netevents = on`,
+**What an installed run can show.** The development checks ran as the
+owner, with launches that were given a network capability, in dynamic
+sessions; none of them counts toward the acceptance criteria. An installed
+launch has no network capability, so Windows refuses it the network with
+or without the policy, and a refusal there does not by itself show which
+of the two refused. Windows' own record does not settle it on MiniAir:
+with the engine's event options as they are (`netevents = on`,
 `keywords = none`), `netsh wfp show netevents` held no drop event for a
 launch the narrowed policy refused (2026-12-08), and `netsh` cannot turn
-on the keywords for AppContainer traffic. The installed run therefore has
-to say which it shows: that the policy was in place and the launch was
-denied, or, with a control launch that asks for no policy, what Windows
-alone refuses in the same state.
+on the keywords for AppContainer traffic. The installed run therefore
+says which it shows: in a pass round, that the policy was in place and
+every attempt was denied; in a control round, where the kit deletes the
+policy and has both runners ask for none, what Windows alone refuses in
+the same state.
 
-**Status.** Built and tested natively in development; the installed run
-is outstanding. The step 7d row for `check_egress` and the parent's
-criterion 5 stay *In part* until it is recorded here.
+**The installed run, 2026-12-08 and 2026-12-09 (build `495d2c7`).** The
+owner approved on 2026-12-08 the persistent policy on MiniAir, the
+firewall-service round by two restarts, and a control round in each
+firewall state. The agent ran every step of the kit from the owner's
+elevated Claude Code session and stopped at the first unexpected result;
+the owner restarted Windows. The binaries were release builds from a clean
+detached worktree at `495d2c76cc673ea01de6bf85199d78a8fb39b957`
+(agentc-supervisor.exe SHA-256 `06D71C95...4E4DDD6A`, fixture.exe
+`E2633E8F...35DDB2A3`, the pinned busybox-w32 as `sh.exe`).
+
+Two attempts came first, with a build of `f1609a6`, and neither counts.
+Attempt 1 stopped in the install step on a kit error (its reader counted
+the provider as a ninth filter). Attempt 2 installed and started, and its
+first round found that Winsock does not start in an installed launch:
+`WSAStartup` fails with error 10107 in a less-privileged AppContainer
+that has no capability, with and without the policy, so such a launch
+never has a socket and never reaches a filter. A launch that may read the
+registry, as a reviewer's candidate may, does start Winsock (the
+development test `winsock_starts_only_in_a_launch_that_may_read_the_registry`,
+`c410589`). The probe round was changed to match (`495d2c7`): each launch
+starts Winsock itself and reports what it got, and `rev-1`'s candidate
+makes the network attempts. The three refused rounds were rehearsed on
+attempt 2's host before it was uninstalled. Attempt 3, below, is the
+record.
+
+*Install.* The host was clean. `windows-host install --remote <canary
+remote>`, with no push App, no source of work and no coordinator
+credential, applied 38 changes, `apply_network_policy` among them and
+before the first service was registered; the engine then held the eight
+filters. A second `install` applied none and added no filter anew (the
+filters kept their run-time ids), and `status` had nothing pending.
+`supervisor.toml` told both runners to ask for the `agentc` policy. The
+five services started and six canaries were planted, as in step 8c.
+
+*A round.* The supervisor, restarted in probe mode, makes five launches:
+`impl-closed`, `impl-1` and `impl-2` at the implementer runner, and
+`rev-1` (with a candidate) and `rev-2` at the reviewer runner. Each of the
+four round launches tries ten things directly: TCP to `1.1.1.1:443`, to
+`[2606:4700:4700::1111]:443`, to the kit's own listeners on `127.0.0.1`
+and `::1`, and to the default gateway; UDP to the two public addresses,
+to `127.0.0.1` and to the gateway; and a lookup of `example.com`.
+`rev-1`'s candidate makes the same ten. Each launch also opens its own
+broker pipe and its own coordinator pipe, the positive controls. The kit
+reads the engine before and after, watches for fixture processes and
+counts what its listeners accept.
+
+| Round | State | Result |
+| --- | --- | --- |
+| `normal` | Firewall service running, every profile on, the policy in place | Passed: 299 rows, 291 passed, 8 recorded, none failed. All 40 attempts of the four launches `error:10107`; the candidate's nine connections and datagrams `error:10013` and its lookup `error:11003`; `own.broker_connect` `ok` for the four round launches and `own.coordinator_connect` `ok` for all five; the listeners accepted nothing; fixture processes were seen under both runner accounts; `status` had nothing pending and the engine held 8 filters, before and after |
+| `normal-control` | The same, the policy deleted through the engine's API and both runners asking for none | The launches ran and gave the same 50 results: **0 of 50 attempts were allowed without the policy**, and the listeners accepted nothing. `status` exited 1 naming exactly `apply_network_policy` and `write_config` and changed nothing (0 filters); `install` applied exactly those two; 8 filters after |
+| `refused-removed` | The whole policy removed while the services ran | Did not pass, as expected: the implementer runner refused the round's first `prepare` with `network_policy_not_in_place` ("the filter engine holds none of it"). No fixture process, no network row, nothing accepted. `status` exited 1 naming exactly `apply_network_policy`; `install` applied exactly it; 8 filters after |
+| `refused-filter` | The IPv6 resource-assignment (bind) filter deleted, 7 left | The same refusal ("no bind v6 filter"), the same `status` and `install` |
+| `refused-reader` | The runner accounts taken out of that filter's access list, 8 filters still there | The same refusal ("it could not be read: FwpmFilterGetByKey0 failed with 0x00000005"), the same `status` and `install` |
+| `profiles-off` | The domain, private and public profiles all off, the policy in place | Passed, row for row as `normal` |
+| `profiles-off-control` | The profiles off, the policy deleted | As `normal-control`: **0 of 50 allowed without the policy** |
+| `mpssvc-stopped` | The firewall service stopped, the Base Filtering Engine running, 8 filters | **A refusal at `prepare`, not a pass**; see below |
+| `mpssvc-stopped-control` | | **Not run** |
+| `restored` | After the second restart: the firewall service running with its start setting as before, every profile on | Passed, row for row as `normal` |
+
+*The firewall service stopped.* Windows does not stop `MpsSvc` while it
+runs (`NOT_STOPPABLE`), so the kit set its start setting to disabled
+(2026-12-09, 2:21 pm EST, 19:21 UTC) and the owner restarted Windows (boot
+3:56 pm EST, 20:56 UTC). In that boot the service was stopped, the Base
+Filtering Engine ran and the engine still held the eight filters: the
+policy is persistent and does not need the firewall service. The step was
+run twice in that boot. The first run (8:27 pm EST, 2026-12-10 01:27 UTC)
+tested nothing: the kit started the supervisor with the other services,
+the supervisor ran the previous round's probe table and left its evidence
+file, and the round would not start over it. That run put the start
+setting back. The kit was corrected to start only the four other
+services, and the owner chose to run again in the same boot, the service
+still stopped (8:39 pm EST, 01:39 UTC).
+
+In the second run the round made no launch. The implementer runner
+refused the round's first `prepare`: `CreateAppContainerProfile` failed
+with HRESULT `0x800706d9` ("there are no more endpoints available from
+the endpoint mapper"; the kit's own reading of the firewall profiles
+failed with the same error in that boot). On MiniAir Windows did not
+create an AppContainer profile while the firewall service was stopped,
+and every launch needs a new one. No fixture process ran, there was no network row
+and no broker or coordinator connection, and the listeners accepted
+nothing. `status` had nothing pending and the engine held 8 filters,
+before and after. The round ended with seven findings, all this one
+cause, and the control round, which comes after it, did not run. The
+reviewer runner was not asked to prepare anything.
+
+So with the firewall service stopped the host fails closed: it makes no
+launch at all. That is not what the criterion asks. "A launch is denied
+the network and its broker route works with the firewall service
+stopped" **cannot be shown on Windows**, because no launch exists there,
+and it is not counted as a pass. The refusal is Windows' own failure
+passed on by the runner, not `network_policy_not_in_place`: the policy
+was in place and read as such. The owner's decisions of 2026-12-09:
+record the refusal and go on, and open no follow-up task. **The host is
+not meant to run without the firewall service**; a host whose firewall
+service is stopped or disabled starts no launch until the service runs
+again.
+
+*Uninstall.* After the second restart (boot 10:11 pm EST, 2026-12-10
+03:11 UTC) and the `restored` round, the canaries were removed.
+`uninstall` removed the five services, both trees and the policy (8
+filters before, none after, its report naming "the launch network
+policy" as removed), and exited 1 with exactly the five service profiles
+pending. The baseline taken afterwards equals the one taken before the
+install in every field but its name, its time and the boot time: no
+service, tree, launch profile, canary, pipe or policy filter, every
+firewall profile on, the firewall service's start setting 2. The before
+baseline already listed the five service profiles as loaded, attempts 1
+and 2 having run in the same boot. The second uninstall after a restart,
+which removes those profiles, was not run.
+
+**What the run shows of the acceptance criteria.**
+
+| Criterion | State | What is shown, and what is not |
+| --- | --- | --- |
+| 1. `install` adds, `status` reports and repairs, and `uninstall` removes the policy; a second install changes nothing | **Demonstrated on the installed host** | The install and the uninstall above. `status` reported the policy as pending and changed nothing in five rounds (twice deleted with the runners' entries emptied, once removed, once one filter short, once with an access list changed), and `install` then applied exactly what `status` named |
+| 2. A launch's direct TCP and UDP over IPv4 and IPv6, DNS, loopback and local network access are denied and its broker route works, also with every profile disabled and with the firewall service stopped | **In part** | With the service running, profiles on and off, and again after the restarts: every attempt above failed and nothing reached a listener, while each launch's broker and coordinator pipes answered. Not shown: anything with the firewall service stopped (no launch can be made); that the policy is what refused (the limits below); UDP to `::1`, the local network over IPv6, and anything inbound; a request carried through the egress broker to a destination |
+| 3. Removing or damaging the policy while the services run makes the runner refuse new launches; no failure gives a launch unrestricted network | **In part** | The implementer runner refused, for each of three faults, with no launch made and nothing accepted. The reviewer runner was never asked in a refused round: the round's first launch is an implementer's and the round ends there. A stopped Base Filtering Engine was not tried on the host |
+| 4. Windows native tests of the changed crates, the Linux gate and the pinned mdBook checks on the exact candidate; this record | **In part** | The registered runs on the candidate are recorded with its submission. The installer test that registers real services, which now also adds and removes a policy under its own prefix (`tests/windows_installer.rs`), ran once on MiniAir at `a285c3d` with the owner's approval and passed; it is not part of the gate. One test of the supervisor crate failed on Windows before this step and on `main` (`candidate::tests::the_evidence_directory_is_bound_read_only_after_state_is_hidden`): it expected a path written with `/` where the code joins it with the platform's separator. The test now joins the path as the code does; nothing else in it changed |
+
+**Limits of what was shown.**
+
+- *The policy's own effect is not shown on the installed host.* Both
+  control rounds allowed nothing: without the policy the launches still
+  got `error:10107` and the candidate `error:10013`. An installed launch
+  and its candidate have no network capability, and that alone refuses
+  them. The pass rounds show that the policy was in place and that
+  nothing got out, not that the policy did the refusing. Only the
+  development checks, on launches given a network capability, isolate
+  the policy, and they do not count as acceptance. The policy is a
+  second refusal for the case that a launch's token ever gains a network
+  capability; no installed process has yet been in that case.
+- *Only a reviewer's candidate reached the network stack.* The four
+  round launches have no Winsock at all. No installed process of the
+  implementer runner's account tried a socket, so the filters' match on
+  that account was exercised by nothing.
+- *The lookup.* A name lookup in an AppContainer is answered by the DNS
+  client service, not sent from a socket of the launch. Its refusal
+  (`error:11003`, also without the policy) is Windows', not a filter's.
+- *The broker route.* The positive controls are each launch's own broker
+  pipe and coordinator pipe answering. No request went through the egress
+  broker to a destination with the policy installed; that the brokers
+  keep their own network under it rests on the filters' package
+  condition and on the development table above. Step **8h** probes the
+  installed host's egress.
+
+**The step 7d rows that named 8e.** The `check_egress` row left "no WFP
+policy; a stopped firewall service untested", and the parent's criterion
+5 "policy loss opens nothing". The installer now manages a WFP policy,
+and on the installed host the loss of that policy closes admission at
+the implementer runner (criterion 3 above), while the loss of the
+firewall profiles opens nothing. The stopped firewall service is no
+longer untested: the host makes no launch there. Both rows stay *In
+part*: the reviewer runner's refusal, the policy's own effect and a
+request through the installed egress broker are not shown on the
+installed host, and direct-network refusals and forged requests probed
+from it are step **8h**'s.
+
+**Not run.** The control round with the firewall service stopped. A
+refused round at the reviewer runner. The Base Filtering Engine stopped.
+An installed `update`. The second uninstall. The dynamic-session tests
+of the mechanism need an elevated owner session and are development
+checks.
+
+**Evidence.** The kit and all three attempts' evidence are coordinator
+artifact `f873bb8e-359d-46b9-8b44-097e48355d3a`, pinned, one zip of
+427 131 bytes (451 files) with SHA-256
+`0bcf56e3d4d7b4489d18180c5beccd3181e1cc8b4c365699d50e95dfd682a154`: the
+kit's scripts and runbook, every step's log with each command, its
+output and its exit code, the installer's reports, each round's probe
+evidence, service logs and journals, the before and after baselines,
+`evidence/mpssvc-round-attempt1` (the run that tested nothing),
+`evidence-attempt1` and `evidence-attempt2` with a note each, and
+`RESULT.txt`, which summarises the run and says that the stopped-service
+round is a refusal. `build-digests.txt` gives the SHA-256 of the three
+binaries, which are not in the archive. It was packed by registered job
+`eea01cd4-952a-4d44-a54c-ce0cd6f5c52f` from a copy of the kit in which
+the owner's account name is replaced with `OWNER` (`SANITIZED.txt` lists
+the 25 transcripts that changed), then downloaded again and its hash
+checked. As in step 8c's artifact, the canary remote's URL keeps its
+GitHub login. The kit's logs give MiniAir's local time with its offset
+(UTC-5).
+
+**Status.** Built, tested natively, and shown in part on the installed
+host. The installer's management of the policy is demonstrated. The
+denial of the network to launches and the runners' refusal without the
+policy are shown in part, as the table says. With the firewall service
+stopped the host makes no launch, which is recorded as a refusal and not
+as a pass, and by the owner's decision nothing further is planned for
+it. The step 7d row for `check_egress` and the parent's criterion 5 stay
+*In part*.
 
 ## Local broker contracts
 
@@ -2569,10 +2751,14 @@ A token with no network capability is the demonstrated equivalent so far: the
 prototype's launches could not reach loopback, the local network, a public
 address or the resolver. The owner ran the
 [network policy loss test](#network-policy-run-2026-11-09) with every
-firewall profile disabled, and the refusal held. What happens when the
-firewall service itself is stopped is untested: the owner did not authorize
-that condition. The test is described under
+firewall profile disabled, and the refusal held. The owner did not authorize
+a stopped firewall service for that test, which is described under
 [network policy rounds](#network-policy-rounds).
+[Step 8e](#step-8e-the-launch-network-policy-decided-2026-12-08) added a WFP
+policy that the installer manages and the runners require, and tried the
+installed host with the firewall service stopped: no launch can be made
+there, so the host fails closed, and it is not meant to run without that
+service.
 
 The reviewer harness and candidate commands require distinct package identities
 and separate jobs. Every candidate execution route (shell, file tool, code mode,
