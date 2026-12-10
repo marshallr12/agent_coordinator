@@ -2735,6 +2735,10 @@ with their defaults in `deploy/agentc/supervisor-windows.example.toml`:
 | `cpu_percent` | 0 (no cap) | A hard cap on the job's processor rate, as a percentage of all the host's processors together |
 | `[windows_supervisor.quiet_hours] window` | empty (none) | A span of the host's local time, `HH:MM-HH:MM`, which may pass midnight. Inside it nothing is admitted and a running launch is drained |
 
+The installer manages neither table: `windows-host install` keeps them as
+the owner wrote them and `status` does not report them as changed, and an
+install refuses a file whose values the service would refuse.
+
 The Linux script's `WINDOW` is the span in which work *is* claimed; this
 setting names the quiet span itself. A reviewer's candidate job gets the
 bounds its own request names, as before; its port is not read, so a
@@ -2834,8 +2838,9 @@ time.
 
 **Not shown yet.** Nothing of this step has run on the installed host.
 The installed run needs the owner's go-ahead, which the authorization
-for step 8e's run does not cover, and it needs step 8e integrated, since
-a host built without it has no launch network policy. Until then both
+for step 8e's run does not cover. Step 8e was integrated on 2026-12-10
+and this branch is rebased onto it, so a host built from it has the
+launch network policy. Until the run both
 acceptance criteria that name the installed host are **not
 demonstrated**. Three of their clauses cannot be shown as written even
 then, and are put to the owner rather than worked around:

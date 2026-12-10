@@ -380,6 +380,41 @@ fn the_owners_own_entries_survive_a_rewrite() {
     assert_eq!(remote, Some("https://github.com/example/project.git"));
 }
 
+/// The owner's caps and quiet hours are not the installer's: a status finds
+/// nothing to change for them and a rewrite keeps both tables.
+#[test]
+fn the_owners_caps_and_quiet_hours_are_kept_and_are_not_drift() {
+    let desired = desired();
+    let mut host = installed(&desired);
+    let path = desired.layout.config();
+    host.texts
+        .insert(path.clone(), with_caps(&host.texts[&path]));
+    let report = status(&host, &desired).unwrap();
+    assert!(report.pending.is_empty(), "caps are not drift");
+    host.texts
+        .insert(path.clone(), owner_edited(&host.texts[&path]));
+    let dir = tempfile::tempdir().unwrap();
+    install(&mut host, &desired, &mut journal(&dir)).unwrap();
+    let written: toml::Table = host.texts[&path].parse().unwrap();
+    let supervisor = written["windows_supervisor"].as_table().unwrap();
+    assert_eq!(supervisor["caps"]["cpu_percent"].as_integer(), Some(25));
+    let window = supervisor["quiet_hours"]["window"].as_str();
+    assert_eq!(window, Some("22:00-06:00"));
+}
+
+/// An installed configuration with a processor cap and quiet hours added.
+fn with_caps(text: &str) -> String {
+    let mut file: toml::Table = text.parse().unwrap();
+    let supervisor = file["windows_supervisor"].as_table_mut().unwrap();
+    let mut caps = toml::Table::new();
+    caps.insert("cpu_percent".into(), 25.into());
+    supervisor.insert("caps".into(), caps.into());
+    let mut quiet = toml::Table::new();
+    quiet.insert("window".into(), "22:00-06:00".into());
+    supervisor.insert("quiet_hours".into(), quiet.into());
+    toml::to_string(&file).unwrap()
+}
+
 /// An installed configuration after the owner tuned two unmanaged entries
 /// and changed a managed one.
 fn owner_edited(text: &str) -> String {
