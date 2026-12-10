@@ -108,6 +108,9 @@ pub struct RemoteHost<P: Planner, L: Link> {
     planned: BTreeMap<Uuid, Command>,
     /// Which failure lines to write; a cell for the same reason as `link`.
     quiet: RefCell<Quiet>,
+    /// The job bounds each launch ran into, as the runner's last answer
+    /// about it said; forgotten with the launch's cleanup.
+    exceeded: BTreeMap<Uuid, Vec<String>>,
 }
 
 impl<P: Planner, L: Link> RemoteHost<P, L> {
@@ -119,6 +122,7 @@ impl<P: Planner, L: Link> RemoteHost<P, L> {
             link: RefCell::new(link),
             planned: BTreeMap::new(),
             quiet: RefCell::new(Quiet::default()),
+            exceeded: BTreeMap::new(),
         }
     }
 
@@ -296,10 +300,21 @@ impl<P: Planner, L: Link> HostRuntime for RemoteHost<P, L> {
         match self.call(request) {
             Ok(answer) => {
                 self.quiet.borrow_mut().clear("observe");
+                let exceeded = exceeded_in(&answer);
+                if !exceeded.is_empty() {
+                    self.exceeded.insert(launch.session_id, exceeded);
+                }
                 exit_in(&answer)
             }
             Err(error) => self.unobserved(launch, &error),
         }
+    }
+
+    /// The job bounds the runner said the launch ran into; the runner has
+    /// killed such a launch.
+    fn exceeded(&mut self, launch: &Launch) -> Vec<String> {
+        let known = self.exceeded.get(&launch.session_id);
+        known.cloned().unwrap_or_default()
     }
 
     /// Has the runner put the stop marker in the launch's control directory.
@@ -351,6 +366,7 @@ impl<P: Planner, L: Link> HostRuntime for RemoteHost<P, L> {
     fn cleanup(&mut self, launch: &Launch) -> Result<Removed> {
         let id = launch.session_id.to_string();
         self.planned.remove(&launch.session_id);
+        self.exceeded.remove(&launch.session_id);
         let op = match self.standing(&id)? {
             Standing::Absent => return Ok(Removed::Nothing),
             Standing::Held { .. } => "cleanup",
@@ -361,6 +377,12 @@ impl<P: Planner, L: Link> HostRuntime for RemoteHost<P, L> {
         request["remove_directories"] = json!(true);
         self.call(request).map(|_| Removed::Launch)
     }
+}
+
+/// The job bounds an `observe` answer names; an older runner names none.
+fn exceeded_in(answer: &Value) -> Vec<String> {
+    let names = answer["exceeded"].as_array().into_iter().flatten();
+    names.filter_map(Value::as_str).map(str::to_owned).collect()
 }
 
 /// The exit an `observe` answer reports; an answer without an exit code
@@ -456,6 +478,7 @@ mod tests {
                     processes: 4,
                     process_memory_mb: 64,
                     job_memory_mb: 128,
+                    cpu_percent: 0,
                 },
                 control: "c".into(),
                 work: "w".into(),

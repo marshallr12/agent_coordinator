@@ -5,7 +5,7 @@
 //! gets a fresh Job Object. The launcher's handles are the only ones to each
 //! job, so when the launcher process ends, Windows ends every launch.
 use super::desktop::{Desktop, Station};
-use super::job::{Job, Limits};
+use super::job::{Exceeded, Job, Limits};
 use super::process::{self, Boundary, Command, Running};
 use super::profile::{Capabilities, Profile};
 use super::reader::create_directory;
@@ -97,6 +97,9 @@ struct Slot {
     held: Vec<Handle>,
     /// A descendant watched by handle, so its end is seen without its pid.
     watched: Option<Handle>,
+    /// The bounds of its job the current start ran into, each once, in the
+    /// order they were first seen.
+    exceeded: Vec<Exceeded>,
 }
 
 /// The directories made so far for a launch that is not prepared yet.
@@ -209,6 +212,7 @@ impl Launcher {
             root: None,
             held: Vec::new(),
             watched: None,
+            exceeded: Vec::new(),
         };
         self.launches.insert(id.to_owned(), slot);
         Ok(prepared)
@@ -259,6 +263,7 @@ impl Launcher {
             created: running.created,
         };
         (slot.job, slot.root) = (Some(job), Some(running));
+        slot.exceeded.clear();
         Ok(started)
     }
 
@@ -267,19 +272,41 @@ impl Launcher {
         Ok(self.slot(id)?.job.is_some())
     }
 
-    /// Waits up to `patience` for the launch's root process to end.
+    /// Waits up to `patience` for the launch's root process to end. A
+    /// launch that ran into a bound of its job is stopped here: every
+    /// process of it is killed, and a later look sees the root's exit.
+    ///
+    /// The job's messages are read after the root was looked at, so a root
+    /// that died of a refused commit is never reported as exited before
+    /// its message was taken.
     pub fn observe(&mut self, id: &str, patience: Duration) -> Result<Seen> {
         let slot = self.slot(id)?;
         let running = slot.root.as_ref().context("the launch is not started")?;
         let millis = u32::try_from(patience.as_millis()).unwrap_or(u32::MAX - 1);
-        if !ended_within(running.process.raw(), millis)? {
+        let ended = ended_within(running.process.raw(), millis)?;
+        let stopped = slot.stop_if_exceeded();
+        if !ended {
+            if stopped {
+                eprintln!(
+                    "agentc launcher: launch {id} exceeded {:?}; it is stopped",
+                    slot.exceeded
+                );
+            }
             return Ok(Seen::Running);
         }
+        let running = slot.root.as_ref().context("the launch is not started")?;
         let mut code = 0_u32;
         // SAFETY: the process handle is live and `code` is writable.
         let read = unsafe { GetExitCodeProcess(running.process.raw(), &mut code) };
         check(read, "GetExitCodeProcess")?;
         Ok(Seen::Exited(code))
+    }
+
+    /// The bounds of its job the launch's current start ran into, by name;
+    /// empty for a launch that kept within them.
+    pub fn exceeded(&mut self, id: &str) -> Result<Vec<&'static str>> {
+        let slot = self.slot(id)?;
+        Ok(slot.exceeded.iter().map(|bound| bound.name()).collect())
     }
 
     /// Asks the launch to end by itself: the stop marker appears in its
@@ -430,6 +457,25 @@ pub struct Detached {
 }
 
 impl Slot {
+    /// Takes the job's waiting messages; when one names a bound not seen
+    /// before, remembers it and kills every process of the launch. True
+    /// when this call killed.
+    fn stop_if_exceeded(&mut self) -> bool {
+        let Some(job) = &self.job else {
+            return false;
+        };
+        let fresh: Vec<Exceeded> = job.exceeded();
+        let fresh: Vec<Exceeded> = (fresh.into_iter())
+            .filter(|bound| !self.exceeded.contains(bound))
+            .collect();
+        if fresh.is_empty() {
+            return false;
+        }
+        self.exceeded.extend(fresh);
+        job.kill();
+        true
+    }
+
     /// The held handles named by value in `listed`; any other value is
     /// refused, so a launch inherits only what the launcher opened for it.
     fn listed(&self, listed: &[u64]) -> Result<Vec<HANDLE>> {

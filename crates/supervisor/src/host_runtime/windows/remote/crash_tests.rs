@@ -131,6 +131,7 @@ impl Planner for Fixed {
                 processes: 4,
                 process_memory_mb: 64,
                 job_memory_mb: 128,
+                cpu_percent: 0,
             },
             control: "c".into(),
             work: "w".into(),

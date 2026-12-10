@@ -39,6 +39,7 @@ impl Planner for Scripted {
                 processes: 8,
                 process_memory_mb: 256,
                 job_memory_mb: 512,
+                cpu_percent: 0,
             },
             control: base.with_extension("control"),
             work: base.with_extension("work"),
@@ -118,6 +119,22 @@ fn the_loop_interface_runs_stops_and_recovers_a_contained_launch() {
     intent_names_the_launch(&intent);
     runs_to_its_exit(&mut host, &quick, &intent);
     is_stopped_and_judged(&mut host, dir.path());
+    is_stopped_for_its_process_bound(&mut host);
+}
+
+/// A launch that starts more processes than its job allows (8) is killed by
+/// the look that finds out, and the host names the bound. The script nests
+/// ten shells, then spins: Windows ends the shell past the bound, the nest
+/// unwinds, and the root would run for ever if it were not stopped.
+fn is_stopped_for_its_process_bound(host: &mut impl HostRuntime) {
+    let nest = "cmd /c ".repeat(10);
+    let greedy = launch(&format!("{nest}exit 0 & for /l %i in () do @rem"));
+    host.prepare(&greedy).unwrap();
+    assert_eq!(host.exceeded(&greedy), Vec::<String>::new());
+    host.start(&greedy).unwrap();
+    assert_eq!(exit_code(host, &greedy, 30), Some(1), "killed, not exited");
+    assert_eq!(host.exceeded(&greedy), ["processes"]);
+    assert_eq!(host.cleanup(&greedy).unwrap(), Removed::Launch);
 }
 
 /// The intent carries what identifies the launch before it starts.

@@ -188,6 +188,33 @@
 # key's value named "canary" holds at most 128 bytes.
 # canaries = []
 
+# The bounds of every launch and how many launches run at once. Windows
+# holds the bounds through the launch's Job Object: a process past the count
+# is ended as it starts, a commit past a memory bound fails, and a capped
+# launch's threads wait. A launch that ran into the process or a memory
+# bound is killed and the ledger gets a limit_exceeded line.
+[windows_supervisor.caps]
+# The most launches admitted at once: 1, or 0 to admit nothing. The loop
+# runs one launch at a time, so a larger value is refused.
+# concurrent_launches = 1
+# The most processes alive in one launch at once.
+# processes = 16
+# The most memory one process of a launch may commit, in MiB.
+# process_memory_mb = 512
+# The most memory a whole launch may commit, in MiB.
+# job_memory_mb = 1024
+# The most processor time a launch gets, as a percentage of all the host's
+# processors together, held as a hard cap. 0: no cap.
+# cpu_percent = 0
+
+# Quiet hours: a span of the host's local time in which the supervisor
+# admits nothing and drains a running launch (asked to stop, then killed
+# after [run] drain_seconds).
+[windows_supervisor.quiet_hours]
+# The quiet span, 'HH:MM-HH:MM'; it may pass midnight, such as
+# '08:00-18:00' or '22:00-06:00'. Empty: no quiet hours.
+# window = ""
+
 # The egress broker (`... windows-service --role egress`). It forwards a
 # launch's CONNECT requests to the hosts the Linux proxy allows
 # (egress_allow and egress_allow_extra) on public addresses only. It refuses
