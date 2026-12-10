@@ -221,8 +221,10 @@ impl Admission {
         if self.held {
             value["reason"] = json!(format!(
                 "This agent-created task was held as planned: {} agent-originated tasks were \
-                 already admitted in this project this ISO week (budget {} per project). A human \
-                 can release it, or it is admitted when the week rolls over.",
+                 already admitted in this project this ISO week (budget {} per project). It is not \
+                 admitted when the week rolls over: a human must release it by editing it to \
+                 planned: false. If it has a not_before time, the service tries it again after \
+                 each ISO week starts.",
                 self.admitted_this_week, self.limit
             ));
         }

@@ -828,6 +828,7 @@
     return left === right ? 0 : (left < right) === !descending ? -1 : 1;
   };
   // A planned task's scheduled opening in milliseconds, or null when it is not planned or has no schedule.
+  const HELD_BY_BUDGET_NOTE = 'The weekly agent-task budget holds this task as planned. A human must release it; the week rolling over does not admit it.';
   const scheduledOpening = (task) => task?.lifecycle === 'planned' ? taskTime(task.not_before) : null;
   const OPENING_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
   // Planned tasks of the loaded queue that open after now and within the next seven days. A task whose time has
@@ -1297,7 +1298,7 @@
     const created = timeEl(task.created_at, 'task-created project-meta', 'Created ');
     const meta = el('span', 'task-meta');
     const attributes = el('span', 'task-attributes');
-    [['kind', task.kind, `Kind: ${task.kind}`], ['origin', task.origin, `Origin: ${task.origin}`], ['delivery', task.human_delivered ? 'human-delivered' : '', 'A human delivers this task. Supervisors never receive or claim it.']].forEach(([name, value, title]) => {
+    [['kind', task.kind, `Kind: ${task.kind}`], ['origin', task.origin, `Origin: ${task.origin}`], ['delivery', task.human_delivered ? 'human-delivered' : '', 'A human delivers this task. Supervisors never receive or claim it.'], ['held', task.held_by_budget ? 'held-by-budget' : '', HELD_BY_BUDGET_NOTE]].forEach(([name, value, title]) => {
       if (value) { const pill = el('span', `meta-pill task-attribute task-${name}`, value); pill.title = title; add(attributes, pill); }
     });
     add(meta, attributes);
@@ -1465,7 +1466,7 @@
   }
 
   // Task fields that the operator action buttons read; a change to any other field leaves them alone.
-  const TASK_ACTION_FIELDS = ['id', 'title', 'description', 'acceptance_criteria', 'priority', 'kind', 'lifecycle', 'work_status', 'status', 'archived_at', 'activity_kind', 'current_attempt_id', 'human_delivered', 'revision', 'blocked_reason', 'depends_on', 'dependencies', 'objective_id', 'parent_objective_id', 'origin', 'not_before'];
+  const TASK_ACTION_FIELDS = ['id', 'title', 'description', 'acceptance_criteria', 'priority', 'kind', 'lifecycle', 'work_status', 'status', 'archived_at', 'activity_kind', 'current_attempt_id', 'human_delivered', 'revision', 'blocked_reason', 'depends_on', 'dependencies', 'objective_id', 'parent_objective_id', 'origin', 'not_before', 'held_by_budget'];
   const pick = (source, fields) => Object.fromEntries(fields.filter((field) => source && field in source).map((field) => [field, source[field]]));
 
   // Created and opened sit together: a planned task has no opened time until it is admitted.
@@ -1487,6 +1488,7 @@
     renderTaskTimes(task);
     const status = taskStatus(task); paintStatusBadge($('detail-status'), task); setText($('detail-kind'), displayStatus(task.activity_kind || task.kind || 'general'));
     const humanDelivered = $('detail-human-delivered'); show(humanDelivered, Boolean(task.human_delivered)); setAttr(humanDelivered, 'title', 'A human delivers this task. Supervisors never receive or claim it.');
+    const heldByBudget = $('detail-held-by-budget'); show(heldByBudget, Boolean(task.held_by_budget)); setAttr(heldByBudget, 'title', HELD_BY_BUDGET_NOTE);
     const readOnly = Boolean(task.archived_at || ['done', 'completed'].includes(status));
     setProp($('task-attachment-files'), 'disabled', readOnly || Boolean(state.mutation || state.attachmentBusy));
     setProp($('upload-task-attachments'), 'disabled', readOnly || Boolean(state.mutation || state.attachmentBusy));
@@ -3570,10 +3572,22 @@
       items.forEach(item => add(card, timedEl('p', '', ...[].concat(line(item)))));
       return card;
     } });
+    const held = digest.held_agent_tasks || [], human = state.actor?.kind === 'human';
+    const heldSection = { key: 'held', sig: sig('held', held, human), build: () => {
+      const card = el('article', 'card report-card digest-held'); add(card, el('h2', '', `Held by the weekly budget (${held.length})`));
+      held.forEach(item => {
+        const line = timedEl('p', 'digest-held-task', `${digestTaskRef(item.title, item.task_id)}, held at `, { at: item.held_at }, item.not_before ? '. The service tries it again after each ISO week starts (not before ' : '. Not scheduled, so the service does not retry it: a human must release it', ...(item.not_before ? [{ at: item.not_before }, ').'] : ['.']));
+        if (human) { const release = actionButton('Release', () => releaseHeldTask(item.task_id, item.title, () => loadDigest())); release.classList.add('digest-release'); add(line, document.createTextNode(' ')); add(line, release); }
+        add(card, line);
+      });
+      return card;
+    } };
     reconcile($('digest-content'), [
       section('proceeded', `Proceeded on their recommendation in the last ${digest.window_hours} hours`, proceeded, item => [`${text(item.question)} → ${text(item.proceeded_with)} at `, { at: item.proceeded_at }, `. Reopen decision ${text(item.decision_id)} to undo.${(item.affected_tasks || []).length ? ` Affects ${item.affected_tasks.map(task => digestTaskRef(task.title, task.task_id)).join(', ')}.` : ''}`]),
       section('pending', 'Will proceed on their own', pending, item => [`${text(item.question)} → ${text(item.recommendation)} at `, { at: item.proceeds_at }]),
-      section('hri', 'Human-required interventions', hri.items || [], digestHriLine)
+      section('hri', 'Human-required interventions', hri.items || [], digestHriLine),
+      // Listed only while something is held, so a project without held tasks shows the same cards as before.
+      ...(held.length ? [heldSection] : [])
     ]);
     setState($('digest-state'), digest.last_read_at ? ['Last read ', { at: digest.last_read_at }, ' (before this visit).'] : 'This digest had not been read before this visit.');
   }
@@ -4203,6 +4217,7 @@
         if (['planned','canceled'].includes(task.lifecycle)) push('delete', () => actionButton('Delete task', () => taskLifecycle(task,'delete','Remove this task from task views? This is a soft delete that retains task and audit history. The service refuses if attempts, workflow, objective, or dependency history exist.')));
       }
     }
+    if (state.actor?.kind === 'human' && task.held_by_budget && task.lifecycle === 'planned' && !task.activity_kind && !task.archived_at && !task.current_attempt_id) push('release-held', () => actionButton('Release', () => releaseHeldTask(task.id, task.title, () => loadTaskDetail())));
     if (state.actor?.kind === 'human' && !task.activity_kind && !task.archived_at && ['open','planned'].includes(task.lifecycle)) push('human-delivery', () => actionButton(task.human_delivered ? 'Return to supervisors' : 'Mark human-delivered', () => taskHumanDelivery(task)));
     if (state.actor?.kind === 'human' && !task.activity_kind && !task.archived_at && task.lifecycle === 'open' && !task.current_attempt_id && !completionPending && !activeWorkflow) push('complete-external', () => actionButton('Complete as delivered externally', () => completeExternally(task)));
     if (!task.archived_at && !['done', 'completed'].includes(taskStatus(task)) && !completionPending && !task.current_attempt_id && ['open','planned'].includes(task.lifecycle) && ['ready','planned','blocked'].includes(taskStatus(task)) && !task.activity_kind) push('edit', () => taskIconButton('Edit task', 'edit', () => editTask(task, data)));
@@ -4226,6 +4241,29 @@
     if (task.objective_id) push('objective', () => actionButton('View objective children', () => showObjective(task.objective_id), false));
     if (task.parent_objective_id) push('parent-objective', () => actionButton('View parent objective', () => showObjective(task.parent_objective_id), false));
     reconcile(target, items); renderMutationState();
+  }
+  // Releases a task the weekly agent-task budget holds, with the task edit PATCH: it replaces the whole definition, so
+  // the task is read first (list rows lack depends_on) and written back unchanged apart from planned:false. Any
+  // not_before is left out, and admission ends the schedule. A conflict means the task changed, so `reload` shows it.
+  async function releaseHeldTask(taskId, title, reload) {
+    const projectId = state.projectId, currentActor = actorId();
+    let detail;
+    try { detail = (await request(`${projectPath(projectId)}/tasks/${encodeURIComponent(taskId)}`)).data; }
+    catch (error) { setGlobalAlert(errorMessage(error), 'error'); return; }
+    if (projectId !== state.projectId || currentActor !== actorId()) return;
+    if (detail.lifecycle !== 'planned' || !detail.held_by_budget || detail.current_attempt_id || detail.activity_kind || detail.archived_at) {
+      setGlobalAlert('This task is no longer held by the weekly budget. The page now shows its current state.'); reload(); return;
+    }
+    const view = workflowDialog('Release held task', `Release “${text(detail.title || title || taskId)}” (task ${text(taskId)}) from the weekly agent-task budget? It will be admitted now, and the definition stays unchanged.`);
+    view.finish('Release', (_, dialog) => {
+      const body = {
+        expected_revision: detail.revision, kind: detail.kind, title: detail.title, description: detail.description ?? '', acceptance_criteria: detail.acceptance_criteria || [],
+        priority: detail.priority, depends_on: (detail.depends_on || []).map((item) => typeof item === 'string' ? item : item.prerequisite_id || item.id), planned: false,
+      };
+      dialog.close();
+      startMutation(`${projectPath(projectId)}/tasks/${encodeURIComponent(taskId)}`, body, 'held task release', () => reload(), 'PATCH',
+        (error) => { if (error.uncertain) return; setGlobalAlert(errorMessage(error), 'error'); if (error.status === 409 && projectId === state.projectId) reload(); }, { projectId, taskId });
+    });
   }
   function taskHumanDelivery(task) {
     const projectId=state.projectId, taskId=task.id, mark=!task.human_delivered;

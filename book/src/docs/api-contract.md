@@ -427,7 +427,11 @@ through Sunday) in the task's own project (the budget is per project);
 otherwise it is created `planned`. The
 creation response then adds `admission`: `origin`, `admission_class`, `held`,
 `weekly_budget` (`limit`, `admitted_this_week`, `week_start`) and, when held,
-`reason`. Objectives are tasks and follow the same rule. Human-created tasks,
+`reason`. The reason says that a human must release the task and that the week
+rolling over does not admit it. A task held at creation has no `not_before`, so it stays
+`planned` with `held_by_budget` true until a human edits it to `planned: false`; only a
+held task that has a `not_before` is tried again, when the next ISO week starts (see
+the scheduled opening above). Objectives are tasks and follow the same rule. Human-created tasks,
 tasks with a class and tasks created `planned` are never held and do not use
 the budget. Service-created reverts (`revert`) and the follow-up of a revise
 that lost to a landed push (`fix_target`) set their class; a re-land is
@@ -512,7 +516,7 @@ none). Wherever the digest text mentions a task, the title comes first and the i
 follows in parentheses. The digest
 also carries `held_agent_tasks` (the project's agent-created tasks the weekly
 admission budget held as planned, oldest first: `task_id`, `title`, `priority`,
-`held_at`) and `agent_task_weekly_budget` (the project's own `limit`, `admitted_this_week` and
+`held_at` and `not_before`, which is `null` when the task is not scheduled) and `agent_task_weekly_budget` (the project's own `limit`, `admitted_this_week` and
 `week_start`), and
 `last_read_at`, when it was last read (`null` if never).
 Reads are recorded in two ways only. A human opening the digest in the dashboard

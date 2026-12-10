@@ -232,7 +232,12 @@ tasks, tasks with a class and tasks an agent itself created as `planned` are
 never held and do not use a place. N defaults to 14 and is the service setting
 `--agent-task-weekly-budget` (`COORDINATOR_AGENT_TASK_WEEKLY_BUDGET`, 0 through
 10000; 0 holds every unclassed agent task). The week rolls over with the clock:
-the first agent task of a new ISO week is admitted again.
+the first agent task of a new ISO week is admitted again. That is true of new
+tasks only. A task the budget held at creation has no `not_before`, so nothing
+admits it when the week rolls over: it stays `planned` with `held_by_budget` true
+until a human releases it. Only a held task that carries a `not_before` is tried
+again by the service, once each time an ISO week starts, with the budget checked
+anew.
 
 The fix classes (`revert`, `fix_target`, `deflake`, `refusal_fix`) skip the budget,
 so an agent cannot grant one to its own task. Who may set each class:

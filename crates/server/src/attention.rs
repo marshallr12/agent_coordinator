@@ -1027,7 +1027,7 @@ async fn named_tasks(
 /// holds as planned, oldest first.
 async fn held_agent_tasks(c: &mut SqliteConnection, project: &str) -> Result<Vec<Value>, AppError> {
     let rows = sqlx::query(
-        "SELECT id,title,priority,budget_held_at FROM tasks WHERE project_id=? \
+        "SELECT id,title,priority,budget_held_at,not_before FROM tasks WHERE project_id=? \
          AND budget_held_at IS NOT NULL AND lifecycle='planned' AND archived_at IS NULL \
          AND deleted_at IS NULL ORDER BY budget_held_at,id LIMIT ?",
     )
@@ -1041,7 +1041,8 @@ async fn held_agent_tasks(c: &mut SqliteConnection, project: &str) -> Result<Vec
             json!({"task_id": row.get::<String, _>("id"),
                    "title": row.get::<String, _>("title"),
                    "priority": row.get::<i64, _>("priority"),
-                   "held_at": timestamp(row.get("budget_held_at"))})
+                   "held_at": timestamp(row.get("budget_held_at")),
+                   "not_before": row.get::<Option<i64>, _>("not_before").map(timestamp)})
         })
         .collect())
 }

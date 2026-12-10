@@ -1168,6 +1168,12 @@ async fn the_fifteenth_agent_task_in_a_week_lands_planned_in_its_own_project_onl
     );
     let reason = held["admission"]["reason"].as_str().unwrap();
     assert!(reason.contains("held as planned"), "{reason}");
+    assert!(
+        reason.contains("not admitted when the week rolls over"),
+        "{reason}"
+    );
+    assert!(reason.contains("a human must release it"), "{reason}");
+    assert!(reason.contains("not_before"), "{reason}");
     assert!(reason.contains("in this project"), "{reason}");
     let also_held = f
         .create_task(&f.a, &q, "Over budget again", json!({}))
@@ -1203,6 +1209,7 @@ async fn the_fifteenth_agent_task_in_a_week_lands_planned_in_its_own_project_onl
     assert_eq!(listed.len(), 1, "{digest}");
     assert_eq!(listed[0]["task_id"], held["id"]);
     assert_eq!(listed[0]["title"], "Over budget");
+    assert_eq!(listed[0]["not_before"], Value::Null, "{digest}");
     assert_eq!(digest["agent_task_weekly_budget"]["limit"], BUDGET);
     assert_eq!(
         digest["agent_task_weekly_budget"]["admitted_this_week"],
@@ -2456,6 +2463,72 @@ async fn a_scheduled_agent_task_over_the_weekly_budget_is_held_until_the_week_ro
         f.digest(&p).await["agent_task_weekly_budget"]["admitted_this_week"],
         1
     );
+}
+
+#[tokio::test]
+async fn a_creation_held_task_stays_held_after_rollover_while_a_scheduled_one_opens() {
+    let f = Fixture::new().await;
+    let p = f.project("rollover-held").await;
+    f.admitted(&p, BUDGET).await;
+    // Held at creation: it has no not_before, so nothing admits it at rollover.
+    let creation_held = f.create_task(&f.a, &p, "Held at creation", json!({})).await;
+    assert_eq!(creation_held["admission"]["held"], true, "{creation_held}");
+    // A scheduled task the opener holds because the budget is spent.
+    let planned = f
+        .create_task(&f.a, &p, "Held at its time", json!({"planned":true}))
+        .await;
+    let at = f.now() + HOUR;
+    let scheduled = f
+        .ok(
+            &f.admin,
+            "PATCH",
+            &Fixture::task_path(&p, &planned),
+            Fixture::edit_body(
+                &planned,
+                json!({"not_before":coordinator_core::timestamp(at)}),
+            ),
+        )
+        .await;
+    f.clock.0.fetch_add(HOUR, Ordering::SeqCst);
+    let held = f.read_task(&f.admin, &p, &scheduled).await;
+    assert_eq!(held["lifecycle"], "planned", "{held}");
+    assert_eq!(held["held_by_budget"], true, "{held}");
+    let digest = f.digest(&p).await;
+    let listed = digest["held_agent_tasks"].as_array().unwrap();
+    assert_eq!(listed.len(), 2, "{digest}");
+    let item = |task: &Value| {
+        listed
+            .iter()
+            .find(|item| item["task_id"] == task["id"])
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(item(&creation_held)["not_before"], Value::Null, "{digest}");
+    assert_eq!(
+        item(&scheduled)["not_before"],
+        coordinator_core::timestamp(at),
+        "{digest}"
+    );
+
+    // Past the next ISO week start the budget has room again.
+    let next_week = coordinator_server::admission::week_start(f.now()) + WEEK;
+    sqlx::query("UPDATE browser_sessions SET expires_at=?")
+        .bind(next_week + DAY)
+        .execute(&f.state.pool)
+        .await
+        .unwrap();
+    f.clock.0.store(next_week + HOUR, Ordering::SeqCst);
+    let opened = f.read_task(&f.admin, &p, &scheduled).await;
+    assert_eq!(opened["lifecycle"], "open", "{opened}");
+    assert_eq!(opened["held_by_budget"], false, "{opened}");
+    let still = f.read_task(&f.admin, &p, &creation_held).await;
+    assert_eq!(still["lifecycle"], "planned", "{still}");
+    assert_eq!(still["held_by_budget"], true, "{still}");
+    let digest = f.digest(&p).await;
+    let listed = digest["held_agent_tasks"].as_array().unwrap();
+    assert_eq!(listed.len(), 1, "{digest}");
+    assert_eq!(listed[0]["task_id"], creation_held["id"]);
+    assert_eq!(digest["agent_task_weekly_budget"]["admitted_this_week"], 1);
 }
 
 #[tokio::test]

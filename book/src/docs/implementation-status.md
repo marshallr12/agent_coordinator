@@ -702,8 +702,14 @@ defined by [PLAN.md](../PLAN.md); this document records current behavior.
   14 (`--agent-task-weekly-budget`; raised from 5 on 2026-10-30) agent-originated tasks were admitted in the
   task's own project in the current ISO week (the budget is per project, so one
   project's tasks never use another's); later ones are created `planned`, the
-  response says why, and `GET .../digest` lists them as `held_agent_tasks`.
-  Human tasks and classed tasks are never held. Humans and the service may set
+  response says why (a human must release the task; the week rolling over does
+  not admit it, and only a held task with a `not_before` is retried each ISO
+  week), and `GET .../digest` lists them as `held_agent_tasks`, each with its
+  `not_before` (`null` when unscheduled). The dashboard shows a held-by-budget
+  badge in the queue and on task detail, lists the held tasks in the digest and
+  gives a human a Release button that reads the task and sends the unchanged
+  definition with `planned: false` (a conflict reloads);
+  `scripts/test_held_tasks.mjs` covers it. Human tasks and classed tasks are never held. Humans and the service may set
   any class; an agent may set one only with `admission_evidence` the service
   verifies (a landed result for `revert`, a failed check receipt or
   `fix_target` report for `fix_target`, a `flaky` report for `deflake`) or when
