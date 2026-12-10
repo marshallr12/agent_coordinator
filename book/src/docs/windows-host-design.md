@@ -2836,29 +2836,85 @@ not checked, and the gate does not set it: this is a development check,
 not gate evidence. No native test measures a capped launch's processor
 time.
 
-**Not shown yet.** Nothing of this step has run on the installed host.
-The installed run needs the owner's go-ahead, which the authorization
-for step 8e's run does not cover. Step 8e was integrated on 2026-12-10
-and this branch is rebased onto it, so a host built from it has the
-launch network policy. Until the run both
-acceptance criteria that name the installed host are **not
-demonstrated**. Three of their clauses cannot be shown as written even
-then, and are put to the owner rather than worked around:
+**Three clauses narrowed.** Three clauses of the acceptance criteria
+cannot be shown as written. The owner decided on 2026-12-10 (decision
+`a1350c2c`) to amend them to what can be shown:
 
 - *A launch that exceeds the CPU limit is stopped and reported.* A rate
-  cap cannot be exceeded. What can be shown is a capped launch's measured
+  cap cannot be exceeded. What is shown is a capped launch's measured
   processor time against wall-clock time.
 - *With a concurrency cap reached, further admissions are refused.* The
-  serial loop never holds a launch at admission. What can be shown is a
-  cap of 0 refusing everything, with its ledger line.
+  serial loop never holds a launch at admission. What is shown is a cap
+  of 0 refusing everything, with its ledger line.
 - *With a budget cap reached, further admissions are refused.* The cost
-  caps need cost rows, which no fixture launch produces. What can be shown
-  is a launch past `budget_minutes` drained and released.
+  caps need cost rows, which no fixture launch produces. What is shown is
+  a launch past `budget_minutes` drained and released.
 
-**Status.** Built and tested natively; nothing demonstrated on the
-installed host. The step 7d rows that name this step ("Limits set from
-configured caps" under child cleanup, and "caps and quiet hours" under
-the parent's criterion 6) stay *In part*.
+**Installed run, 2026-12-10 (MiniAir).** The owner allowed the run
+(decision `31e2115f`): made by the agent in an elevated session the owner
+opened, with no restart and no firewall change. The services were
+installed from a release build of this branch at the commit that adds the
+fixture's `memhold` and `brood` modes, with the stand-in work source, and
+each round changed only `[run]`, the two tables above and the stand-in's
+command. The kit, its console and step logs, the stand-in ledger and the
+supervisor's and runners' logs are coordinator artifact
+`eb98d10a-b2d8-4823-8c62-33821178b537`, SHA-256
+`a56e8d767d90f154503a6984e12c49568d61614eab591e5a163920887a6cb884`. Three
+installations were made and only the third counts; the archive's
+`ATTEMPTS.txt` says why. In the third each round ran once, in the order
+below, and none was retried.
+
+| Round | Configuration | What the ledger shows |
+|---|---|---|
+| within | defaults; a 15 s sleeper | Ran to its own end, exit 0, no `limit_exceeded`; `status` reports neither table as a change |
+| memory-process | defaults (512 MiB a process); `memhold 4096` | The fixture was refused after 448 MiB and stayed alive; `limit_exceeded` naming `process_memory` directly before `exited` (code 1, the runner's kill), 1.0 s after `start_result`; released and cleaned up |
+| memory-job | `process_memory_mb = 1024`, `job_memory_mb = 128` | Refused after 64 MiB; `limit_exceeded` naming `job_memory` directly before `exited` (code 1), 1.0 s after `start_result`; released and cleaned up |
+| processes | defaults (16 processes); `brood 20` | **Not shown.** See below |
+| cpu | the same counted `cmd` loop, uncapped and with `cpu_percent = 5` (20 % of one of four processors) | Uncapped: 13,234 ms of processor in 14,014 ms, 94.4 % of a processor. Capped: 26,578 ms in 130,164 ms, 20.4 %. Both exit 0, no `limit_exceeded` |
+| cap-zero | `concurrent_launches = 0`, a 5 s poll | One `admission_refused` line in 40 s, nothing claimed, the item still queued, the heartbeat's outcome the refusal; with the cap back at 1 the item was claimed |
+| quiet | a three-minute span beginning while a 600 s sleeper ran | `stop_requested` 223 ms after the span began, `terminate` 30,020 ms later, the release naming the quiet hours; an item queued inside the span got one `admission_refused` line, one `admission_resumed` line and was claimed 1.5 s after the span ended |
+| budget | `budget_minutes = 1`; a 240 s sleeper | `stop_requested` 61.0 s after `start_result`; drained and released naming the budget |
+
+After the rounds the kit's tables were taken out again, `install
+--no-stand-in` left nothing pending, and `uninstall` removed everything
+but the five loaded service profiles, which wait for a restart as on
+every uninstall of this host; no policy filter was left.
+
+What the run does not show, and what it found:
+
+- **The process bound.** A launch on the installed host could start no
+  child process at all. The fixture's `brood` reported "started 0 of 20;
+  then: Access is denied. (os error 5)", so the bound of 16 was never
+  reached, no line was written, and the launch stayed alive until the
+  next round's configuration stopped the supervisor, whose drain
+  released it. Two diagnostic launches (not rounds) agree: a `cmd` as a
+  launch's first process was refused a System32 program named by its
+  full path, and was refused a listing of its own work directory. The
+  native test's contained launch does start children, so the difference
+  lies in how the installed runner's launches are made, not in this
+  step's limits; its cause is not known. The bound itself is set from
+  the same request as the two memory bounds, and the native test shows
+  it stopped and reported. This is a fourth clause that cannot be shown
+  as written and is put to the owner. It also matters to step 8d: a
+  provider harness that starts helper processes would fail the same way.
+- **Processor time under the cap.** The capped loop was charged twice the
+  processor time of the uncapped one for the same count (in the second
+  installation, 11,875 ms against 9,468 ms). The rate held both times;
+  why the capped work costs more is not known.
+- **The quiet round's second launch** was still running when the kit
+  stopped waiting for it, a fault of the kit (it waited 180 s for a 600 s
+  sleeper). The round records three findings for it; the budget round's
+  configuration drained that launch.
+- A message lost on the way to the completion port, the daily cost caps
+  and a concurrency cap above 1 are not shown, as said above.
+
+**Status.** Demonstrated on the installed host: both memory bounds
+stopped and reported; the processor cap as a measured rate; a cap of 0
+refusing admission; quiet hours stopping admission and draining a running
+launch at `drain_seconds`; the time budget draining a launch. Shown
+natively only: the process bound. The step 7d rows that name this step
+("Limits set from configured caps" under child cleanup, and "caps and
+quiet hours" under the parent's criterion 6) stay *In part*.
 
 ## Local broker contracts
 
