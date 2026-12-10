@@ -300,13 +300,15 @@ pub struct Fixture {
     limits: Limits,
 }
 
-/// The bounds `caps` sets for one launch's job.
+/// The bounds `caps` sets for one launch's job. A launch of the loop that
+/// runs into its process or a memory bound is stopped.
 fn limits_of(caps: &Caps) -> Limits {
     Limits {
         processes: caps.processes,
         process_memory_mb: caps.process_memory_mb,
         job_memory_mb: caps.job_memory_mb,
         cpu_percent: caps.cpu_percent,
+        stop_when_exceeded: true,
     }
 }
 

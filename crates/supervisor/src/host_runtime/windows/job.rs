@@ -58,6 +58,12 @@ pub struct Limits {
     /// cap. An older request without the entry asks for none.
     #[serde(default)]
     pub cpu_percent: u32,
+    /// Whether the launcher kills the launch once its job reports that the
+    /// process count or a memory bound was hit ([`Job::exceeded`]). Off
+    /// for an older request and for the probes, whose launches run into
+    /// their bounds on purpose and report what Windows did.
+    #[serde(default)]
+    pub stop_when_exceeded: bool,
 }
 
 /// The most MiB a memory bound can name: its byte count must fit a `usize`.
@@ -314,6 +320,7 @@ mod tests {
             process_memory_mb: 64,
             job_memory_mb: 128,
             cpu_percent: 25,
+            stop_when_exceeded: false,
         };
         let job = Job::create(limits).unwrap();
         assert_eq!(job.active(), Some(0));
@@ -331,6 +338,7 @@ mod tests {
             process_memory_mb: 1,
             job_memory_mb: 1,
             cpu_percent: 0,
+            stop_when_exceeded: false,
         };
         sound.validate().unwrap();
         let broken: [fn(&mut Limits); 5] = [
@@ -353,5 +361,6 @@ mod tests {
         let text = r#"{"processes": 4, "process_memory_mb": 64, "job_memory_mb": 128}"#;
         let limits: Limits = serde_json::from_str(text).unwrap();
         assert_eq!(limits.cpu_percent, 0);
+        assert!(!limits.stop_when_exceeded, "nor to be stopped at a bound");
     }
 }
