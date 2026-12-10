@@ -2450,6 +2450,12 @@ covers job memory but neither the per-process limit nor the process
 count, and it fires only once usage is past its threshold, which a hard
 limit at the same value prevents; it is not used.
 
+**Processor time.** The runner reads the job's accounted processor time
+at each look and as it terminates the job, and its `observe` answer
+carries it as `cpu_ms`. The ledger's `exited` line records it, so a
+capped launch's use can be set against the time between its `start` and
+`exited` lines. A launch the host no longer knew (`gone`) has none.
+
 **Admission.** The loop asks its driver before each poll whether the host
 admits a launch. The Windows driver refuses inside quiet hours and while
 the concurrency cap is reached (as many launch records held as the cap
