@@ -2611,6 +2611,23 @@ async fn next_eligible(
     Ok(None)
 }
 
+/// The project's work a supervisor could claim right now, for the digest's
+/// stalled-queue rule: the count and the earliest `max(ready_since, opened_at)`
+/// (`None` when there is none). It filters on the same `decisions_ready` and
+/// `objective_children_ready` expressions as [`next_eligible`], and leaves out
+/// canary, human-delivered and decision- or child-gated tasks, which no
+/// supervisor may take.
+pub(crate) async fn stall_ready_work(
+    c: &mut SqliteConnection,
+    project: &str,
+    now: i64,
+) -> Result<(i64, Option<i64>), AppError> {
+    let row = sqlx::query(task_sql!("SELECT count(*) AS ready,min(max(ready_since,COALESCE(opened_at,0))) AS since FROM visible WHERE archived_at IS NULL AND lifecycle='open' AND budget_exempt IS NULL AND human_delivered=0 AND blocked_reason IS NULL AND dependencies_ready AND decisions_ready AND objective_children_ready AND (attempt_state IS NULL OR attempt_state NOT IN ('active','submitted')) AND (workflow_phase IS NULL OR workflow_phase='revision_needed')"))
+        .bind(now).bind(now).bind(now).bind(project)
+        .fetch_one(&mut *c).await?;
+    Ok((row.get("ready"), row.get("since")))
+}
+
 /// The first of `candidates` (in claim order) the caller may claim: a
 /// recovery candidate, or a work candidate the revise limit has not parked
 /// for this caller (see [`crate::autonomy::ensure_not_parked`]); never a

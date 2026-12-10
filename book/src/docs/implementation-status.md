@@ -606,8 +606,10 @@ defined by [PLAN.md](../PLAN.md); this document records current behavior.
   out only when a human created or last reopened it; `GET .../digest` lists those decisions and the
   human-required interventions, which include stalled tasks (three consecutive
   attempts without a submission, rule `repeated_attempt_failures`) and a stalled
-  queue (ready work and no task progress for more than 6 hours, rule
-  `no_progress`, configurable, quiet hours excluded) and every open non-canary task
+  queue (claimable ready work and no task progress for more than 6 hours, rule
+  `no_progress`, configurable, quiet hours excluded; human-delivered tasks,
+  tasks gated by an unallowed decision and objectives with an unfinished
+  required child are not ready work) and every open non-canary task
   the revise limit parks (code `revise_limit_reached`, also listed in `next`'s
   `human_queue_items`, gone once the task is no longer parked); tasks may declare paths and `next` skips a
   task overlapping files the integrator saw land out of band in the last 24

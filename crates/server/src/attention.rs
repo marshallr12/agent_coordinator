@@ -945,7 +945,9 @@ pub(crate) async fn lapsed_activities(
 }
 
 /// One item when the project holds ready work (open, unblocked, unowned, past
-/// its dependencies and not waiting on review or integration) and nothing
+/// its dependencies and not waiting on review or integration; not
+/// human-delivered, and not gated by an undecided decision or an unfinished
+/// required child, see [`crate::coordination::stall_ready_work`]) and nothing
 /// moved on any task (a claim, checkpoint, submission, review or integration
 /// result) for more than `stall_hours` outside the quiet hours. The clock starts
 /// at the later of the last progress and the time the oldest ready task became
@@ -959,22 +961,8 @@ async fn stalled_queue(
     now: i64,
     config: &crate::state::Config,
 ) -> Result<Option<Value>, AppError> {
-    let ready = sqlx::query(
-        "SELECT count(*) AS ready,min(max(t.ready_since,COALESCE(t.opened_at,0))) AS since FROM tasks t \
-         WHERE t.project_id=? AND t.lifecycle='open' AND t.archived_at IS NULL \
-         AND t.budget_exempt IS NULL AND t.blocked_reason IS NULL \
-         AND NOT EXISTS(SELECT 1 FROM task_dependencies d JOIN tasks p ON p.id=d.prerequisite_id \
-         WHERE d.task_id=t.id AND p.lifecycle!='done') \
-         AND NOT EXISTS(SELECT 1 FROM attempts a WHERE a.id=t.current_attempt_id \
-         AND a.state IN ('active','submitted')) \
-         AND NOT EXISTS(SELECT 1 FROM workflow_subjects ws WHERE ws.task_id=t.id \
-         AND ws.phase!='revision_needed')",
-    )
-    .bind(project)
-    .fetch_one(&mut *c)
-    .await?;
-    let ready_tasks: i64 = ready.get("ready");
-    let Some(ready_since) = ready.get::<Option<i64>, _>("since") else {
+    let (ready_tasks, since) = crate::coordination::stall_ready_work(c, project, now).await?;
+    let Some(ready_since) = since else {
         return Ok(None);
     };
     let progress: Option<i64> = sqlx::query_scalar(concat!(

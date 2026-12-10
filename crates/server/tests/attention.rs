@@ -450,6 +450,127 @@ async fn an_idle_queue_with_ready_work_counts_as_a_stall_after_the_threshold() {
     assert_eq!(item["threshold_hours"], 6);
 }
 
+impl Fixture {
+    async fn mark_human_delivered(&self, project: &str, task: &Value, on: bool) {
+        self.ok(
+            &self.admin,
+            "POST",
+            &format!(
+                "/api/v1/projects/{project}/tasks/{}/human-delivery",
+                task["id"].as_str().unwrap()
+            ),
+            json!({"expected_revision":task["revision"],"human_delivered":on,"reason":"Delivered by hand"}),
+        )
+        .await;
+    }
+
+    async fn answer_decision(&self, project: &str, decision: &Value, disposition: &str) {
+        self.ok(
+            &self.admin,
+            "POST",
+            &format!(
+                "/api/v1/projects/{project}/decisions/{}/answer",
+                decision["id"].as_str().unwrap()
+            ),
+            json!({"expected_generation":decision["generation"],"disposition":disposition,
+                "answer":"Rename","rationale":"Exact scope verified","conditions_confirmed":true}),
+        )
+        .await;
+    }
+
+    /// The digest's stalled-queue item for `project`, once the idle queue has
+    /// outlived the threshold.
+    async fn stall_item(&self, project: &str) -> Option<Value> {
+        let hri = self.digest(project).await["hri"].clone();
+        assert_eq!(
+            hri["count"], hri["stalled_queue"],
+            "only the queue rule can fire here: {hri}"
+        );
+        hri["items"].as_array().unwrap().first().cloned()
+    }
+}
+
+#[tokio::test]
+async fn a_human_delivered_task_is_not_ready_work_for_the_stall_rule() {
+    let f = Fixture::new().await;
+    let p = f.project("attention-stall-human").await;
+    let task = f.task(&p, "Delivered by a human").await;
+    f.mark_human_delivered(&p, &task, true).await;
+    f.clock.0.fetch_add(7 * HOUR, Ordering::SeqCst);
+    assert_eq!(f.stall_item(&p).await, None);
+    let task = f.read_task(&f.admin, &p, &task).await;
+    f.mark_human_delivered(&p, &task, false).await;
+    let item = f.stall_item(&p).await.expect("the unmarked task stalls");
+    assert_eq!(item["code"], "stalled_queue");
+    assert_eq!(item["ready_tasks"], 1);
+}
+
+#[tokio::test]
+async fn a_decision_gated_task_is_not_ready_work_until_the_decision_is_allowed() {
+    for disposition in [None, Some("deny"), Some("defer"), Some("allow")] {
+        let f = Fixture::new().await;
+        let p = f.project("attention-stall-decision").await;
+        let task = f.task(&p, "Needs a decision").await;
+        let decision = f.reversible_decision(&p, &task, false).await;
+        if let Some(disposition) = disposition {
+            f.answer_decision(&p, &decision, disposition).await;
+        }
+        f.clock.0.fetch_add(7 * HOUR, Ordering::SeqCst);
+        let item = f.stall_item(&p).await;
+        if disposition == Some("allow") {
+            let item = item.expect("an allowed decision releases the task");
+            assert_eq!(item["ready_tasks"], 1, "{item}");
+        } else {
+            assert_eq!(item, None, "{disposition:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_objective_with_an_unfinished_required_child_is_not_ready_work_for_the_stall_rule() {
+    let f = Fixture::new().await;
+    let p = f.project("attention-stall-objective").await;
+    let child = f.task(&p, "Required child").await;
+    f.mark_human_delivered(&p, &child, true).await;
+    f.ok(
+        &f.admin,
+        "POST",
+        &format!("/api/v1/projects/{p}/objectives"),
+        json!({"title":"Objective","description":"Group the child","acceptance_criteria":["Done"],
+            "priority":2,"children":[{"task_id":child["id"],"required":true}],"planned":false}),
+    )
+    .await;
+    f.clock.0.fetch_add(7 * HOUR, Ordering::SeqCst);
+    assert_eq!(f.stall_item(&p).await, None);
+    sqlx::query("UPDATE tasks SET lifecycle='done' WHERE id=?")
+        .bind(child["id"].as_str().unwrap())
+        .execute(&f.state.pool)
+        .await
+        .unwrap();
+    let item = f.stall_item(&p).await.expect("the objective is ready");
+    assert_eq!(item["ready_tasks"], 1, "{item}");
+}
+
+#[tokio::test]
+async fn the_stall_rule_counts_only_claimable_work_in_a_mixed_project() {
+    let f = Fixture::new().await;
+    let p = f.project("attention-stall-mixed").await;
+    let delivered = f.task(&p, "Delivered by a human").await;
+    f.mark_human_delivered(&p, &delivered, true).await;
+    let gated = f.task(&p, "Needs a decision").await;
+    f.reversible_decision(&p, &gated, false).await;
+    f.clock.0.fetch_add(HOUR, Ordering::SeqCst);
+    let claimable_at = f.now();
+    f.task(&p, "Claimable").await;
+    f.clock.0.fetch_add(6 * HOUR + 1, Ordering::SeqCst);
+    let item = f.stall_item(&p).await.expect("the claimable task stalls");
+    assert_eq!(item["ready_tasks"], 1, "{item}");
+    assert_eq!(
+        item["stalled_since"],
+        coordinator_core::timestamp(claimable_at)
+    );
+}
+
 #[tokio::test]
 async fn a_planned_task_admitted_late_is_not_stalled_for_the_time_it_was_planned() {
     let f = Fixture::new().await;
