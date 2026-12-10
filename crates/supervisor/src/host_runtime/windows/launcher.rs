@@ -277,8 +277,9 @@ impl Launcher {
     }
 
     /// Waits up to `patience` for the launch's root process to end. A
-    /// launch that ran into a bound of its job is stopped here: every
-    /// process of it is killed, and a later look sees the root's exit.
+    /// launch that ran into a bound of its job and whose limits ask for it
+    /// is stopped here: every process of it is killed, and a later look
+    /// sees the root's exit.
     ///
     /// The job's messages are read after the root was looked at, so a root
     /// that died of a refused commit is never reported as exited before
@@ -478,9 +479,10 @@ impl Slot {
         }
     }
 
-    /// Takes the job's waiting messages; when one names a bound not seen
-    /// before, remembers it and kills every process of the launch. True
-    /// when this call killed.
+    /// Takes the job's waiting messages and remembers each bound one names
+    /// that was not seen before. A launch whose limits ask for it
+    /// ([`Limits::stop_when_exceeded`]) is then killed, every process of
+    /// it. True when this call killed.
     fn stop_if_exceeded(&mut self) -> bool {
         let Some(job) = &self.job else {
             return false;
@@ -493,8 +495,10 @@ impl Slot {
             return false;
         }
         self.exceeded.extend(fresh);
-        job.kill();
-        true
+        if self.spec.limits.stop_when_exceeded {
+            job.kill();
+        }
+        self.spec.limits.stop_when_exceeded
     }
 
     /// The held handles named by value in `listed`; any other value is

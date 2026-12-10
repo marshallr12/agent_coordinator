@@ -2704,9 +2704,11 @@ as a pass, and by the owner's decision nothing further is planned for
 it. The step 7d row for `check_egress` and the parent's criterion 5 stay
 *In part*.
 
-#### Step 8f: resource caps and quiet hours (decided 2026-12-10)
+#### Step 8f: resource caps and quiet hours (proposed 2026-12-10)
 
-Task `0a2c6d66-21a3-4f20-98be-f562513aa916`, on MiniAir.
+Task `0a2c6d66-21a3-4f20-98be-f562513aa916`, on MiniAir. The settings,
+their defaults and the semantics below are the implementing agent's
+proposal; the owner has decided none of them.
 
 **What Linux has.** The Linux host sets no per-launch bound on memory,
 processes or processor time, runs one launch at a time and has no setting
@@ -2714,10 +2716,12 @@ for more. Its budget is `[run] budget_minutes` (a launch past it is no
 longer renewed and is drained) and the daily cost caps of `[health]`. Its
 quiet hours are an optional cron job, `agentc-quiet-hours`, that holds the
 kill switch outside a window of local time: nothing new is claimed and a
-running launch finishes. "In-code defaults matching Linux" therefore means
-defaults that change nothing: no processor cap, no quiet hours, one launch
-at a time, and for the bounds Windows already had (a fixture launch's job
-was created with constants) the same values, now settings.
+running launch finishes. "In-code defaults matching Linux" is therefore
+read as: no processor cap, no quiet hours, one launch at a time, and for
+the bounds Windows already had (a fixture launch's job was created with
+constants) the same values, now settings. One thing does change with the
+defaults: a launch of the loop that runs into its process or a memory
+bound used to carry on inside the bound and is now killed.
 
 **The settings.** Two tables of the supervisor's configuration, both shown
 with their defaults in `deploy/agentc/supervisor-windows.example.toml`:
@@ -2759,8 +2763,12 @@ while the job is empty. Each time the runner is asked to observe the
 launch it reads the port's waiting messages after it has looked at the
 root process, so a root that died of a refused commit is not reported as
 an ordinary exit first. A message for the active process limit, the
-process memory limit or the job memory limit kills every process of the
-job. The runner's `observe` answer then carries `exceeded`, the bounds by
+process memory limit or the job memory limit is remembered, and when the
+launch's limits ask for it (`stop_when_exceeded`, which the supervisor
+sets for every launch of its loop) every process of the job is killed.
+The containment and role probes do not ask: their launches run into
+their bounds on purpose and report what Windows did, so they are named
+the bound and left running. The runner's `observe` answer carries `exceeded`, the bounds by
 name (`processes`, `process_memory`, `job_memory`), and the supervisor
 writes one ledger line, `limit_exceeded` with `limits`, before the
 launch's `exited` line. The launch is then released and cleaned up like
@@ -2812,10 +2820,17 @@ nothing, a `limit_exceeded` line precedes the exit, a launch past
 `budget_minutes` is drained and released saying so; `job` (bounds refused,
 the cap and the port set on a real job); and `tests/windows_host.rs`, in
 which a real contained launch nests ten shells under a bound of 8
-processes, is killed by the look that finds out, and the host names
-`processes`. No native test runs a launch into a memory bound or measures
-a capped launch's processor time: the fixture's `memhog` mode exists but
-no native test runs the fixture through a launcher.
+processes: asked to be stopped it is killed by the look that finds out,
+not asked it exits by itself, and both times the host names `processes`.
+When `AGENTC_TEST_PROBE_FIXTURE` names a built probe fixture, the same
+test runs the fixture's `memhog` as a contained launch against a
+per-process bound and against a job-wide bound, twenty launches each,
+and requires every one to be killed and named. On 2026-12-10, in an
+elevated session at `1e849ca` plus this change, 20 of 20 were stopped at
+each bound. Without the variable the test says the memory bounds were
+not checked, and the gate does not set it: this is a development check,
+not gate evidence. No native test measures a capped launch's processor
+time.
 
 **Not shown yet.** Nothing of this step has run on the installed host.
 The installed run needs the owner's go-ahead, which the authorization
