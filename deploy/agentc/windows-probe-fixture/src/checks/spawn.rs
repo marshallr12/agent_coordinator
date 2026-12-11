@@ -1,8 +1,10 @@
 //! Why a launch can or cannot start a child process (task f98aae4e).
 //!
-//! The `spawn-diag` mode starts two children with `CreateProcessW`, by their
-//! full paths and with nothing inherited, and opens the machine registry
-//! keys process creation reads. Each row is `name=value` on standard
+//! The `spawn-diag` mode starts children with `CreateProcessW`, by their
+//! full paths and with nothing inherited: itself twice, the second time to
+//! say whether a child is in the launch's package and in a job, and a
+//! System32 program. It then opens the machine registry keys process
+//! creation reads. Each row is `name=value` on standard
 //! output. The mode judges nothing: its reader compares a launch with the
 //! `registryRead` capability against one without.
 
@@ -48,9 +50,8 @@ const KEYS: [(&str, &str); 7] = [
 
 /// Prints every row and returns 0: the rows are the result.
 pub fn diagnose() -> i32 {
-    let own = std::env::current_exe().map(|path| path.display().to_string());
-    match own {
-        Ok(own) => println!("spawn.self={}", outcome(start(&own, "exit"))),
+    match std::env::current_exe() {
+        Ok(own) => own_rows(&own.display().to_string()),
         Err(error) => println!("spawn.self=no-own-path:{error}"),
     }
     let shell = super::process::system_tool("cmd.exe").display().to_string();
@@ -62,6 +63,18 @@ pub fn diagnose() -> i32 {
         );
     }
     0
+}
+
+/// The two rows about a child that is this program at `own`: whether it
+/// starts, and whether it finds itself inside this launch's boundary. The
+/// second child runs the `child` mode, whose exit status is 0 in this
+/// process's package and in a job, 10 outside any AppContainer, 11 in
+/// another package and 12 outside a job.
+fn own_rows(own: &str) {
+    println!("spawn.self={}", outcome(start(own, "exit")));
+    let package = super::token::package_sid().unwrap_or_else(|_| "none".to_owned());
+    let inside = start(own, &format!("child {package}"));
+    println!("spawn.boundary={}", outcome(inside));
 }
 
 /// Why a start failed: the Win32 error and the native status behind it.

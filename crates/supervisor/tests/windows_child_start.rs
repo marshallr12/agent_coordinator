@@ -191,19 +191,19 @@ fn rows(lines: &[String], prefix: &str) -> Vec<String> {
 
 /// With no shell in between, `CreateProcessW` by full path is refused in a
 /// launch without `registryRead` (error 5, `STATUS_ACCESS_DENIED`) and
-/// works in one with it, for the fixture itself and for a System32 program.
+/// works in one with it, for the fixture itself and for a System32 program;
+/// a child started there finds itself in the launch's package and in a job.
 fn create_process_is_refused_without_registry_read(bench: &mut Bench, fixture: &Path) {
     let bare = bench.run(with(&[], true), "", Some(fixture));
     eprintln!("spawn-diag, no capability: {bare:?}");
     let refused = "refused,error:5,status:0xc0000022";
-    let expected = [
-        format!("spawn.self={refused}"),
-        format!("spawn.system={refused}"),
-    ];
+    let expected = ["self", "boundary", "system"].map(|row| format!("spawn.{row}={refused}"));
     assert_eq!(rows(&bare, "spawn."), expected);
     let reading = bench.run(with(&["registryRead"], true), "", Some(fixture));
     eprintln!("spawn-diag, registryRead: {reading:?}");
-    let started = ["spawn.self=started,exit:0", "spawn.system=started,exit:0"];
+    // `spawn.boundary` is the child's own answer: exit 0 says it found
+    // itself in the launch's package and in a job.
+    let started = ["self", "boundary", "system"].map(|row| format!("spawn.{row}=started,exit:0"));
     assert_eq!(rows(&reading, "spawn."), started);
 }
 
