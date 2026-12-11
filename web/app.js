@@ -3631,6 +3631,74 @@
     const project = state.projects.find(item => text(item.id) === state.projectId);
     setText($('autonomy-project-label'), project?.name || 'Project');
   }
+  // ---- The canary grid ----------------------------------------------------------------------------
+  // The Autonomy view reads the last CANARY_DAYS UTC days of canary results (following `next_before` for at most
+  // CANARY_PAGES pages) and shows one row per (host, harness) and one column per UTC day.
+  const CANARY_DAYS = 14, CANARY_PAGES = 5, CANARY_HISTORY_ROWS = 20, DAY_MS = 86400000;
+  // 00:00Z of the oldest of the last CANARY_DAYS UTC days.
+  const canarySinceMs = (now = Date.now()) => Math.floor(now / DAY_MS) * DAY_MS - (CANARY_DAYS - 1) * DAY_MS;
+  const canaryPath = (base, sinceMs, before) => `${base}/telemetry/canaries?since_ms=${sinceMs}&limit=1000${before ? `&before=${encodeURIComponent(before)}` : ''}`;
+  // Reads the pages in turn; `latest` comes from the first. `next_before` stays set when pages were left unread.
+  async function readCanaryPages(base, firstPath, sinceMs) {
+    const items = []; let latest = [], before = null, pages = 0;
+    do {
+      const data = (await request(pages ? canaryPath(base, sinceMs, before) : firstPath)).data || {};
+      if (!pages) latest = data.latest || [];
+      items.push(...(data.items || [])); before = data.next_before || null; pages += 1;
+    } while (before && pages < CANARY_PAGES);
+    return { data: { items, latest, next_before: before, pages, since_ms: sinceMs } };
+  }
+  // A table that scrolls sideways inside its own region, so a narrow screen never scrolls the page.
+  function scrollingTable(table, label) {
+    const wrap = el('div', 'table-wrap'); wrap.tabIndex = 0; wrap.setAttribute('role', 'region'); wrap.setAttribute('aria-label', label); add(wrap, table); return wrap;
+  }
+  const CANARY_STATES = { ok: ['✓', 'OK'], failed: ['✕', 'Failed'], missing: ['–', 'Missing'], 'not-yet': ['…', 'Not yet'], 'not-loaded': ['?', 'Not loaded'] };
+  const canaryDayOf = (value) => { const date = new Date(value); return Number.isNaN(date.getTime()) ? '' : date.toISOString().slice(0, 10); };
+  // The grid as data: its UTC days and, per (host, harness), the state of every day with the runs behind it.
+  function canaryGridModel(canaries) {
+    const items = canaries.items || [], latest = canaries.latest || [], sinceMs = Number(canaries.since_ms);
+    const start = Number.isFinite(sinceMs) ? sinceMs : canarySinceMs(), days = Array.from({ length: CANARY_DAYS }, (_, index) => canaryDayOf(start + index * DAY_MS));
+    const today = days[days.length - 1];
+    let oldest = ''; items.forEach(item => { const day = canaryDayOf(item.occurred_at); if (day && (!oldest || day < oldest)) oldest = day; });
+    const rows = new Map(), pair = (item) => { const key = JSON.stringify([text(item.host), text(item.harness)]); if (!rows.has(key)) rows.set(key, { host: text(item.host), harness: text(item.harness), runs: new Map() }); return rows.get(key); };
+    latest.forEach(pair);
+    items.forEach(item => { const day = canaryDayOf(item.occurred_at); if (!days.includes(day)) return; const row = pair(item); row.runs.set(day, [...(row.runs.get(day) || []), item]); });
+    const list = [...rows.values()].sort((a, b) => a.host.localeCompare(b.host) || a.harness.localeCompare(b.harness));
+    list.forEach(row => {
+      row.cells = days.map(day => {
+        const runs = (row.runs.get(day) || []).slice().sort((a, b) => new Date(a.occurred_at) - new Date(b.occurred_at)), bad = runs.filter(run => run.outcome !== 'ok');
+        let kind = 'ok', label = CANARY_STATES.ok[1];
+        if (bad.length) { kind = 'failed'; label = bad.every(run => run.outcome === 'timeout') ? 'Failed (timed out)' : 'Failed'; }
+        else if (!runs.length) { kind = canaries.next_before && oldest && day < oldest ? 'not-loaded' : day === today ? 'not-yet' : 'missing'; label = CANARY_STATES[kind][1]; }
+        return { day, kind, label, runs };
+      });
+      row.missing = row.cells.filter(cell => cell.kind === 'missing').length; row.failed = row.cells.filter(cell => cell.kind === 'failed').length;
+    });
+    return { days, today, rows: list, notLoaded: list.some(row => row.cells.some(cell => cell.kind === 'not-loaded')), oldest };
+  }
+  const canaryRunLine = (run) => `${new Date(run.occurred_at).toISOString().slice(11, 16)} UTC · ${run.outcome === 'timeout' ? 'timed out' : text(run.outcome)} · ${Math.round(run.duration_seconds)} s${run.detail ? ` · ${text(run.detail).slice(0, 200)}` : ''}`;
+  function renderCanaryGrid(card, canaries) {
+    const model = canaryGridModel(canaries), count = (key) => model.rows.reduce((sum, row) => sum + row[key], 0);
+    add(card, el('h3', '', `Last ${CANARY_DAYS} UTC days, by host and harness`));
+    add(card, el('p', 'muted canary-grid-summary', `${model.rows.length} ${model.rows.length === 1 ? 'host and harness' : 'hosts and harnesses'}: ${count('missing')} missing ${count('missing') === 1 ? 'day' : 'days'}, ${count('failed')} failed ${count('failed') === 1 ? 'day' : 'days'}.${model.notLoaded ? ` Days before ${model.oldest} are not loaded: more results exist than the ${canaries.pages} pages read.` : ''}`));
+    const scroll = el('div', 'canary-grid-scroll'); scroll.tabIndex = 0; scroll.setAttribute('role', 'region'); scroll.setAttribute('aria-label', 'Canary results by host, harness and UTC day');
+    const table = add(scroll, el('table', 'data-table canary-grid')), head = add(add(table, el('thead')), el('tr'));
+    add(head, el('th', '', 'Host · harness')).scope = 'col'; add(head, el('th', '', 'Days missing · failed')).scope = 'col';
+    model.days.forEach(day => { const th = add(head, el('th', day === model.today ? 'canary-today' : '', day.slice(5) + (day === model.today ? ' today' : ''))); th.scope = 'col'; th.title = `${day} (UTC)`; th.setAttribute('aria-label', `${day} UTC${day === model.today ? ', today' : ''}`); });
+    const body = add(table, el('tbody'));
+    model.rows.forEach(row => {
+      const tr = add(body, el('tr')), name = `${row.host} · ${row.harness}`;
+      add(tr, el('th', 'canary-pair', name)).scope = 'row';
+      add(tr, el('td', 'canary-counts', `${row.missing} missing · ${row.failed} failed`));
+      row.cells.forEach(cell => {
+        const td = add(tr, el('td', `canary-cell canary-${cell.kind}`));
+        add(td, el('span', 'canary-symbol', CANARY_STATES[cell.kind][0])); add(td, el('span', 'canary-label', ` ${cell.label}`));
+        td.setAttribute('aria-label', `${name}, ${cell.day}: ${cell.label}`);
+        td.title = cell.runs.length ? cell.runs.map(canaryRunLine).join('\n') : `${cell.day}: ${cell.label}, no run`;
+      });
+    });
+    add(card, scroll);
+  }
   // The sources of the last render, so the window card can render alone without reading the others again.
   let lastAutonomy = null;
   // Loads every source of the view at once; a source that fails shows its error in its own card.
@@ -3645,11 +3713,11 @@
       autonomy: `${base}/telemetry/autonomy?days=${days}`,
       costDays: `${base}/telemetry/cost?group_by=day&limit=${days}&since_ms=${Date.now() - days * 86400000}`,
       costTasks: `${base}/telemetry/cost?group_by=task&limit=15&since_ms=${Date.now() - days * 86400000}`,
-      canaries: `${base}/telemetry/canaries?limit=20`,
+      canaries: canaryPath(base, canarySinceMs()),
       digest: `${base}/digest`,
     };
     const keys = Object.keys(paths);
-    const settled = await Promise.allSettled(keys.map(key => request(paths[key])));
+    const settled = await Promise.allSettled(keys.map(key => key === 'canaries' ? readCanaryPages(base, paths[key], canarySinceMs()) : request(paths[key])));
     if (seq !== state.autonomySeq || projectId !== state.projectId) return;
     const sources = {};
     keys.forEach((key, index) => { sources[key] = settled[index].status === 'fulfilled' ? { data: settled[index].value.data, path: paths[key] } : { error: errorMessage(settled[index].reason), path: paths[key] }; });
@@ -3763,7 +3831,7 @@
   function renderAutonomy(projectId, sources, days) {
     const autonomy = sources.autonomy.data || {}, digest = sources.digest.data || {}, costDays = sources.costDays.data || {}, costTasks = sources.costTasks.data || {}, canaries = sources.canaries.data || {};
     const caps = autonomy.caps || [], dayItems = costDays.items || [], canaryItems = canaries.items || [];
-    const noSupervisor = sources.autonomy.data && sources.costDays.data && sources.canaries.data && !caps.length && !dayItems.length && !canaryItems.length;
+    const noSupervisor = sources.autonomy.data && sources.costDays.data && sources.canaries.data && !caps.length && !dayItems.length && !canaryItems.length && !(canaries.latest || []).length;
     reconcile($('autonomy-content'), [
       autonomyWindowCard(projectId),
       autonomyCard('hri', `Human-required interventions, last ${days} days`, ['autonomy', 'digest'], [autonomy.human_required, autonomy.finished, (digest.hri || {}).count, (digest.hri || {}).stalled_tasks, (digest.hri || {}).stalled_queue], sources, card => {
@@ -3792,12 +3860,14 @@
       }, ['Review decisions', 'autonomy']),
       autonomyCard('canaries', 'End-to-end canary history', ['canaries'], canaries, sources, card => {
         const latest = canaries.latest || [];
-        if (!canaryItems.length) { add(card, el('p', 'muted', 'No canary result has been reported for this project. A supervisor host reports each end-to-end canary run.')); return; }
+        if (!canaryItems.length && !latest.length) { add(card, el('p', 'muted', 'No canary result has been reported for this project. A supervisor host reports each end-to-end canary run.')); return; }
+        renderCanaryGrid(card, canaries);
         add(card, el('h3', '', 'Latest per host and harness'));
-        add(card, dataTable(['Host', 'Harness', 'Outcome', 'When'], latest.map(item => [item.host, item.harness, outcomeBadge(item.outcome), timeEl(item.occurred_at)])));
+        add(card, scrollingTable(dataTable(['Host', 'Harness', 'Outcome', 'When'], latest.map(item => [item.host, item.harness, outcomeBadge(item.outcome), timeEl(item.occurred_at)])), 'Latest canary result per host and harness'));
         add(card, el('h3', '', 'History, newest first'));
-        add(card, dataTable(['When', 'Outcome', 'Harness', 'Host', 'Duration', 'Task'], canaryItems.map(item => [timeEl(item.occurred_at), outcomeBadge(item.outcome), item.harness, item.host, `${Math.round(item.duration_seconds)} s`, taskButton(projectId, item.task_id)])));
-        if (canaries.next_before) add(card, el('p', 'muted', 'Older runs are available from the source.'));
+        if (canaryItems.length) add(card, scrollingTable(dataTable(['When', 'Outcome', 'Harness', 'Host', 'Duration', 'Task'], canaryItems.slice(0, CANARY_HISTORY_ROWS).map(item => [timeEl(item.occurred_at), outcomeBadge(item.outcome), item.harness, item.host, `${Math.round(item.duration_seconds)} s`, taskButton(projectId, item.task_id)])), 'Canary run history, newest first'));
+        else add(card, el('p', 'muted', `No run in the last ${CANARY_DAYS} UTC days.`));
+        if (canaries.next_before || canaryItems.length > CANARY_HISTORY_ROWS) add(card, el('p', 'muted', 'Older runs are available from the source.'));
       }, ['Reported canary results', 'canaries']),
       autonomyCard('scheduled', 'Scheduled openings', ['autonomy'], autonomy.scheduled_openings, sources, card => renderScheduledOpenings(card, projectId, autonomy.scheduled_openings), ['Planned tasks with a schedule', 'autonomy']),
       autonomyCard('digest', 'Digest status', ['digest'], [digest.last_read_at, digest.digest_sender, digest.held_agent_tasks, digest.agent_task_weekly_budget], sources, card => {
