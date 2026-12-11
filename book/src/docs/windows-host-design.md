@@ -2900,6 +2900,8 @@ What the run does not show, and what it found:
   and to give the refusal a task of its own
   (`f98aae4e-d9b7-4e35-b0af-7f4e9a7d84ea`). It also matters to step 8d: a
   provider harness that starts helper processes would fail the same way.
+  That task found the cause and showed the bound on the installed host
+  the next day: [a launch's child processes](#a-launchs-child-processes-2026-12-11).
 - **Processor time under the cap.** The capped loop was charged twice the
   processor time of the uncapped one for the same count (in the second
   installation, 11,875 ms against 9,468 ms). The rate held both times;
@@ -2915,7 +2917,8 @@ What the run does not show, and what it found:
 stopped and reported; the processor cap as a measured rate; a cap of 0
 refusing admission; quiet hours stopping admission and draining a running
 launch at `drain_seconds`; the time budget draining a launch. Shown
-natively only: the process bound. The step 7d rows that name this step
+natively only in this step's run: the process bound, which task
+`f98aae4e` then showed on the installed host. The step 7d rows that name this step
 ("Limits set from configured caps" under child cleanup, and "caps and
 quiet hours" under the parent's criterion 6) stay *In part*.
 
@@ -2970,9 +2973,49 @@ already says a launch does. What it costs: such a launch can read the
 registry keys whose lists name the capability, most of the machine hive
 and of its runner account's own hive, where before the package was
 refused them. Credentials are kept out of the registry for that reason,
-and the other role's account hive stays refused by the account. The role
-round's launches still carry no capability, on purpose: their rows are
-about the package alone.
+and the other role's account hive stays refused by the account. Such a
+launch can also start Winsock, which a launch with no capability cannot
+([step 8e](#step-8e-the-launch-network-policy-decided-2026-12-08) found
+that): from here on it is the launch network policy that keeps a loop
+launch off the network, not the absence of a socket. Step 8e's installed
+run made its network attempts from a reviewer's candidate, which carries
+`registryRead`, and all were refused; an implementer's launch with the
+capability has not been set against the policy on the installed host, and
+this run sent nothing to the network. The role round's launches still
+carry no capability, on purpose: their rows are about the package alone.
+
+**The installed run (2026-12-11).** With the owner's go-ahead, a release
+build of `5382898` was installed on MiniAir with defaults, by the agent in
+the owner's elevated session, with no restart and no firewall change; the
+kit is step 8f's, cut down to four rounds. Evidence: pinned artifact
+`52a86620-a171-4c7b-86ac-c28a79ce05f4`, SHA-256
+`e20bc337e81ab2ad5a498bfdcbe94f7e4f5b5f168da118a06c1e0520f81bd79f`
+(agentc-supervisor.exe SHA-256 `1D77F010...51F95775`, fixture.exe
+`16E3AF80...F02C0E56`). There was one installation; each round ran once,
+in this order, a launch of the implementer runner each time, and none
+recorded a finding.
+
+| Round | The launch's first process | What the launch's output and the ledger show |
+|---|---|---|
+| within | `fixture.exe sleeper 15` | Ran to its own end, exit 0, no `limit_exceeded` |
+| children | `fixture.exe spawn-diag 25` | `spawn.self=started,exit:0` and `spawn.system=started,exit:0`: the fixture started itself and `System32\cmd.exe` with `CreateProcessW` by full path. The six machine keys opened (`AppCertDlls` is absent, error 2). Exit 0, released and cleaned up |
+| shell-child | `cmd /v:on /d /c "cmd /c exit 3 & echo child=!errorlevel! & ..."` | `child=3` and no "Access is denied.": the child shell started and its exit code came back. Exit 0 |
+| processes | `fixture.exe brood 20`, the default bound of 16 | The fixture's output: "started 15 of 20; then: Not enough quota is available to process this command. (os error 1816)", sixteen processes with the fixture itself. One `limit_exceeded` line naming `processes` directly before `exited` (code 1, the runner's kill), 1.0 s after `start_result`; released and cleaned up, no launch process left |
+
+The stand-in's judge accepted the ledger after every round. `install
+--no-stand-in` then left nothing pending and `uninstall` removed
+everything but the five loaded service profiles, which wait for a restart
+as on every uninstall of this host; no policy filter was left.
+
+**Status.** Demonstrated on the installed host: a launch of the installed
+implementer runner starts child processes, from the fixture and from a
+shell, and the process bound of step 8f is stopped and reported in the
+stand-in's ledger. Not shown: a reviewer runner's launch (none was
+queued), an implementer's launch with the capability against the network
+policy, a provider
+harness's own helper processes (step 8d), and which registry key process
+creation needs. The step 7d rows that name step 8f stay *In part* for the
+reasons that step gives other than the process bound.
 
 ## Local broker contracts
 
