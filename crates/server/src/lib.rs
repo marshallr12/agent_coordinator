@@ -16,6 +16,7 @@ pub mod drain_status;
 pub mod error;
 mod file_lock;
 pub mod history;
+pub mod id_lookup;
 pub mod imports;
 pub mod integrator;
 pub mod integrator_authority;
@@ -92,6 +93,7 @@ pub(crate) fn rest_router(state: AppState) -> Router {
         .merge(imports::routes())
         .merge(knowledge::routes())
         .merge(history::routes())
+        .merge(id_lookup::routes())
         .merge(state_wait::routes())
         .merge(objectives::routes())
         .merge(operator_access::routes())

@@ -411,21 +411,24 @@ struct GeneralSubmissionArgs {
 
 #[derive(Args)]
 struct WorkflowListArgs {
-    /// Subject task whose current workflow activities should be listed.
+    /// Subject task (ID or unique prefix of at least 8 characters) whose current workflow activities should be listed.
     #[arg(long)]
     task: String,
 }
 
 #[derive(Args)]
 struct ActivityArgs {
+    /// Activity ID, or a unique prefix of at least 8 characters.
     #[arg(long)]
     activity: String,
 }
 
 #[derive(Args)]
 struct ActivityClaimArgs {
+    /// Activity ID, or a unique prefix of at least 8 characters.
     #[arg(long)]
     activity: String,
+    /// Submission ID, or a unique prefix of at least 8 characters.
     #[arg(long)]
     submission: String,
     #[arg(long)]
@@ -463,6 +466,7 @@ struct ActivityAttemptInputArgs {
 struct ReviewDecisionArgs {
     #[command(flatten)]
     authority: ActivityAttemptArgs,
+    /// Submission ID, or a unique prefix of at least 8 characters.
     #[arg(long)]
     submission: String,
     /// JSON decision, summary, and findings, or - for standard input.
@@ -647,11 +651,11 @@ enum TasksCommand {
     List(TaskListArgs),
     Create(InputArgs),
     /// Read a task, its current ownership, and recent evidence.
-    Show(operator::RecordArgs),
+    Show(operator::TaskArgs),
     /// Page through complete task and workflow evidence by record kind.
     History(operator::HistoryArgs),
     /// Edit an unowned task using its expected revision. Optional JSON kind (code/general) changes its kind; omission preserves it.
-    Edit(operator::RecordInput),
+    Edit(operator::TaskInput),
 }
 
 #[derive(Args)]
@@ -703,7 +707,7 @@ struct ClaimArgs {
     /// Claim the next eligible task.
     #[arg(long, conflicts_with = "task", required_unless_present = "task")]
     next: bool,
-    /// Claim this task ID.
+    /// Claim this task ID, or a unique prefix of at least 8 characters.
     #[arg(long, conflicts_with = "next", required_unless_present = "next")]
     task: Option<String>,
     /// Required current task revision when --task is used.
@@ -1634,15 +1638,18 @@ async fn reviews_command(
         ReviewsCommand::Decide(args) => {
             let mut body = read_json(&args.input).map_err(Failure::invalid)?;
             reject_fields(&body, &["generation", "submission_id"]).map_err(Failure::invalid)?;
+            let activity =
+                resolve_id(cli, context, IdKind::Activity, &args.authority.activity).await?;
+            let submission = resolve_id(cli, context, IdKind::Submission, &args.submission).await?;
             insert_fields(
                 &mut body,
                 [
                     ("generation", json!(args.authority.generation)),
-                    ("submission_id", json!(args.submission)),
+                    ("submission_id", json!(submission)),
                 ],
             )
             .map_err(Failure::invalid)?;
-            activity_mutation(cli, context, &args.authority.activity, "review", body).await
+            activity_mutation(cli, context, &activity, "review", body).await
         }
     }
 }
@@ -2251,11 +2258,12 @@ async fn workflow_list(
     args: &WorkflowListArgs,
     activity_kind: &str,
 ) -> std::result::Result<Value, Failure> {
-    validate_segment("task", &args.task).map_err(Failure::invalid)?;
+    let task = resolve_id(cli, context, IdKind::Task, &args.task).await?;
+    validate_segment("task", &task).map_err(Failure::invalid)?;
     let (_, _, session) = load_required_state(cli, context)?;
     let path = format!(
-        "/api/v1/projects/{}/tasks/{}/workflow",
-        context.binding.project_id, args.task
+        "/api/v1/projects/{}/tasks/{task}/workflow",
+        context.binding.project_id
     );
     let mut body = finish(context.client.get(&path, Some(&session.session)).await)?;
     if let Some(activities) = body
@@ -2281,7 +2289,8 @@ async fn activity_status(
     context: &ContextData,
     activity: &str,
 ) -> std::result::Result<Value, Failure> {
-    validate_segment("activity", activity).map_err(Failure::invalid)?;
+    let activity = resolve_id(cli, context, IdKind::Activity, activity).await?;
+    validate_segment("activity", &activity).map_err(Failure::invalid)?;
     let (_, _, session) = load_required_state(cli, context)?;
     let path = format!(
         "/api/v1/projects/{}/workflow-activities/{activity}",
@@ -2295,11 +2304,13 @@ async fn activity_claim(
     context: &ContextData,
     args: &ActivityClaimArgs,
 ) -> std::result::Result<Value, Failure> {
-    validate_segment("activity", &args.activity).map_err(Failure::invalid)?;
-    validate_segment("submission", &args.submission).map_err(Failure::invalid)?;
+    let activity = resolve_id(cli, context, IdKind::Activity, &args.activity).await?;
+    let submission = resolve_id(cli, context, IdKind::Submission, &args.submission).await?;
+    validate_segment("activity", &activity).map_err(Failure::invalid)?;
+    validate_segment("submission", &submission).map_err(Failure::invalid)?;
     let (_session_lock, session_path, mut state) = load_required_state(cli, context)?;
     acknowledge_current_orientation(context, &session_path, &mut state).await?;
-    let path = activity_operation_path(context, &args.activity, "claim")?;
+    let path = activity_operation_path(context, &activity, "claim")?;
     if let Some(pending) = &state.pending {
         if pending.path != path {
             return Err(Failure::local(
@@ -2313,8 +2324,8 @@ async fn activity_claim(
         verify_candidate_before_claim(
             context,
             &state.session,
-            &args.activity,
-            &args.submission,
+            &activity,
+            &submission,
             args.candidate_checkout.as_deref(),
         )
         .await?;
@@ -2325,7 +2336,7 @@ async fn activity_claim(
         &mut state,
         HttpMethod::Post,
         &path,
-        activity_claim_body(args),
+        activity_claim_body(args, &submission),
         true,
     )
     .await?;
@@ -2334,9 +2345,9 @@ async fn activity_claim(
 
 /// The workflow-activity claim body, carrying `review_independence` only
 /// when asserted so older services keep accepting it.
-fn activity_claim_body(args: &ActivityClaimArgs) -> Value {
+fn activity_claim_body(args: &ActivityClaimArgs, submission: &str) -> Value {
     let mut body = json!({
-        "expected_submission_id": args.submission,
+        "expected_submission_id": submission,
         "expected_project_policy_revision": args.project_policy_revision,
         "expected_workflow_policy_revision": args.workflow_policy_revision
     });
@@ -3901,6 +3912,10 @@ async fn claim(
     if args.task.is_some() && args.revision.is_none() {
         return Err(Failure::invalid("--revision is required with --task"));
     }
+    let task = match &args.task {
+        Some(given) => Some(resolve_id(cli, context, IdKind::Task, given).await?),
+        None => None,
+    };
     let (_session_lock, session_path, mut state) = load_required_state(cli, context)?;
     let orientation = acknowledge_current_orientation(context, &session_path, &mut state).await?;
 
@@ -3914,8 +3929,8 @@ async fn claim(
         "instruction_version".into(),
         Value::String(orientation.instruction_version),
     );
-    if let Some(task) = &args.task {
-        body.insert("task_id".into(), Value::String(task.clone()));
+    if let Some(task) = task {
+        body.insert("task_id".into(), Value::String(task));
         body.insert(
             "expected_task_revision".into(),
             Value::Number(args.revision.expect("validated above").into()),
@@ -4307,6 +4322,105 @@ fn finish(
     response: std::result::Result<ApiResponse, ClientError>,
 ) -> std::result::Result<Value, Failure> {
     require_success(response.map_err(client_failure)?)
+}
+
+/// The record kinds the service's `id-lookup` endpoint can resolve.
+#[derive(Copy, Clone)]
+enum IdKind {
+    Task,
+    Activity,
+    Submission,
+}
+
+impl IdKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Task => "task",
+            Self::Activity => "activity",
+            Self::Submission => "submission",
+        }
+    }
+}
+
+/// Candidates listed in an `ambiguous_id` failure; the service sends at most this many.
+const ID_LOOKUP_LIMIT: usize = 10;
+
+/// Turn the id a user typed into the full id a request carries. A full UUID
+/// passes through with no request, so it still works against a service without
+/// `id-lookup`. Anything else is a prefix: the service resolves it, and exactly
+/// one match is used. This runs before a mutation is journaled, so a retry
+/// replays the full id and never looks it up again.
+async fn resolve_id(
+    cli: &Cli,
+    context: &ContextData,
+    kind: IdKind,
+    given: &str,
+) -> std::result::Result<String, Failure> {
+    if given.len() == 36 && Uuid::parse_str(given).is_ok() {
+        return Ok(given.to_owned());
+    }
+    let path = format!("/api/v1/projects/{}/id-lookup", context.binding.project_id);
+    let query = [
+        ("kind", kind.as_str().to_owned()),
+        ("prefix", given.to_ascii_lowercase()),
+    ];
+    let body = {
+        let optional = optional_state(cli, context)?;
+        let session = optional.as_ref().map(|(_, _, state)| &state.session);
+        finish(context.client.get_query(&path, &query, session).await)?
+    };
+    single_match(kind, given, &body)
+}
+
+/// Pick the one record an `id-lookup` answer names, or explain why none is chosen.
+fn single_match(kind: IdKind, given: &str, body: &Value) -> std::result::Result<String, Failure> {
+    let matches = body
+        .pointer("/data/matches")
+        .and_then(Value::as_array)
+        .ok_or_else(|| Failure::temporary("the id lookup response omitted its matches"))?;
+    let kind = kind.as_str();
+    match matches.as_slice() {
+        [] => Err(Failure::local(
+            2,
+            "record_not_found",
+            format!("no {kind} id starts with {given}"),
+            false,
+        )),
+        [one] => one
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .ok_or_else(|| Failure::temporary("the id lookup response omitted a match id")),
+        several => {
+            let truncated = body
+                .pointer("/data/truncated")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let mut message = format!("{given} matches more than one {kind}; use more characters:");
+            for candidate in several.iter().take(ID_LOOKUP_LIMIT) {
+                message.push_str(&format!(
+                    "\n  {}  {}",
+                    field(candidate, "id"),
+                    field(candidate, "title")
+                ));
+            }
+            if truncated {
+                message.push_str(&format!(
+                    "\n  (only the first {ID_LOOKUP_LIMIT} are listed; more match)"
+                ));
+            }
+            Err(Failure {
+                exit: 2,
+                output: json!({"error":{
+                    "code":"ambiguous_id",
+                    "message":message,
+                    "details":{"candidates":several,"truncated":truncated},
+                    "next_actions":[],
+                    "retryable":false
+                }}),
+            })
+        }
+    }
 }
 
 fn exit_for_status(status: u16) -> u8 {

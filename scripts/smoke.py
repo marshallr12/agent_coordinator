@@ -190,6 +190,20 @@ def run():
             exercise_mcp_adoption(temporary, api, project, credentials[owner]["token"], CLI, owner, attempt)
             cli(owner, "release", *own_args, body={"summary": "Paused safely with a handoff."})
             assert api(f"/api/v1/projects/{project}/tasks/{task['id']}")["work_status"] == "ready"
+
+            # An 8-character prefix addresses a task in a read and in a journaled mutation.
+            prefixed = cli(0, "tasks", "create", body={"title": "Prefix-addressed task",
+                "description": "Read and archived by its 8-character id prefix.",
+                "acceptance_criteria": ["Addressed by prefix"]})["data"]
+            short = prefixed["id"][:8]
+            shown = cli(0, "tasks", "show", short)["data"]
+            assert shown["id"] == prefixed["id"], "A positional prefix did not read its task."
+            assert cli(0, "tasks", "show", "--id", prefixed["id"])["data"]["id"] == shown["id"]
+            assert cli(0, "tasks", "show", "00000000", expected=2)["error"]["code"] == "record_not_found"
+            cli(0, "archive", "--task", short, "--expected-revision", str(shown["revision"]),
+                "--reason", "Smoke test of a prefix-addressed mutation.")
+            archived = api(f"/api/v1/projects/{project}/tasks/{prefixed['id']}")
+            assert archived["archived_at"], "A prefix-addressed archive did not reach the full task id."
             exercise_session_idle(temporary / "test.sqlite3", options, cli, 1 - owner, session_ids[1 - owner])
 
             exercise_jobs(temporary, api, cli, project, owner)

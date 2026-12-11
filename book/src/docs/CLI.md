@@ -1531,9 +1531,10 @@ browser or the host-local service command. Native commands retain service role
 checks and the same exact-request mutation journal as claims.
 
 ```sh
+agent-coordinator tasks show TASK_ID
 agent-coordinator tasks show --id TASK_ID
-agent-coordinator tasks edit --id TASK_ID --input revised-task.json
-agent-coordinator tasks history --id TASK_ID --kind attempts --limit 50
+agent-coordinator tasks edit TASK_ID --input revised-task.json
+agent-coordinator tasks history TASK_ID --kind attempts --limit 50
 agent-coordinator task-definition-grants list
 agent-coordinator task-definition-grants create --input grant.json
 agent-coordinator task-definition-grants revoke --id GRANT_ID --input revoke.json
@@ -1545,6 +1546,27 @@ agent-coordinator objectives create --input objective.json
 agent-coordinator objectives show --id OBJECTIVE_ID
 agent-coordinator objectives children --id OBJECTIVE_ID --input membership.json
 ```
+
+### Short ids
+
+`tasks show`, `tasks history` and `tasks edit` take the task as a positional ID
+or as `--id`; giving both is a usage error. Wherever a command takes a task,
+activity or submission ID, you may give a unique prefix of at least 8 characters
+of it instead of the full UUID: `tasks show e6685dbf`. That covers `--task`,
+`--submission` and `--replacement` of `claim`, `revise`, `unblock`, `cancel`,
+`archive`, `restore`, `delete` and `human-delivery`, `--task`, `--activity` and
+`--submission` of `reviews` and `integrations` `list`, `status` and `claim`, and
+`reviews decide`. Other commands still need the full ID.
+
+The client asks the service (`GET .../id-lookup`, see the
+[API contract](api-contract.md)) and finds archived tasks, workflow activities and
+submissions as well as ordinary tasks. A full UUID is used as given and sends no
+lookup. One match is used. No match fails with `record_not_found`. Several
+matches fail with `ambiguous_id`, listing up to 10 candidates by ID and title and
+saying when more matched; give more characters. A prefix under 8 characters or
+with characters other than hexadecimal digits and `-` is refused with 400. The
+lookup runs before a mutation is journaled, so the journal holds the full ID and
+`retry` replays it without another lookup.
 
 ### Copy task commands from the dashboard
 

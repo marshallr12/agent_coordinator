@@ -16,6 +16,41 @@ pub(crate) struct RecordInput {
     pub(crate) input: PathBuf,
 }
 
+/// A task named by a positional ID or `--id`: a full UUID or a unique prefix of
+/// at least 8 characters. Giving both is a usage error.
+#[derive(Args)]
+pub(crate) struct TaskArgs {
+    /// Task ID, or a unique prefix of at least 8 characters.
+    #[arg(
+        value_name = "ID",
+        conflicts_with = "id",
+        required_unless_present = "id"
+    )]
+    positional: Option<String>,
+    /// Task ID, or a unique prefix of at least 8 characters (same as the positional ID).
+    #[arg(long, required_unless_present = "positional")]
+    id: Option<String>,
+}
+
+impl TaskArgs {
+    fn given(&self) -> &str {
+        self.positional
+            .as_deref()
+            .or(self.id.as_deref())
+            .unwrap_or_default()
+    }
+}
+
+/// `TaskArgs` plus the JSON request that carries the task's expected revision.
+#[derive(Args)]
+pub(crate) struct TaskInput {
+    #[command(flatten)]
+    task: TaskArgs,
+    /// Complete JSON request with its expected revision, or - for stdin.
+    #[arg(long)]
+    input: PathBuf,
+}
+
 #[derive(Subcommand)]
 pub(crate) enum PolicyCommand {
     /// Read the current project rules and permission settings in full.
@@ -64,12 +99,13 @@ pub(crate) async fn get(
 pub(crate) async fn task_show(
     cli: &Cli,
     context: &ContextData,
-    args: &RecordArgs,
+    args: &TaskArgs,
 ) -> std::result::Result<Value, Failure> {
+    let id = resolve_id(cli, context, IdKind::Task, args.given()).await?;
     get(
         cli,
         context,
-        &task_path(context, &args.id, "").map_err(Failure::invalid)?,
+        &task_path(context, &id, "").map_err(Failure::invalid)?,
         &[],
     )
     .await
@@ -78,12 +114,13 @@ pub(crate) async fn task_show(
 pub(crate) async fn task_write(
     cli: &Cli,
     context: &ContextData,
-    args: &RecordInput,
+    args: &TaskInput,
     action: &str,
     method: HttpMethod,
 ) -> std::result::Result<Value, Failure> {
-    let path = task_path(context, &args.id, action).map_err(Failure::invalid)?;
     let body = read_json(&args.input).map_err(Failure::invalid)?;
+    let id = resolve_id(cli, context, IdKind::Task, args.task.given()).await?;
+    let path = task_path(context, &id, action).map_err(Failure::invalid)?;
     mutate_method(cli, context, method, &path, body, true).await
 }
 
@@ -167,8 +204,8 @@ pub(crate) struct ObjectiveShowArgs {
 
 #[derive(Args)]
 pub(crate) struct HistoryArgs {
-    #[arg(long)]
-    id: String,
+    #[command(flatten)]
+    task: TaskArgs,
     #[arg(long, value_parser = ["attempts", "checkpoints", "checkouts", "jobs", "job_observations", "resources", "artifacts", "submissions", "reviews", "integrations", "task_revisions", "events"])]
     kind: String,
     #[command(flatten)]
@@ -182,10 +219,11 @@ pub(crate) async fn history(
 ) -> std::result::Result<Value, Failure> {
     let mut query = list_query(&args.page);
     query.push(("kind", args.kind.clone()));
+    let id = resolve_id(cli, context, IdKind::Task, args.task.given()).await?;
     get(
         cli,
         context,
-        &task_path(context, &args.id, "history").map_err(Failure::invalid)?,
+        &task_path(context, &id, "history").map_err(Failure::invalid)?,
         &query,
     )
     .await

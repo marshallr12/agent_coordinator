@@ -253,6 +253,17 @@ relevant lessons, candidate tasks, and next actions. Required rules may require
 pagination; `instructions_complete: false` prevents new work until acknowledged.
 Workflow subjects include service-known precondition blockers and hints for
 candidate merge preflight and reopen or agent revise.
+`GET /api/v1/projects/{project_id}/id-lookup?kind=task|activity|submission&prefix=...`
+resolves an id prefix for any authenticated reader. The prefix is 8 to 36 characters
+of `[0-9a-f-]`; anything else, and any other `kind`, is `400 invalid_request`, and an
+unknown project is `404`. It is a primary-key range scan over that project's
+tasks (archived included, never a deleted task), workflow activities (named and
+stated by their activity task) or submissions (titled by their subject task; `state`
+is `current` or `superseded`); another project's record is never returned. The
+reply is `data.matches`, at most 10 `{id,title,state,archived}` in id order, and
+`data.truncated`, true when more than 10 matched. The CLI uses it so one match is
+used, none is `record_not_found` and several are `ambiguous_id`; a full UUID is never
+looked up.
 `POST /api/v1/sessions/{id}/instruction-acknowledgments` records the project,
 policy/instruction revisions, and required section IDs the client has received
 and read. Claims require the current complete acknowledgment. This establishes

@@ -3,7 +3,7 @@
 //! service mutation and uses the shared durable mutation journal, so an interrupted
 //! call is retried with the same idempotency key.
 
-use crate::{ContextData, Failure, mutate, mutate_method, validate_segment};
+use crate::{ContextData, Failure, IdKind, mutate, mutate_method, resolve_id, validate_segment};
 use clap::Args;
 use coordinator_client::HttpMethod;
 use serde_json::{Value, json};
@@ -11,9 +11,10 @@ use serde_json::{Value, json};
 /// Revise (reopen) a task's current submission with a reason code and evidence.
 #[derive(Args)]
 pub(crate) struct ReviseArgs {
+    /// Task ID, or a unique prefix of at least 8 characters.
     #[arg(long)]
     task: String,
-    /// The exact current submission id.
+    /// The current submission ID, or a unique prefix of at least 8 characters.
     #[arg(long)]
     submission: String,
     /// conflict, check_failed, candidate_missing, requirements_changed or author_withdraw.
@@ -30,6 +31,7 @@ pub(crate) struct ReviseArgs {
 /// Act on a task at an exact revision with a recorded rationale.
 #[derive(Args)]
 pub(crate) struct LifecycleArgs {
+    /// Task ID, or a unique prefix of at least 8 characters.
     #[arg(long)]
     task: String,
     /// The task revision this action applies to.
@@ -44,7 +46,7 @@ pub(crate) struct LifecycleArgs {
 pub(crate) struct CancelArgs {
     #[command(flatten)]
     lifecycle: LifecycleArgs,
-    /// Task that replaces the canceled one (e.g. a wrong-kind task).
+    /// Task that replaces the canceled one (e.g. a wrong-kind task); an ID or unique prefix.
     #[arg(long)]
     replacement: Option<String>,
 }
@@ -65,8 +67,10 @@ pub(crate) async fn revise(
     context: &ContextData,
     args: &ReviseArgs,
 ) -> Result<Value, Failure> {
-    let path = task_path(context, &args.task, "workflow/reopen")?;
-    let body = json!({"submission_id":args.submission,"reason":args.reason,
+    let task = resolve_id(cli, context, IdKind::Task, &args.task).await?;
+    let submission = resolve_id(cli, context, IdKind::Submission, &args.submission).await?;
+    let path = task_path(context, &task, "workflow/reopen")?;
+    let body = json!({"submission_id":submission,"reason":args.reason,
         "reason_code":args.reason_code,"evidence":args.evidence});
     mutate(cli, context, &path, body, true).await
 }
@@ -77,7 +81,8 @@ pub(crate) async fn unblock(
     context: &ContextData,
     args: &LifecycleArgs,
 ) -> Result<Value, Failure> {
-    let path = task_path(context, &args.task, "unblock")?;
+    let task = resolve_id(cli, context, IdKind::Task, &args.task).await?;
+    let path = task_path(context, &task, "unblock")?;
     let body = json!({"expected_revision":args.expected_revision,"reason":args.reason});
     mutate(cli, context, &path, body, true).await
 }
@@ -88,10 +93,12 @@ pub(crate) async fn cancel(
     context: &ContextData,
     args: &CancelArgs,
 ) -> Result<Value, Failure> {
-    let path = task_path(context, &args.lifecycle.task, "cancel")?;
+    let task = resolve_id(cli, context, IdKind::Task, &args.lifecycle.task).await?;
+    let path = task_path(context, &task, "cancel")?;
     let mut body = lifecycle_body(&args.lifecycle);
     if let Some(replacement) = &args.replacement {
-        validate_segment("replacement", replacement).map_err(Failure::invalid)?;
+        let replacement = resolve_id(cli, context, IdKind::Task, replacement).await?;
+        validate_segment("replacement", &replacement).map_err(Failure::invalid)?;
         body["replacement_task_id"] = json!(replacement);
     }
     mutate(cli, context, &path, body, true).await
@@ -103,7 +110,8 @@ pub(crate) async fn human_delivery(
     context: &ContextData,
     args: &HumanDeliveryArgs,
 ) -> Result<Value, Failure> {
-    let path = task_path(context, &args.lifecycle.task, "human-delivery")?;
+    let task = resolve_id(cli, context, IdKind::Task, &args.lifecycle.task).await?;
+    let path = task_path(context, &task, "human-delivery")?;
     let mut body = lifecycle_body(&args.lifecycle);
     body["human_delivered"] = json!(!args.clear);
     mutate(cli, context, &path, body, true).await
@@ -115,7 +123,8 @@ pub(crate) async fn archive(
     context: &ContextData,
     args: &LifecycleArgs,
 ) -> Result<Value, Failure> {
-    let path = task_path(context, &args.task, "archive")?;
+    let task = resolve_id(cli, context, IdKind::Task, &args.task).await?;
+    let path = task_path(context, &task, "archive")?;
     mutate(cli, context, &path, lifecycle_body(args), true).await
 }
 
@@ -125,7 +134,8 @@ pub(crate) async fn restore(
     context: &ContextData,
     args: &LifecycleArgs,
 ) -> Result<Value, Failure> {
-    let path = task_path(context, &args.task, "restore")?;
+    let task = resolve_id(cli, context, IdKind::Task, &args.task).await?;
+    let path = task_path(context, &task, "restore")?;
     mutate(cli, context, &path, lifecycle_body(args), true).await
 }
 
@@ -135,7 +145,8 @@ pub(crate) async fn delete(
     context: &ContextData,
     args: &LifecycleArgs,
 ) -> Result<Value, Failure> {
-    let path = task_path(context, &args.task, "")?;
+    let task = resolve_id(cli, context, IdKind::Task, &args.task).await?;
+    let path = task_path(context, &task, "")?;
     mutate_method(
         cli,
         context,
@@ -296,6 +307,25 @@ mod tests {
     }
 
     #[test]
+    fn task_commands_take_a_positional_id_or_id_but_not_both() {
+        for command in [
+            &["tasks", "show"][..],
+            &["tasks", "history", "--kind", "events"][..],
+            &["tasks", "edit", "--input", "-"][..],
+        ] {
+            let with = |extra: &[&str]| {
+                let mut args = command.to_vec();
+                args.extend_from_slice(extra);
+                parses(&args)
+            };
+            assert!(with(&["e6685dbf"]), "{command:?}");
+            assert!(with(&["--id", "e6685dbf"]), "{command:?}");
+            assert!(!with(&["e6685dbf", "--id", "e6685dbf"]), "{command:?}");
+            assert!(!with(&[]), "{command:?}");
+        }
+    }
+
+    #[test]
     fn help_names_the_origin_rule() {
         use clap::CommandFactory;
         for action in ["cancel", "archive", "restore", "delete"] {
@@ -382,13 +412,68 @@ mod tests {
             flaky: Arc<AtomicBool>,
         }
 
-        /// The service's answer for a task id of the form `{origin}-{case}`.
+        const ORIGINS: [&str; 3] = ["agent", "service", "human"];
+        const CASES: [&str; 8] = [
+            "ok", "stale", "attempt", "workflow", "archived", "invalid", "history", "author",
+        ];
+
+        /// The UUID of the fixture's task with this origin and case: two leading
+        /// digits pick the origin and the case, so the service can answer by id.
+        fn task_id(origin: &str, case: &str) -> String {
+            let origin = ORIGINS.iter().position(|o| *o == origin).unwrap() + 1;
+            let case = CASES.iter().position(|c| *c == case).unwrap();
+            format!("{origin}{case}000000-0000-4000-8000-000000000000")
+        }
+
+        fn candidate(id: &str, title: &str) -> Value {
+            json!({"id":id,"title":title,"state":"open","archived":false})
+        }
+
+        /// The service's `id-lookup` answer: `aaaaaaaa` names one task, `bbbbbbbb`
+        /// two, `cccccccc` ten of more, and anything else none.
+        fn lookup(query: &str) -> (u16, Value) {
+            let prefix = query.split("prefix=").nth(1).unwrap_or_default();
+            if prefix.len() < 8 {
+                return (
+                    400,
+                    json!({"error":{"code":"invalid_request","message":"prefix is too short"}}),
+                );
+            }
+            let (matches, truncated) = match &prefix[..8] {
+                "aaaaaaaa" => (vec![candidate(&task_id("agent", "ok"), "Only")], false),
+                "bbbbbbbb" => (
+                    vec![
+                        candidate("bbbbbbbb-0000-4000-8000-000000000001", "First"),
+                        candidate("bbbbbbbb-0000-4000-8000-000000000002", "Second"),
+                    ],
+                    false,
+                ),
+                "cccccccc" => (
+                    (0..10)
+                        .map(|n| candidate(&format!("cccccccc-0000-4000-8000-{n:012}"), "Many"))
+                        .collect(),
+                    true,
+                ),
+                _ => (Vec::new(), false),
+            };
+            (
+                200,
+                json!({"data":{"kind":"task","prefix":prefix,"matches":matches,"truncated":truncated}}),
+            )
+        }
+
+        /// The service's answer for a task id built by `task_id`.
         fn answer(method: &str, path: &str) -> (u16, Value) {
+            if let Some((_, query)) = path.split_once("/id-lookup?") {
+                return lookup(query);
+            }
             let id = path
                 .rsplit('/')
                 .find(|segment| segment.contains('-'))
                 .unwrap_or_default();
-            let (origin, case) = id.split_once('-').unwrap_or_default();
+            let digit = |at: usize| id.as_bytes().get(at).map_or(0, |d| usize::from(d - b'0'));
+            let origin = ORIGINS[digit(0) - 1];
+            let case = CASES[digit(1)];
             let action = match method {
                 "DELETE" => "delete",
                 _ => path.rsplit('/').next().unwrap_or_default(),
@@ -461,14 +546,15 @@ mod tests {
                 key: header("idempotency-key"),
                 body: serde_json::from_slice(&body).unwrap_or(Value::Null),
             });
-            let (status, value) = if flaky.swap(false, Ordering::SeqCst) {
-                (
-                    503,
-                    json!({"error":{"code":"unavailable","message":"later"}}),
-                )
-            } else {
-                answer(method, path)
-            };
+            let (status, value) =
+                if !path.contains("/id-lookup?") && flaky.swap(false, Ordering::SeqCst) {
+                    (
+                        503,
+                        json!({"error":{"code":"unavailable","message":"later"}}),
+                    )
+                } else {
+                    answer(method, path)
+                };
             let mut value = value;
             value["request_id"] = json!("request");
             value["server_time"] = json!("2026-01-01T00:00:00.000Z");
@@ -583,7 +669,7 @@ mod tests {
             let (f, context) = fixture();
             for action in ["cancel", "archive", "restore", "delete"] {
                 for origin in ["agent", "service"] {
-                    let task = format!("{origin}-ok");
+                    let task = task_id(origin, "ok");
                     let value = f.act(&context, action, &task).await.unwrap();
                     assert_eq!(value["data"]["id"], task);
                     let seen = f.seen.lock().unwrap().last().cloned().unwrap();
@@ -610,7 +696,10 @@ mod tests {
         async fn a_human_task_is_a_human_gate_for_every_action() {
             let (f, context) = fixture();
             for action in ["cancel", "archive", "restore", "delete"] {
-                let failure = f.act(&context, action, "human-ok").await.unwrap_err();
+                let failure = f
+                    .act(&context, action, &task_id("human", "ok"))
+                    .await
+                    .unwrap_err();
                 assert_eq!(failure.exit, 4, "{action}");
                 let error = &failure.output["error"];
                 assert_eq!(error["details"]["required_actor"], "human");
@@ -633,7 +722,7 @@ mod tests {
                 for origin in ["agent", "service"] {
                     for action in ["cancel", "archive", "restore", "delete"] {
                         let failure = f
-                            .act(&context, action, &format!("{origin}-{case}"))
+                            .act(&context, action, &task_id(origin, case))
                             .await
                             .unwrap_err();
                         assert_eq!(failure.exit, 5, "{action} {origin} {case}");
@@ -650,11 +739,14 @@ mod tests {
             for action in ["archive", "restore", "delete"] {
                 f.seen.lock().unwrap().clear();
                 f.flaky.store(true, Ordering::SeqCst);
-                let failure = f.act(&context, action, "agent-ok").await.unwrap_err();
+                let failure = f
+                    .act(&context, action, &task_id("agent", "ok"))
+                    .await
+                    .unwrap_err();
                 assert_eq!(failure.exit, 7, "{action}");
                 let cli = f.cli(&["retry"]);
                 let value = retry(&cli, &context).await.unwrap();
-                assert_eq!(value["data"]["id"], "agent-ok");
+                assert_eq!(value["data"]["id"], task_id("agent", "ok"));
                 let seen = f.seen.lock().unwrap().clone();
                 assert_eq!(seen.len(), 2, "{action}");
                 assert_eq!(seen[0].key, seen[1].key);
@@ -663,6 +755,160 @@ mod tests {
                 assert_eq!(seen[0].body, seen[1].body);
                 assert_eq!(seen[1].method == "DELETE", action == "delete");
             }
+        }
+
+        impl Fixture {
+            fn lookups(&self) -> usize {
+                self.seen
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|seen| seen.path.contains("/id-lookup?"))
+                    .count()
+            }
+
+            async fn resolve(&self, context: &ContextData, given: &str) -> Result<String, Failure> {
+                let cli = self.cli(&["compatibility"]);
+                crate::resolve_id(&cli, context, crate::IdKind::Task, given).await
+            }
+
+            async fn show(&self, context: &ContextData, extra: &[&str]) -> Value {
+                let mut args = vec!["tasks", "show"];
+                args.extend_from_slice(extra);
+                let cli = self.cli(&args);
+                let crate::Command::Tasks {
+                    command: crate::TasksCommand::Show(args),
+                } = &cli.command
+                else {
+                    unreachable!()
+                };
+                crate::operator::task_show(&cli, context, args)
+                    .await
+                    .unwrap()
+            }
+        }
+
+        #[tokio::test]
+        async fn a_full_uuid_sends_no_lookup_and_a_prefix_resolves_to_it() {
+            let (f, context) = fixture();
+            let full = task_id("agent", "ok");
+            assert_eq!(f.resolve(&context, &full).await.unwrap(), full);
+            assert_eq!(
+                f.seen.lock().unwrap().len(),
+                0,
+                "a full id needs no request"
+            );
+            assert_eq!(f.resolve(&context, "aaaaaaaa").await.unwrap(), full);
+            assert_eq!(f.resolve(&context, "AAAAAAAA").await.unwrap(), full);
+            assert_eq!(f.lookups(), 2);
+            let seen = f.seen.lock().unwrap().first().cloned().unwrap();
+            assert_eq!(seen.method, "GET");
+            assert_eq!(
+                seen.path,
+                "/api/v1/projects/project/id-lookup?kind=task&prefix=aaaaaaaa"
+            );
+        }
+
+        #[tokio::test]
+        async fn an_unknown_prefix_is_not_found() {
+            let (f, context) = fixture();
+            let failure = f.resolve(&context, "dddddddd").await.unwrap_err();
+            assert_eq!(failure.exit, 2);
+            assert_eq!(failure.output["error"]["code"], "record_not_found");
+        }
+
+        #[tokio::test]
+        async fn an_ambiguous_prefix_lists_each_candidate_and_says_when_truncated() {
+            let (f, context) = fixture();
+            let failure = f.resolve(&context, "bbbbbbbb").await.unwrap_err();
+            let error = &failure.output["error"];
+            assert_eq!(error["code"], "ambiguous_id");
+            let message = error["message"].as_str().unwrap();
+            for needle in [
+                "bbbbbbbb-0000-4000-8000-000000000001",
+                "First",
+                "bbbbbbbb-0000-4000-8000-000000000002",
+                "Second",
+            ] {
+                assert!(message.contains(needle), "{needle}: {message}");
+            }
+            assert!(!message.contains("more match"), "{message}");
+            assert_eq!(error["details"]["candidates"].as_array().unwrap().len(), 2);
+
+            let failure = f.resolve(&context, "cccccccc").await.unwrap_err();
+            let error = &failure.output["error"];
+            assert_eq!(error["code"], "ambiguous_id");
+            let message = error["message"].as_str().unwrap();
+            assert_eq!(message.matches("cccccccc-0000").count(), 10, "{message}");
+            assert!(message.contains("only the first 10"), "{message}");
+            assert_eq!(error["details"]["truncated"], true);
+        }
+
+        #[tokio::test]
+        async fn a_refused_prefix_surfaces_the_services_400() {
+            let (f, context) = fixture();
+            let failure = f.resolve(&context, "abc").await.unwrap_err();
+            assert_eq!(failure.exit, 2);
+            assert_eq!(failure.output["error"]["code"], "invalid_request");
+        }
+
+        #[tokio::test]
+        async fn a_prefix_mutation_journals_the_full_id_and_retry_looks_nothing_up() {
+            let (f, context) = fixture();
+            let full = task_id("agent", "ok");
+            f.flaky.store(true, Ordering::SeqCst);
+            let failure = f.act(&context, "archive", "aaaaaaaa").await.unwrap_err();
+            assert_eq!(failure.exit, 7);
+            assert_eq!(f.lookups(), 1);
+            let cli = f.cli(&["retry"]);
+            let value = retry(&cli, &context).await.unwrap();
+            assert_eq!(value["data"]["id"], full);
+            assert_eq!(f.lookups(), 1, "retry must not look the prefix up again");
+            let seen = f.seen.lock().unwrap().clone();
+            let posts: Vec<_> = seen.iter().filter(|s| s.method == "POST").collect();
+            assert_eq!(posts.len(), 2);
+            for post in posts {
+                assert_eq!(
+                    post.path,
+                    format!("/api/v1/projects/project/tasks/{full}/archive")
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn an_ambiguous_prefix_sends_no_mutation() {
+            let (f, context) = fixture();
+            let failure = f.act(&context, "cancel", "bbbbbbbb").await.unwrap_err();
+            assert_eq!(failure.output["error"]["code"], "ambiguous_id");
+            assert!(f.seen.lock().unwrap().iter().all(|s| s.method == "GET"));
+            let cli = f.cli(&["retry"]);
+            assert!(
+                retry(&cli, &context).await.is_err(),
+                "nothing was journaled"
+            );
+        }
+
+        #[tokio::test]
+        async fn tasks_show_reads_the_same_task_by_positional_prefix_or_id() {
+            let (f, context) = fixture();
+            let full = task_id("agent", "ok");
+            let by_prefix = f.show(&context, &["aaaaaaaa"]).await;
+            let by_flag = f.show(&context, &["--id", &full]).await;
+            let by_full = f.show(&context, &[&full]).await;
+            assert_eq!(by_prefix["data"], by_flag["data"]);
+            assert_eq!(by_full["data"], by_flag["data"]);
+            assert_eq!(f.lookups(), 1);
+            let seen = f.seen.lock().unwrap().clone();
+            let reads: Vec<_> = seen
+                .iter()
+                .filter(|s| !s.path.contains("id-lookup"))
+                .collect();
+            assert_eq!(reads.len(), 3);
+            assert!(
+                reads
+                    .iter()
+                    .all(|s| s.path == format!("/api/v1/projects/project/tasks/{full}"))
+            );
         }
     }
 }
