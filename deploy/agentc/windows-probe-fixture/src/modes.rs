@@ -44,6 +44,7 @@ fn helper_mode(words: &[&str]) -> i32 {
         ["memhog", ceiling_mb] => memhog(ceiling_mb),
         ["memhold", ceiling_mb] => memhold(ceiling_mb),
         ["brood", count] => brood(count),
+        ["spawn-diag"] => checks::spawn::diagnose(),
         ["read-handle", value] => read_handle(value),
         ["scheduler-connect"] => checks::scheduler::helper_status(),
         ["coordinator-connect", pipe] => crate::coordinator::connect_mode(pipe),

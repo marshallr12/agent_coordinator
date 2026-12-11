@@ -11,6 +11,7 @@ pub mod peers;
 pub mod process;
 pub mod registry;
 pub mod scheduler;
+pub mod spawn;
 pub mod token;
 
 use crate::report::Report;
