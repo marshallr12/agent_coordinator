@@ -45,6 +45,9 @@ fn helper_mode(words: &[&str]) -> i32 {
         ["memhold", ceiling_mb] => memhold(ceiling_mb),
         ["brood", count] => brood(count),
         ["spawn-diag"] => checks::spawn::diagnose(),
+        // The same, then alive for `seconds` so a host can read the rows
+        // before the launch's directories are removed.
+        ["spawn-diag", seconds] => checks::spawn::diagnose() + sleeper(seconds),
         ["read-handle", value] => read_handle(value),
         ["scheduler-connect"] => checks::scheduler::helper_status(),
         ["coordinator-connect", pipe] => crate::coordinator::connect_mode(pipe),
