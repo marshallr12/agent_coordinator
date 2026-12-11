@@ -2919,6 +2919,61 @@ natively only: the process bound. The step 7d rows that name this step
 ("Limits set from configured caps" under child cleanup, and "caps and
 quiet hours" under the parent's criterion 6) stay *In part*.
 
+#### A launch's child processes (2026-12-11)
+
+Task `f98aae4e-d9b7-4e35-b0af-7f4e9a7d84ea`, on MiniAir: why a launch of the
+installed runner could start no child process in step 8f's run.
+
+**The cause.** A less-privileged AppContainer whose package has no
+`registryRead` capability is refused every `CreateProcessW`, with error 5
+(`STATUS_ACCESS_DENIED`, `0xC0000022`). The supervisor's stand-in launch
+was given no capability at all; every other launch this document records
+starting children (the prototype's, the containment probe's, a reviewer's
+candidate, `tests/windows_host.rs`) carried `registryRead`. It is not the
+runner's service account, session 0, the job or its limits, the desktop,
+or the access list of the program started: the refusal is the same for the
+owner's account in an interactive session, and it goes away with the one
+capability. No launch of an installed runner had been asked to start a
+child before step 8f (the parity map leaves that to step 8h), so nothing
+regressed.
+
+**The evidence** is native and needs no installed service.
+`tests/windows_child_start.rs` makes real contained launches through the
+interface the loop uses, differing only in their capabilities:
+
+| Launch | `cmd /c exit 3` from the launch's shell | `CreateProcessW` by full path, no shell (the fixture's `spawn-diag`) |
+|---|---|---|
+| No capability | "Access is denied.", the shell reports 5 | The fixture itself and `System32\cmd.exe`: both refused, error 5, status `0xC0000022` |
+| `registryRead` | Started; its exit code 3 came back | Both started and exited 0 |
+| `lpacAppExperience` alone | "Access is denied.", 5 | Not run |
+
+The same `spawn-diag` rows show what the capability changes. Without it
+the launch is refused (error 5) `Session Manager`, `Image File Execution
+Options`, `AppCompatFlags`, the `Safer` policy key, `SideBySide` and
+`Windows NT\CurrentVersion` in the machine hive; with it each opens. Which
+of the keys process creation cannot do without was not narrowed down:
+the capability is one grant, and no narrower one exists for these keys.
+
+**Two rows of step 8f's diagnostic launches were not refused starts.** A
+`cmd` that is given another program *by its full path*, and a `dir` of its
+own work directory, both print "Access is denied." in a launch that has
+`registryRead` too, while a program named without a path starts and the
+fixture starts programs by full path. That is `cmd.exe` in this boundary
+and not process creation; why `cmd` refuses is not known, and nothing here
+depends on it. A harness should not be given `cmd` as its way to list a
+directory or to run a full path.
+
+**The change.** Every launch the supervisor's loop plans now carries
+`registryRead` and nothing else (`supervisor_service.rs`,
+`CHILD_START_CAPABILITY`), as the [launch boundary](#launch-boundary)
+already says a launch does. What it costs: such a launch can read the
+registry keys whose lists name the capability, most of the machine hive
+and of its runner account's own hive, where before the package was
+refused them. Credentials are kept out of the registry for that reason,
+and the other role's account hive stays refused by the account. The role
+round's launches still carry no capability, on purpose: their rows are
+about the package alone.
+
 ## Local broker contracts
 
 Named pipes are local-only, reject remote clients, and have an explicit DACL.
