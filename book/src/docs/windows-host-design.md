@@ -2895,7 +2895,10 @@ What the run does not show, and what it found:
   step's limits; its cause is not known. The bound itself is set from
   the same request as the two memory bounds, and the native test shows
   it stopped and reported. This is a fourth clause that cannot be shown
-  as written and is put to the owner. It also matters to step 8d: a
+  as written. The owner decided on 2026-12-10 (decision `4ed04885`) to
+  amend it for this step, the process bound being shown natively only,
+  and to give the refusal a task of its own
+  (`f98aae4e-d9b7-4e35-b0af-7f4e9a7d84ea`). It also matters to step 8d: a
   provider harness that starts helper processes would fail the same way.
 - **Processor time under the cap.** The capped loop was charged twice the
   processor time of the uncapped one for the same count (in the second
