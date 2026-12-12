@@ -10,10 +10,12 @@ and changes nothing. `update` installs a new release and goes back to the old on
 new one does not come up, `rollback` returns to the kept previous release,
 and `uninstall` removes the host.
 
-**What this is not.** No provider harness runs on Windows yet: the installed
-supervisor service claims nothing unless the acceptance stand-in or a
-coordinator is enabled, and a coordinator's launches run only the fixture
-command `install` was given. An installed host is not an admitted host; see
+**What this is not.** No provider harness has run on an installed Windows
+host: the installed supervisor service claims nothing unless the acceptance
+stand-in or a coordinator is enabled, and a coordinator's launches run only
+the fixture command `install` was given unless the owner turns the harness
+driver on by hand (`[windows_supervisor.harness]`, which `install` never
+writes; see [step 8d](windows-host-design.md#step-8d-the-provider-harness-driver-2026-12-12)). An installed host is not an admitted host; see
 [what is not supported](#what-is-not-supported). Besides its tests, the
 installer passed one owner-attended acceptance run on MiniAir, with the
 stand-in as the workload, recorded as
@@ -220,6 +222,7 @@ have full control of all of them.
 | `...\runner-reviewer`, `...\runner-reviewer\probe-launches` | The reviewer runner: modify | Its launch journal, `service.log`, probe launch directories |
 | `...\runner-implementer\provider` | The implementer runner: read and execute | `claude-token`, the implementer's provider token (the implementer runner: read only). Only with an implementer provider token |
 | `...\runner-reviewer\provider` | The reviewer runner: read and execute | `claude-token`, the reviewer's provider token (the reviewer runner: read only). Only with a reviewer provider token |
+| `C:\agentc-launches` | Both runners: modify. Every less-privileged package: read the attributes of this directory alone, which Git in a launch needs | The provider harness's launch directories. Outside the state tree, at the root of its drive, named `<prefix>-launches`. Only with a provider token. A host with another prefix or state drive must name it as `launch_root` in `[windows_supervisor.harness]` |
 | `...\supervisor` | The supervisor: modify | Launch records, `heartbeat.json`, `service.log`, `unsubmitted.json`, and the coordinator loop's `ledger.jsonl` |
 | `...\supervisor\coordinator` | The supervisor: modify | `credentials.toml`, the implementer's credential (the supervisor: read only), the `binding.toml` the supervisor writes for the CLI, and `state\`, the CLI's session state and mutation journals, which the CLI restricts to the supervisor's account. Only with a coordinator |
 | `...\supervisor\coordinator\reviewer` | The supervisor: modify | `credentials.toml`, the reviewer's credential (the supervisor: read only). A `state\` the CLI makes here is restricted to the supervisor's account, and `uninstall` takes it back as it does the coordinator's. Only with a reviewer credential |
@@ -480,7 +483,11 @@ each, removes `C:\Program Files\agentc` and `C:\ProgramData\agentc`, and
 deletes each service account's profile under `C:\Windows\ServiceProfiles\`.
 On a host installed before step 8b it also stops and deletes that host's
 single runner, `agentc-runner`, right after the supervisor, and deletes its
-account's profile.
+account's profile. It also removes the harness launch root
+(`C:\agentc-launches`) when there is one, and refuses a link, a file or a
+directory someone else owns at that path. Launch directories a runner made
+there that it cannot remove are listed under `left`; no installed host has
+had any yet.
 
 - It refuses, with nothing changed, a root that is a link, one someone
   else owns, or one that holds anything the installer did not make there,
