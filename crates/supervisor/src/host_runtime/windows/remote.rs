@@ -25,6 +25,7 @@
 //! a count ([`Quiet`]), not at every look.
 use super::Planner;
 use super::broker::{Role, checked_digests, credential_digest};
+use super::candidate::CandidateSpec;
 use super::pipe_client::Client;
 use super::process::Command;
 use crate::host_runtime::{
@@ -224,6 +225,18 @@ impl<P: Planner, L: Link> RemoteHost<P, L> {
         Ok(digests)
     }
 
+    /// The candidate the planner names for `launch`, which only a
+    /// reviewer's planner may: an implementer has no candidate context, so
+    /// one named for it is a planning mistake and refuses the launch.
+    fn reviewers_candidate(&self, launch: &Launch) -> Result<Option<CandidateSpec>> {
+        let candidate = self.planner.candidate(launch)?;
+        ensure!(
+            candidate.is_none() || self.planner.role() == Role::Reviewer,
+            "only a reviewer launch has a candidate"
+        );
+        Ok(candidate)
+    }
+
     /// Whether the root of a launch the runner holds has been seen to end.
     fn root_exited(&self, id: &str) -> bool {
         let observed = self.call(json!({ "op": "observe", "launch": id, "wait_ms": 0 }));
@@ -234,9 +247,12 @@ impl<P: Planner, L: Link> RemoteHost<P, L> {
 impl<P: Planner, L: Link> HostRuntime for RemoteHost<P, L> {
     /// Has the runner create the launch's profile, directories and desktop,
     /// and says which package, job owner and executable identify it. The
-    /// run loop's launches are implementers, and the runner journals that
-    /// role and the task, which names the launch's candidate ref at the
-    /// publication broker. A [`Launch`] carries no coordinator attempt or
+    /// planner names the role ([`Planner::role`]): the runner journals it
+    /// and the task, which for an implementer names the launch's candidate
+    /// ref at the publication broker, and refuses a role it does not serve.
+    /// A reviewer's planner may name a candidate, which the runner prepares
+    /// with the launch; one named for any other role refuses the launch
+    /// before the runner is asked. A [`Launch`] carries no coordinator attempt or
     /// generation, so none is sent: the supervisor's own authority record
     /// ([`crate::service::authority`]) holds them. The digests of the
     /// coordinator credentials the planner names for the launch go with it
@@ -251,11 +267,14 @@ impl<P: Planner, L: Link> HostRuntime for RemoteHost<P, L> {
         let digests = self.credential_digests(launch)?;
         let mut request = Self::about("prepare", launch);
         request["spec"] = serde_json::to_value(&spec)?;
-        request["role"] = json!(Role::Implementer);
+        request["role"] = json!(self.planner.role());
         request["task"] = json!(launch.suggestion.task);
         request["coordinator"] = json!(true);
         if !digests.is_empty() {
             request["known_digests"] = json!(digests);
+        }
+        if let Some(candidate) = self.reviewers_candidate(launch)? {
+            request["candidate"] = serde_json::to_value(candidate)?;
         }
         let answer = self.call(request)?;
         let text = |field: &str| answer[field].as_str().map(str::to_owned);
@@ -557,6 +576,67 @@ mod tests {
         }
         assert_eq!(asked[1]["argv"], json!(["fixture.exe", "run"]));
         assert_eq!(asked[1]["launch"], launch.session_id.to_string());
+    }
+
+    /// [`Fixed`]'s plan as the role `0`, each launch with a candidate when
+    /// `1` says so.
+    struct Sided(Role, bool);
+
+    impl Planner for Sided {
+        fn plan(&self, launch: &Launch) -> Result<(LaunchSpec, Command)> {
+            Fixed.plan(launch)
+        }
+
+        fn role(&self) -> Role {
+            self.0
+        }
+
+        fn candidate(&self, launch: &Launch) -> Result<Option<CandidateSpec>> {
+            let (spec, _) = Fixed.plan(launch)?;
+            let candidate = CandidateSpec {
+                launch: spec,
+                source: "s".into(),
+                shell: "sh.exe".into(),
+                shim: "shim.exe".into(),
+                reviewer_temp: "t".into(),
+                path: vec!["bin".into()],
+            };
+            Ok(self.1.then_some(candidate))
+        }
+    }
+
+    /// What a host planning as `planner` asks at `prepare`, or why it
+    /// asked nothing.
+    fn prepared_as(planner: Sided) -> Result<Vec<Value>> {
+        let fake = Fake::default();
+        let mut host = RemoteHost::new(planner, fake.clone());
+        host.prepare(&launch())?;
+        Ok(fake.0.borrow().asked.clone())
+    }
+
+    #[test]
+    fn a_reviewers_planner_sends_its_role_and_its_candidate_as_the_runner_reads_them() {
+        let asked = prepared_as(Sided(Role::Reviewer, true)).unwrap();
+        assert_eq!(asked[0]["role"], "reviewer");
+        assert_eq!(asked[0]["candidate"]["shell"], "sh.exe");
+        // The runner's own request type takes the whole line, candidate included.
+        let read: super::super::runner::Request = serde_json::from_value(asked[0].clone()).unwrap();
+        assert!(format!("{read:?}").contains("reviewer_temp"), "{read:?}");
+        let bare = prepared_as(Sided(Role::Reviewer, false)).unwrap();
+        assert_eq!(bare[0]["role"], "reviewer");
+        assert!(bare[0].get("candidate").is_none(), "{}", bare[0]);
+    }
+
+    #[test]
+    fn a_candidate_named_for_an_implementer_refuses_the_launch_before_the_runner_is_asked() {
+        let refused = prepared_as(Sided(Role::Implementer, true)).unwrap_err();
+        assert!(
+            format!("{refused:#}").contains("only a reviewer"),
+            "{refused:#}"
+        );
+        let plain = prepared_as(Sided(Role::Implementer, false)).unwrap();
+        assert_eq!(plain[0]["role"], "implementer");
+        assert!(plain[0].get("candidate").is_none(), "{}", plain[0]);
     }
 
     /// [`Fixed`]'s plan for a launch that is given `0` as its coordinator

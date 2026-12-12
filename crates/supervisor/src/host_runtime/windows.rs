@@ -107,6 +107,22 @@ pub trait Planner {
     fn coordinator_credentials(&self, _launch: &Launch) -> Result<Vec<String>> {
         Ok(Vec::new())
     }
+
+    /// The side of the review every launch of this planner works on. A
+    /// remote host sends it with each `prepare`, and the runner it speaks
+    /// to refuses a role it does not serve, so a planner is paired with the
+    /// runner of its role. An implementer by default.
+    fn role(&self) -> broker::Role {
+        broker::Role::Implementer
+    }
+
+    /// The candidate of a reviewer `launch`: the second, less-privileged
+    /// boundary its commands run in ([`candidate`]). The runner prepares it
+    /// with the launch. None by default; only a reviewer's planner may
+    /// name one.
+    fn candidate(&self, _launch: &Launch) -> Result<Option<candidate::CandidateSpec>> {
+        Ok(None)
+    }
 }
 
 /// Runs launches on Windows through one [`Launcher`].
