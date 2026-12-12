@@ -147,7 +147,7 @@ fn publish(checkout: &Path) -> Result<PushReceipt> {
 
 /// Sends `request` to the host on the launch's coordinator pipe and reads
 /// its one answer line.
-fn ask(request: &Value) -> Result<Value> {
+pub(super) fn ask(request: &Value) -> Result<Value> {
     let mut pipe = open_pipe(COORDINATOR_VARIABLE)?;
     pipe.write_all(format!("{request}\n").as_bytes())?;
     let mut line = String::new();

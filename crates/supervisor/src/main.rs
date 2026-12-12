@@ -189,6 +189,17 @@ enum Commands {
         #[arg(long)]
         dest: PathBuf,
     },
+    /// On Windows, inside a launch: has the host read the launch's task
+    /// (`task`) or record a checkpoint of its attempt (`checkpoint`).
+    #[cfg(windows)]
+    #[command(hide = true)]
+    WindowsLaunchCall {
+        /// `task` or `checkpoint`.
+        op: String,
+        /// What a checkpoint says.
+        #[arg(long)]
+        summary: Option<String>,
+    },
     /// On Windows, inside an implementer launch: publishes the commit at
     /// the clone's `HEAD` through the launch's publication pipe and has
     /// the host record the submission with the evidence file.
@@ -626,6 +637,11 @@ fn run(cli: Cli) -> Result<ExitCode> {
         std::process::exit(status);
     }
     #[cfg(windows)]
+    if let Some(status) = windows_launch_call(&cli.command) {
+        // Needs no configuration: the runner named the pipe.
+        std::process::exit(status);
+    }
+    #[cfg(windows)]
     if let Some(status) = windows_launch_submit(&cli.command) {
         // Needs no configuration: the runner named both pipes.
         std::process::exit(status as i32);
@@ -690,6 +706,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Commands::WindowsProviderBridge { .. }
         | Commands::WindowsLaunchShell { .. }
         | Commands::WindowsLaunchClone { .. }
+        | Commands::WindowsLaunchCall { .. }
         | Commands::WindowsLaunchSubmit { .. } => {
             unreachable!("dispatched before loading config")
         }
@@ -946,6 +963,31 @@ fn windows_launch_clone(command: &Commands) -> Option<i32> {
         }
         Err(error) => {
             eprintln!("agentc-supervisor: no clone was made: {error:#}");
+            1
+        }
+    })
+}
+
+/// Makes a launch's coordinator call when `command` is that subcommand,
+/// printing the host's answer, and returns its status; `None` for every
+/// other subcommand.
+#[cfg(windows)]
+fn windows_launch_call(command: &Commands) -> Option<i32> {
+    use agentc_supervisor::host_runtime::windows::launch_call::{Call, run};
+    let Commands::WindowsLaunchCall { op, summary } = command else {
+        return None;
+    };
+    // As for the hand-in: the harness's shell hands over its streams in
+    // the C runtime's start-up table only.
+    agentc_supervisor::host_runtime::windows::crt_streams::adopt();
+    let said = Call::named(op, summary.as_deref()).and_then(|call| run(&call));
+    Some(match said {
+        Ok(said) => {
+            println!("{said}");
+            0
+        }
+        Err(error) => {
+            eprintln!("agentc-supervisor: {error:#}");
             1
         }
     })

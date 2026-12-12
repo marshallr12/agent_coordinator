@@ -517,6 +517,12 @@ impl<H: HostRuntime, W: Work, P: Pace> Driver for LoopDriver<H, W, P> {
         Vec::new()
     }
 
+    /// A launch on this host holds no coordinator credential and hands
+    /// its work in through the host, so it reads the Windows contract.
+    fn contract(&self) -> &'static str {
+        crate::run_loop::WINDOWS_IMPLEMENTER_CONTRACT
+    }
+
     /// The host places the prompt, when the launch's harness reads one:
     /// the supervisor cannot write a launch's files itself.
     fn install_prompt(&mut self, launch: &Launch, prompt: &str) -> Result<()> {

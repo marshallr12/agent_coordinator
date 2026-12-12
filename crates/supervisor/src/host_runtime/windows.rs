@@ -61,6 +61,7 @@ pub mod inspection;
 pub mod installer;
 pub mod job;
 pub mod journal;
+pub mod launch_call;
 pub mod launch_calls_pipe;
 pub mod launch_clone;
 pub mod launch_coordinator_pipe;
