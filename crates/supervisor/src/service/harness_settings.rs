@@ -63,7 +63,7 @@ impl HarnessSettings {
         }
         for (name, path) in self.directories() {
             ensure!(
-                path.is_absolute(),
+                absolute(path),
                 "windows_supervisor.harness.{name} must be an absolute path"
             );
         }
@@ -101,6 +101,17 @@ impl HarnessSettings {
         }
         std::env::var("COMPUTERNAME").unwrap_or_else(|_| "windows-host".to_owned())
     }
+}
+
+/// Whether `path` is absolute on a Windows host. The table always names
+/// Windows directories, and a Linux build (which parses the same file and
+/// runs the same tests) does not take `C:\tools` as absolute, so the drive
+/// form is recognized by its text there.
+fn absolute(path: &Path) -> bool {
+    let text = path.to_string_lossy();
+    let drive =
+        matches!(text.as_bytes(), [letter, b':', b'\\' | b'/', ..] if letter.is_ascii_alphabetic());
+    path.is_absolute() || drive
 }
 
 #[cfg(test)]
@@ -151,10 +162,9 @@ mod tests {
         };
         assert_eq!(named.workstation(), "host-7");
         assert!(!HarnessSettings::default().workstation().is_empty());
-        assert!(
-            HarnessSettings::default()
-                .git()
-                .ends_with(r"git\bin\git.exe")
-        );
+        // Compared as text: a Linux build joins with `/`.
+        let git = HarnessSettings::default().git();
+        assert!(git.starts_with(r"C:\Program Files\agentc\tools\git\bin"));
+        assert_eq!(git.file_name().unwrap(), "git.exe");
     }
 }
