@@ -29,6 +29,10 @@
 //! ([`Session::read`]), and splits into a [`Reader`] and a [`Writer`] that
 //! a reading thread and a writing thread use at once. Reads and writes each
 //! have their own event, so a read and a write can be outstanding together.
+mod duplex;
+
+pub use duplex::{Duplex, Receiving, Sending, local_pipe};
+
 use super::sys::{Descriptor, Handle, check, last_error};
 use super::text::wide;
 use super::token;
@@ -121,7 +125,7 @@ pub enum Received {
 
 /// What one overlapped read into a buffer came to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Got {
+pub enum Got {
     /// This many bytes, at least one, are at the start of the buffer.
     Bytes(usize),
     /// Nothing came within the patience, or the wake event is set.

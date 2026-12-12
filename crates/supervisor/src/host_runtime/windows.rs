@@ -62,6 +62,7 @@ pub mod pipe_client;
 pub mod probe_round;
 pub mod process;
 pub mod profile;
+pub mod provider_bridge;
 pub mod publication_broker;
 pub mod publication_credentials;
 pub mod reader;
@@ -77,6 +78,7 @@ pub mod sys;
 pub mod text;
 pub mod token;
 pub mod token_inventory;
+pub mod unix_socket;
 pub mod wfp;
 
 use super::{HostRuntime, LaunchIdentity, Observation, Recovery, Removed, StartIntent};

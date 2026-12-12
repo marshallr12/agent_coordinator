@@ -148,6 +148,28 @@ enum Commands {
         #[arg(last = true)]
         arguments: Vec<String>,
     },
+    /// On Windows: a provider harness's bridge to the egress broker, the
+    /// first process of a launch. It listens on the socket file, runs the
+    /// command with that file's path in `ANTHROPIC_UNIX_SOCKET`, carries
+    /// each connection to the one host through the launch's egress pipe
+    /// (`AGENTC_EGRESS_PIPE`) and returns the command's status. It refuses
+    /// with status 126, before the command runs, when it cannot be set up.
+    #[cfg(windows)]
+    #[command(hide = true)]
+    WindowsProviderBridge {
+        /// The socket file to listen on: absolute, at most 107 bytes.
+        #[arg(long)]
+        socket: String,
+        /// The provider host every connection is carried to.
+        #[arg(long, default_value = agentc_supervisor::provider_bridge::PROVIDER_HOST)]
+        host: String,
+        /// How long a connection waits for a free tunnel (default: 60).
+        #[arg(long)]
+        wait_seconds: Option<u64>,
+        /// The harness's command line.
+        #[arg(last = true, required = true)]
+        command: Vec<std::ffi::OsString>,
+    },
     /// On Windows: run one role as a service. `runner` serves launches over
     /// a named pipe to the one configured client (`[windows_service]` in
     /// the configuration), and `runner-reviewer` likewise from
@@ -500,6 +522,11 @@ fn run(cli: Cli) -> Result<ExitCode> {
         std::process::exit(status as i32);
     }
     #[cfg(windows)]
+    if let Some(status) = windows_provider_bridge(&cli.command) {
+        // Needs no configuration: the runner and the planner fixed it all.
+        std::process::exit(status as i32);
+    }
+    #[cfg(windows)]
     if let Commands::WindowsHost { command } = &cli.command {
         // The installer writes the configuration; it does not read one first.
         return windows_host(command);
@@ -548,6 +575,10 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Commands::WindowsRunner { .. } => unreachable!("dispatched before loading config"),
         #[cfg(windows)]
         Commands::WindowsCandidateShell { .. } => {
+            unreachable!("dispatched before loading config")
+        }
+        #[cfg(windows)]
+        Commands::WindowsProviderBridge { .. } => {
             unreachable!("dispatched before loading config")
         }
         #[cfg(windows)]
@@ -738,6 +769,33 @@ fn windows_candidate_shell(command: &Commands) -> Option<u32> {
         wait,
     };
     Some(run(&shim, arguments))
+}
+
+/// Runs the provider bridge when `command` is that subcommand and returns
+/// the status of the command behind it; `None` for every other subcommand.
+/// The egress pipe comes from the variable the runner set, never from an
+/// argument, and a launch that was given none is refused.
+#[cfg(windows)]
+fn windows_provider_bridge(command: &Commands) -> Option<u32> {
+    use agentc_supervisor::host_runtime::windows::provider_bridge::{
+        BUSY_WAIT, Bridge, PIPE_VARIABLE, run,
+    };
+    let Commands::WindowsProviderBridge {
+        socket,
+        host,
+        wait_seconds,
+        command,
+    } = command
+    else {
+        return None;
+    };
+    let bridge = Bridge {
+        socket: socket.clone(),
+        pipe: std::env::var(PIPE_VARIABLE).unwrap_or_default(),
+        host: host.clone(),
+        wait: wait_seconds.map_or(BUSY_WAIT, std::time::Duration::from_secs),
+    };
+    Some(run(&bridge, command))
 }
 
 /// Judges a stand-in ledger. An empty or missing ledger is an error, not

@@ -15,6 +15,8 @@
 #![cfg(windows)]
 #![allow(dead_code)]
 
+pub mod egress;
+
 use agentc_supervisor::host_runtime::windows::launcher::{LaunchSpec, Launcher, Seen};
 use agentc_supervisor::host_runtime::windows::process::Command;
 use agentc_supervisor::host_runtime::windows::reader::create_directory;
@@ -164,6 +166,13 @@ impl Trees {
         }
     }
 
+    /// A tree of its own in the new directory `name` below `dir`.
+    pub fn below(dir: &tempfile::TempDir, name: &str) -> Self {
+        let root = dir.path().join(name);
+        std::fs::create_dir(&root).unwrap();
+        Self { root }
+    }
+
     /// The path of `name` inside the test's tree.
     pub fn at(&self, name: &str) -> PathBuf {
         self.root.join(name)
@@ -222,6 +231,19 @@ pub fn start_client(
     tools: &Path,
     extra: Vec<(&str, String)>,
 ) -> PathBuf {
+    let (command, report) = client_command(launch, tools, extra);
+    launcher.start(&launch.id, &command, &[]).unwrap();
+    report
+}
+
+/// The command that runs the client in `launch` with the role `client`
+/// and the variables `extra` besides the ones it always gets, and the path
+/// of its report.
+pub fn client_command(
+    launch: &Launch,
+    tools: &Path,
+    extra: Vec<(&str, String)>,
+) -> (Command, PathBuf) {
     let work = &launch.spec.work;
     let report = work.join("report.txt");
     let root = std::env::var("SystemRoot").unwrap();
@@ -243,8 +265,7 @@ pub fn start_client(
             .collect(),
         output: work.join("client.log"),
     };
-    launcher.start(&launch.id, &command, &[]).unwrap();
-    report
+    (command, report)
 }
 
 /// Waits for `launch`'s client to end and returns its report's lines; the
