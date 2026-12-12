@@ -225,8 +225,9 @@ enum Commands {
 enum HostCommand {
     /// Register the four services, stopped, each under its own virtual
     /// account; make the state tree; write the configuration; and copy the
-    /// push App's key, if one is given, and a coordinator's CLI and
-    /// credentials, if a coordinator is given. Only what differs from an
+    /// push App's key, if one is given, a coordinator's CLI and
+    /// credentials, if a coordinator is given, and each role's provider
+    /// token, if its file is given. Only what differs from an
     /// installed host is changed, so a second run changes nothing. What it
     /// is told is recorded, so a later run needs no arguments.
     Install(Box<InstallArgs>),
@@ -339,6 +340,37 @@ struct InstallArgs {
     no_stand_in: bool,
     #[command(flatten)]
     coordinator: CoordinatorArgs,
+    #[command(flatten)]
+    provider: ProviderTokenArgs,
+}
+
+/// What `windows-host install` can be told about the roles' provider
+/// tokens. Each is on its own: a host may enroll one role only, with or
+/// without a coordinator, on the first install or a later one.
+#[cfg(windows)]
+#[derive(Args)]
+struct ProviderTokenArgs {
+    /// The file holding the implementer's long-lived Claude token (`claude
+    /// setup-token`). It is copied, never moved or shown, to a directory
+    /// only the implementer runner's account can read.
+    #[arg(long)]
+    implementer_provider_token_source: Option<String>,
+    /// The file holding the reviewer's long-lived Claude token (`claude
+    /// setup-token`). It is copied, never moved or shown, to a directory
+    /// only the reviewer runner's account can read.
+    #[arg(long)]
+    reviewer_provider_token_source: Option<String>,
+}
+
+#[cfg(windows)]
+impl ProviderTokenArgs {
+    /// What this run's provider token arguments change.
+    fn overrides(&self) -> agentc_supervisor::windows_installer::provider_token::Overrides {
+        agentc_supervisor::windows_installer::provider_token::Overrides {
+            implementer_source: self.implementer_provider_token_source.clone(),
+            reviewer_source: self.reviewer_provider_token_source.clone(),
+        }
+    }
 }
 
 /// What `windows-host install` can be told about a coordinator project as
@@ -420,6 +452,7 @@ impl InstallArgs {
             start: self.start.map(start),
             stand_in_fixture: self.stand_in_fixture.clone().or(off),
             coordinator: self.coordinator.overrides(),
+            provider: self.provider.overrides(),
         }
     }
 }
@@ -961,12 +994,12 @@ fn report_costs(_config: &config::Config, _path: Option<&std::path::Path>) -> Re
 
 #[cfg(all(test, windows))]
 mod tests {
-    use super::{Cli, Commands, HostCommand};
+    use super::{Cli, Commands, HostCommand, InstallArgs};
     use agentc_supervisor::windows_installer::coordinator::Overrides;
     use clap::Parser;
 
-    /// The coordinator overrides `windows-host install` parses from `args`.
-    fn coordinator(args: &[&str]) -> Result<Overrides, clap::Error> {
+    /// What `windows-host install` parses from `args`.
+    fn install(args: &[&str]) -> Result<Box<InstallArgs>, clap::Error> {
         let argv = ["agentc-supervisor", "windows-host", "install"];
         let cli = Cli::try_parse_from(argv.iter().chain(args))?;
         let Commands::WindowsHost {
@@ -975,7 +1008,38 @@ mod tests {
         else {
             panic!("not an install");
         };
-        Ok(install.coordinator.overrides())
+        Ok(install)
+    }
+
+    /// The coordinator overrides `windows-host install` parses from `args`.
+    fn coordinator(args: &[&str]) -> Result<Overrides, clap::Error> {
+        Ok(install(args)?.coordinator.overrides())
+    }
+
+    #[test]
+    fn install_parses_each_provider_token_flag_alone_and_beside_no_coordinator() {
+        let none = install(&[]).unwrap().overrides().provider;
+        assert_eq!(none, Default::default());
+        let implementer = ["--implementer-provider-token-source", r"C:\imp-token"];
+        let given = install(&implementer).unwrap().overrides().provider;
+        assert_eq!(given.implementer_source.as_deref(), Some(r"C:\imp-token"));
+        assert_eq!(given.reviewer_source, None);
+        let reviewer = ["--reviewer-provider-token-source", r"C:\rev-token"];
+        let given = install(&reviewer).unwrap().overrides().provider;
+        assert_eq!(given.reviewer_source.as_deref(), Some(r"C:\rev-token"));
+        assert_eq!(given.implementer_source, None);
+        let off = [&implementer[..], &reviewer[..], &["--no-coordinator"]].concat();
+        let given = install(&off).unwrap().overrides();
+        assert!(given.coordinator.off);
+        assert_eq!(
+            given.provider.implementer_source.as_deref(),
+            Some(r"C:\imp-token")
+        );
+        assert_eq!(
+            given.provider.reviewer_source.as_deref(),
+            Some(r"C:\rev-token")
+        );
+        assert!(install(&["--implementer-provider-token-source"]).is_err());
     }
 
     #[test]

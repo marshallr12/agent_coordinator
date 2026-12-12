@@ -2,7 +2,8 @@
 //! services, and the single runner a host from before step 8b had, removes
 //! both trees, and removes what Windows kept for the services' accounts.
 //! The coordinator CLI goes with the program directory, and the
-//! coordinator's directories and credentials with the state root.
+//! coordinator's directories and credentials, and each role's provider
+//! token, with the state root.
 //!
 //! Every step looks at the host as it is, so a second run, or one after a
 //! restart, does only what is left. Nothing is removed through a link and
@@ -197,12 +198,14 @@ fn collect_profiles(value: &serde_json::Value, names: &mut Vec<String>) {
 /// The notes about the secrets the host had: removing the push App's key
 /// file does not remove the key from the App, and removing a coordinator
 /// credential file, the implementer's or the reviewer's, does not revoke
-/// its token. A secret counts as had when the manifest records it or its
-/// file is there.
+/// its token, and removing a role's provider token file does not revoke
+/// the token at the provider. A secret counts as had when the manifest
+/// records it or its file is there.
 fn notes(host: &dyn Machine, layout: &Layout) -> Result<Vec<String>> {
     let inputs = manifest_inputs(host, layout)?;
     let mut notes = Vec::new();
-    for (recorded, path, note) in secret_notes(layout) {
+    let secrets = secret_notes(layout).into_iter();
+    for (recorded, path, note) in secrets.chain(provider_token_notes(layout)) {
         let had = inputs.as_ref().is_some_and(recorded);
         if had || host.path(&path)? != PathState::Missing {
             notes.push(note);
@@ -237,6 +240,29 @@ fn secret_notes(layout: &Layout) -> [SecretNote; 3] {
             layout.reviewer_credential(),
             reviewer,
         ),
+    ]
+}
+
+/// Each provider token uninstall notes: the implementer's and the
+/// reviewer's. The file goes with the state root while the token stays
+/// valid at the provider.
+fn provider_token_notes(layout: &Layout) -> [SecretNote; 2] {
+    let root = &layout.state_root;
+    let note = |role: &str| {
+        format!(
+            "the {role}'s provider token file is removed with {root}, but the token stays \
+             valid at the provider until it is revoked there"
+        )
+    };
+    let implementer = layout.provider_token(Role::Runner);
+    let reviewer = layout.provider_token(Role::ReviewerRunner);
+    [
+        (
+            |i| i.implementer_provider_token,
+            implementer,
+            note("implementer"),
+        ),
+        (|i| i.reviewer_provider_token, reviewer, note("reviewer")),
     ]
 }
 

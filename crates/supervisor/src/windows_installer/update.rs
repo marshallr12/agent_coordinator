@@ -24,7 +24,10 @@
 //! not the one the manifest records, or a missing credential, the
 //! implementer's or the reviewer's, refuses the update; `install` with
 //! `--coordinator-cli-source`, `--coordinator-credential-source` or
-//! `--reviewer-credential-source` puts it right.
+//! `--reviewer-credential-source` puts it right. A role's provider token is
+//! no part of a release either: a wanted one that is missing refuses the
+//! update, and `install` with `--implementer-provider-token-source` or
+//! `--reviewer-provider-token-source` puts it right.
 use super::config_text;
 use super::control::{self, RunState, STOP_ORDER, Services};
 use super::install::{Machine, recorded};

@@ -24,7 +24,7 @@ use super::wfp::Engine;
 use super::wfp::policy::Policy;
 use crate::windows_installer::Host;
 use crate::windows_installer::config_text;
-use crate::windows_installer::model::{Desired, KeySpec, ServiceSpec};
+use crate::windows_installer::model::{Desired, KeySpec, Role, ServiceSpec};
 use crate::windows_installer::network_policy::{Keys, Spec, State};
 use crate::windows_installer::observed::{KeySource, PathState, ServiceState};
 use crate::windows_installer::plan::Action;
@@ -66,8 +66,8 @@ impl WindowsHost {
         reader::create_directory(Path::new(path), &spec.access.creation_sddl()?)
     }
 
-    /// Sets the access list of the modeled directory, key or credential at
-    /// `path`.
+    /// Sets the access list of the modeled directory, key, credential or
+    /// provider token at `path`.
     fn secure(desired: &Desired, path: &str) -> Result<()> {
         if let Some(directory) = desired.directory(path) {
             return access::set(path, &directory.access);
@@ -92,12 +92,12 @@ impl WindowsHost {
         files::install_key(source, &key.path, &key.access.creation_sddl()?)
     }
 
-    /// Copies this run's file for the coordinator credential `spec`, the
-    /// implementer's or the reviewer's, into place under that credential's
-    /// access list, as the key is copied.
+    /// Copies this run's file for the secret `spec`, a coordinator
+    /// credential or a provider token, the implementer's or the reviewer's,
+    /// into place under that secret's access list, as the key is copied.
     fn install_credential(spec: Option<&KeySpec>) -> Result<()> {
-        let spec = spec.context("no such credential in the model")?;
-        let source = spec.source.as_deref().context("no credential file")?;
+        let spec = spec.context("no such secret in the model")?;
+        let source = spec.source.as_deref().context("no file was given for it")?;
         files::install_key(source, &spec.path, &spec.access.creation_sddl()?)
     }
 
@@ -182,6 +182,12 @@ impl Host for WindowsHost {
             Action::InstallCredential => Self::install_credential(desired.credential.as_ref()),
             Action::InstallReviewerCredential => {
                 Self::install_credential(desired.reviewer_credential.as_ref())
+            }
+            Action::InstallImplementerProviderToken => {
+                Self::install_credential(desired.provider_token(Role::Runner))
+            }
+            Action::InstallReviewerProviderToken => {
+                Self::install_credential(desired.provider_token(Role::ReviewerRunner))
             }
             Action::InstallCli => Self::install_cli(desired),
             Action::ApplyNetworkPolicy => Self::apply_network_policy(desired),
