@@ -14,7 +14,7 @@ use super::clones::Clones;
 use super::desktop::StationNotOurs;
 use super::egress_admission::{Admissions, BrokerRoute, EgressRoute};
 use super::journal::{CandidateRecord, Entry, Journal, Stage};
-use super::launch_clone::CLONE_DIR;
+use super::launch_clone::{At, CLONE_DIR};
 use super::launch_coordinator_pipe::{self as coordinator_pipe, Caller, Route};
 use super::launcher::{LaunchSpec, Launcher, Prepared, Seen, Staged, job_owner};
 use super::process::Command;
@@ -167,10 +167,11 @@ pub enum Request {
         file: Staged,
         text: String,
     },
-    /// Start cloning the runner's own repository, at `branch`'s newest
-    /// commit, into a prepared implementer launch's working directory
-    /// ([`super::clones`]).
-    Clone { launch: String, branch: String },
+    /// Start cloning the runner's own repository for a prepared launch
+    /// ([`super::clones`]): at a branch's newest commit into an
+    /// implementer's working directory, or at a published candidate into
+    /// the source tree of a reviewer's candidate.
+    Clone { launch: String, at: At },
     /// How the launch's clone goes: `done` and, once, the commit it was
     /// made at as `base`.
     Cloned { launch: String },
@@ -372,16 +373,25 @@ impl Runner {
         self
     }
 
-    /// Starts the clone of `branch` for the prepared implementer launch
-    /// `launch`, in its working directory.
-    fn clone_for(&mut self, launch: &str, branch: &str) -> Result<Value> {
+    /// Starts the clone at `at` for the prepared launch `launch`: an
+    /// implementer's at a branch in its working directory, a reviewer's
+    /// at a candidate in its candidate's source tree.
+    fn clone_for(&mut self, launch: &str, at: &At) -> Result<Value> {
         let entry = self.entry(launch)?;
-        ensure!(
-            entry.stage == Stage::Prepared && entry.role == Some(Role::Implementer),
-            "launch {launch} is not a prepared implementer launch"
-        );
-        let work = entry.work.context("the launch has no working directory")?;
-        self.clones.start(launch, branch, &work.join(CLONE_DIR))?;
+        let prepared = entry.stage == Stage::Prepared;
+        ensure!(prepared, "launch {launch} is not newly prepared");
+        let dest = match (entry.role, at) {
+            (Some(Role::Implementer), At::Branch(_)) => {
+                let work = entry.work.context("the launch has no working directory")?;
+                work.join(CLONE_DIR)
+            }
+            (Some(Role::Reviewer), At::Candidate { .. }) => {
+                let candidate = entry.candidate.context("the launch has no candidate")?;
+                candidate.source
+            }
+            _ => bail!("launch {launch} is not of the role that clone is for"),
+        };
+        self.clones.start(launch, at, &dest)?;
         Ok(json!({}))
     }
 
@@ -541,7 +551,7 @@ impl Runner {
                 Ok(read_answer(&read(&root, &relative, offset, limit)?))
             }
             Request::CandidateReady { launch } => Ok(ready_answer(&self.readiness(&launch))),
-            Request::Clone { launch, branch } => self.clone_for(&launch, &branch),
+            Request::Clone { launch, at } => self.clone_for(&launch, &at),
             Request::Cloned { launch } => self.cloned(&launch),
             Request::Recover => self.recover(),
             Request::Reclaim {

@@ -695,7 +695,7 @@ mod hand_in {
     use super::*;
     use agentc_supervisor::host_runtime::windows::clones::{CloneSettings, Clones};
     use agentc_supervisor::host_runtime::windows::launch_calls_pipe::LaunchCallsServer;
-    use agentc_supervisor::host_runtime::windows::launch_clone::Origin;
+    use agentc_supervisor::host_runtime::windows::launch_clone::{At, Origin};
     use agentc_supervisor::host_runtime::windows::launch_coordinator_pipe::{
         self as coordinator_pipe, Caller, Route,
     };
@@ -830,7 +830,9 @@ mod hand_in {
         };
         let program = Path::new(env!("CARGO_BIN_EXE_agentc-supervisor"));
         let mut clones = Clones::run_by(Some(settings), program);
-        clones.start("l1", "main", dest).unwrap();
+        clones
+            .start("l1", &At::Branch("main".into()), dest)
+            .unwrap();
         loop {
             match clones.poll("l1").unwrap() {
                 Some(base) => return base,

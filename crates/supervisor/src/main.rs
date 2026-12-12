@@ -177,15 +177,23 @@ enum Commands {
         /// The repository to clone.
         #[arg(long)]
         url: String,
-        /// The branch whose newest commit the clone is made at.
-        #[arg(long)]
-        branch: String,
+        /// The branch whose newest commit an implementer's clone is made
+        /// at.
+        #[arg(long, conflicts_with = "candidate_ref")]
+        branch: Option<String>,
+        /// The published candidate a reviewer's source tree is made at,
+        /// and the commit it must be.
+        #[arg(long, requires = "candidate_revision")]
+        candidate_ref: Option<String>,
+        #[arg(long, requires = "candidate_ref")]
+        candidate_revision: Option<String>,
         /// The name and email the clone's commits carry.
         #[arg(long)]
         name: String,
         #[arg(long)]
         email: String,
-        /// The directory to make, which must not exist.
+        /// The directory to make: an implementer's must not exist, a
+        /// reviewer's is empty.
         #[arg(long)]
         dest: PathBuf,
     },
@@ -721,7 +729,8 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     runner_service::run(config.windows_service.clone(), clones)?
                 }
                 ServiceRole::RunnerReviewer => {
-                    runner_service::run(config.windows_reviewer_service.clone(), None)?
+                    let clones = harness_launches::clone_settings(&config);
+                    runner_service::run(config.windows_reviewer_service.clone(), clones)?
                 }
                 ServiceRole::Supervisor => supervisor_service::run(config)?,
                 ServiceRole::Egress => broker_service::run_egress(config)?,
@@ -935,10 +944,12 @@ fn windows_launch_shell(command: &Commands) -> Option<u32> {
 /// subcommand.
 #[cfg(windows)]
 fn windows_launch_clone(command: &Commands) -> Option<i32> {
-    use agentc_supervisor::host_runtime::windows::launch_clone::{Origin, Wanted, run};
+    use agentc_supervisor::host_runtime::windows::launch_clone::{At, Origin, Wanted, run};
     let Commands::WindowsLaunchClone {
         url,
         branch,
+        candidate_ref,
+        candidate_revision,
         name,
         email,
         dest,
@@ -951,9 +962,20 @@ fn windows_launch_clone(command: &Commands) -> Option<i32> {
         name: name.clone(),
         email: email.clone(),
     };
+    let at = match (branch, candidate_ref, candidate_revision) {
+        (Some(branch), _, _) => At::Branch(branch.clone()),
+        (None, Some(reference), Some(revision)) => At::Candidate {
+            reference: reference.clone(),
+            revision: revision.clone(),
+        },
+        _ => {
+            eprintln!("agentc-supervisor: no clone was made: name a branch or a candidate");
+            return Some(1);
+        }
+    };
     let wanted = Wanted {
         origin,
-        branch: branch.clone(),
+        at,
         dest: dest.clone(),
     };
     Some(match run(&wanted) {

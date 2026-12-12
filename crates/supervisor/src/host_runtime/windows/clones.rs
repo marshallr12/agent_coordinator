@@ -11,7 +11,7 @@
 //! The repository and the commit identity come from the runner's own
 //! configuration ([`CloneSettings`]); a request names only the launch and
 //! a branch.
-use super::launch_clone::{Origin, is_commit_id};
+use super::launch_clone::{At, Origin, is_commit_id};
 use anyhow::{Context, Result, bail, ensure};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -57,8 +57,8 @@ impl Clones {
         }
     }
 
-    /// Starts cloning `branch`'s newest commit into `dest` for `launch`.
-    pub fn start(&mut self, launch: &str, branch: &str, dest: &Path) -> Result<()> {
+    /// Starts cloning the repository at `at` into `dest` for `launch`.
+    pub fn start(&mut self, launch: &str, at: &At, dest: &Path) -> Result<()> {
         let settings = self
             .settings
             .as_ref()
@@ -67,7 +67,7 @@ impl Clones {
             !self.running.contains_key(launch),
             "launch {launch} is being cloned for"
         );
-        let mut command = command(&self.program, settings, branch, dest);
+        let mut command = command(&self.program, settings, at, dest);
         let child = command.spawn().context("start the clone")?;
         self.running.insert(launch.to_owned(), child);
         Ok(())
@@ -118,14 +118,29 @@ impl Drop for Clones {
 
 /// The clone's command line: `program`'s `windows-launch-clone` with the
 /// settings' repository and identity, no window and no input.
-fn command(program: &Path, settings: &CloneSettings, branch: &str, dest: &Path) -> Command {
+fn command(program: &Path, settings: &CloneSettings, at: &At, dest: &Path) -> Command {
     let origin = &settings.origin;
     let mut command = Command::new(program);
     command
         .arg("windows-launch-clone")
         .args(["--url", &origin.url]);
     command.args(["--name", &origin.name, "--email", &origin.email]);
-    command.args(["--branch", branch]).arg("--dest").arg(dest);
+    match at {
+        At::Branch(branch) => command.args(["--branch", branch]),
+        At::Candidate {
+            reference,
+            revision,
+        } => {
+            let named = [
+                "--candidate-ref",
+                reference,
+                "--candidate-revision",
+                revision,
+            ];
+            command.args(named)
+        }
+    };
+    command.arg("--dest").arg(dest);
     if let Some(path) = settings.git_dir.as_deref().and_then(path_with) {
         command.env("PATH", path);
     }
@@ -148,6 +163,11 @@ fn path_with(first: &Path) -> Option<OsString> {
 mod tests {
     use super::*;
 
+    /// The branch the tests' clones are made at.
+    fn main() -> At {
+        At::Branch("main".into())
+    }
+
     /// Settings naming a repository that is never reached.
     fn settings() -> CloneSettings {
         let origin = Origin {
@@ -166,7 +186,7 @@ mod tests {
         let made = command(
             Path::new("p.exe"),
             &settings(),
-            "main",
+            &main(),
             Path::new(r"C:\l\clone"),
         );
         let line: Vec<_> = made
@@ -202,7 +222,7 @@ mod tests {
     #[test]
     fn a_runner_without_a_repository_clones_nothing_and_knows_no_clone() {
         let mut none = Clones::run_by(None, Path::new("p.exe"));
-        let refused = none.start("l1", "main", Path::new("x")).unwrap_err();
+        let refused = none.start("l1", &main(), Path::new("x")).unwrap_err();
         assert!(refused.to_string().contains("no repository"), "{refused}");
         assert!(
             none.poll("l1")
@@ -219,9 +239,9 @@ mod tests {
         let mut clones = Clones::run_by(Some(settings()), &shell);
         // The command interpreter takes the clone's arguments as a file to
         // run, finds none and exits with a failure.
-        clones.start("l1", "main", Path::new("x")).unwrap();
+        clones.start("l1", &main(), Path::new("x")).unwrap();
         assert!(
-            clones.start("l1", "main", Path::new("x")).is_err(),
+            clones.start("l1", &main(), Path::new("x")).is_err(),
             "two clones at once"
         );
         let failed = loop {

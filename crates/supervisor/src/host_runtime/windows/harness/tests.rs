@@ -301,3 +301,36 @@ fn a_planner_can_be_told_which_program_its_tool_copy_must_be() {
     assert_eq!(planner.program().unwrap(), other);
     assert_eq!(self::planner(Role::Reviewer).program().unwrap(), me());
 }
+
+#[test]
+fn an_implementer_clones_its_branch_and_a_reviewer_the_candidate_named_for_it() {
+    use super::super::launch_clone::At;
+    let launch = launch();
+    assert_eq!(planner(Role::Implementer).clone_at(&launch), None);
+    let cloning = planner(Role::Implementer)
+        .cloning("main")
+        .with_git(Path::new(r"C:\git\bin"));
+    assert_eq!(cloning.clone_at(&launch), Some(At::Branch("main".into())));
+    let (_, command) = cloning.plan(&launch).unwrap();
+    assert!(
+        command.environment["PATH"].starts_with(r"C:\git\bin;"),
+        "Git is not first"
+    );
+    let reviewed = Reviewed::default();
+    let reviewer = planner(Role::Reviewer)
+        .cloning("main")
+        .reviewing(reviewed.clone());
+    assert_eq!(
+        reviewer.clone_at(&launch),
+        None,
+        "a reviewer cloned a branch"
+    );
+    let candidate = At::Candidate {
+        reference: "r".into(),
+        revision: "c".into(),
+    };
+    reviewed.name(launch.session_id, candidate.clone());
+    assert_eq!(reviewer.clone_at(&launch), Some(candidate));
+    reviewed.forget(launch.session_id);
+    assert_eq!(reviewer.clone_at(&launch), None);
+}

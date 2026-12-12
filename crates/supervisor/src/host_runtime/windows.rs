@@ -153,11 +153,11 @@ pub trait Planner {
         Ok(Vec::new())
     }
 
-    /// The branch whose newest commit `launch`'s clone is made at, for a
-    /// launch that works in a clone its runner makes: the remote host
-    /// asks for the clone once the launch is prepared, and waits for it.
-    /// None by default.
-    fn clone_branch(&self, _launch: &Launch) -> Option<String> {
+    /// What `launch`'s clone is made at, for a launch that works in a
+    /// clone its runner makes: a branch for an implementer, a published
+    /// candidate for a reviewer. The remote host asks for the clone once
+    /// the launch is prepared, and waits for it. None by default.
+    fn clone_at(&self, _launch: &Launch) -> Option<launch_clone::At> {
         None
     }
 

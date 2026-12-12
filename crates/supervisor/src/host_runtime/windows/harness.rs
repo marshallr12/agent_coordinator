@@ -36,6 +36,7 @@
 //! kept). The prompt is staged when the attempt is known.
 use super::candidate::CandidateSpec;
 use super::job::Limits;
+use super::launch_clone::At;
 use super::launch_shell;
 use super::launcher::{LaunchSpec, Staged};
 use super::process::Command;
@@ -48,6 +49,8 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use uuid::Uuid;
 
 /// The harness in the tool directory.
 pub const HARNESS: &str = "claude.exe";
@@ -85,6 +88,39 @@ pub struct Harnessed {
     /// The directory holding Git, on every launch's `PATH`; `None` when
     /// the launches are given no Git.
     git: Option<PathBuf>,
+    /// The candidate each reviewer launch judges.
+    reviewed: Reviewed,
+}
+
+/// The published candidate each reviewer launch judges, by the launch's
+/// session: its review names it before the launch is prepared, and its
+/// planner then has the runner make the source tree at it. A clone shares
+/// the record.
+#[derive(Debug, Clone, Default)]
+pub struct Reviewed(Arc<Mutex<BTreeMap<Uuid, At>>>);
+
+impl Reviewed {
+    /// The record's map, also after a thread failed while holding it.
+    fn held(&self) -> std::sync::MutexGuard<'_, BTreeMap<Uuid, At>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Records that the launch of `session` judges `candidate`.
+    pub fn name(&self, session: Uuid, candidate: At) {
+        self.held().insert(session, candidate);
+    }
+
+    /// Forgets the launch of `session`.
+    pub fn forget(&self, session: Uuid) {
+        self.held().remove(&session);
+    }
+
+    /// The candidate the launch of `session` judges.
+    fn of(&self, session: Uuid) -> Option<At> {
+        self.held().get(&session).cloned()
+    }
 }
 
 /// Where one launch's parts are.
@@ -111,7 +147,15 @@ impl Harnessed {
             program: None,
             branch: None,
             git: None,
+            reviewed: Reviewed::default(),
         }
+    }
+
+    /// This planner, making each reviewer launch's source tree at the
+    /// candidate `reviewed` names for it.
+    pub fn reviewing(mut self, reviewed: Reviewed) -> Self {
+        self.reviewed = reviewed;
+        self
     }
 
     /// This planner, with the Git in `directory` on every launch's and
@@ -455,10 +499,13 @@ impl super::Planner for Harnessed {
         true
     }
 
-    /// An implementer's clone is made at the configured branch.
-    fn clone_branch(&self, _launch: &Launch) -> Option<String> {
-        let branch = self.branch.clone();
-        branch.filter(|_| self.role == Role::Implementer)
+    /// An implementer's clone is made at the configured branch, a
+    /// reviewer's source tree at the candidate its review named.
+    fn clone_at(&self, launch: &Launch) -> Option<At> {
+        match self.role {
+            Role::Implementer => self.branch.clone().map(At::Branch),
+            Role::Reviewer => self.reviewed.of(launch.session_id),
+        }
     }
 
     /// The role's settings and, for an implementer, its prefix script. A

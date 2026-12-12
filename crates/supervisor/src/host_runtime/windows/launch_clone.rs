@@ -15,25 +15,83 @@
 use super::launch_submit::BASE_REF;
 use crate::clone;
 use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
 use std::path::Path;
+
+/// Where the publication broker writes candidates.
+const CANDIDATE_REF_PREFIX: &str = "refs/agent-coordinator/candidates/";
 
 /// The name of an implementer launch's clone in its working directory.
 pub const CLONE_DIR: &str = "clone";
 
-/// One clone to make: `branch`'s newest commit at `origin`, in `dest`.
+/// The ref a candidate is fetched to in a reviewer's source tree.
+const CANDIDATE_REF: &str = "refs/agentc/candidate";
+
+/// What a clone is made at.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum At {
+    /// A branch's newest commit: an implementer's clone.
+    Branch(String),
+    /// A published candidate, which must still be the commit `revision`:
+    /// a reviewer's source tree.
+    Candidate { reference: String, revision: String },
+}
+
+/// One clone to make: `origin` at `at`, in `dest`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Wanted {
     pub origin: Origin,
-    pub branch: String,
+    pub at: At,
     pub dest: std::path::PathBuf,
 }
 
 /// Makes the clone `wanted` describes and returns the commit it was made
 /// at: what the `windows-launch-clone` subcommand prints.
 pub fn run(wanted: &Wanted) -> Result<String> {
-    let head = head_of(&wanted.origin, &wanted.branch)?;
-    create(&wanted.origin, &head, &wanted.dest)?;
-    Ok(head)
+    match &wanted.at {
+        At::Branch(branch) => {
+            let head = head_of(&wanted.origin, branch)?;
+            create(&wanted.origin, &head, &wanted.dest)?;
+            Ok(head)
+        }
+        At::Candidate {
+            reference,
+            revision,
+        } => {
+            candidate(&wanted.origin, (reference, revision), &wanted.dest)?;
+            Ok(revision.clone())
+        }
+    }
+}
+
+/// Whether `reference` is a candidate ref of plain path characters.
+fn plain_candidate(reference: &str) -> bool {
+    let rest = reference.strip_prefix(CANDIDATE_REF_PREFIX);
+    rest.is_some_and(|rest| plain_branch(rest) && !rest.contains(".."))
+}
+
+/// Checks out the candidate at `reference`, which must be the commit
+/// `revision`, in `dest`: a reviewer's source tree, which exists and is
+/// empty. Only that ref's history is fetched, and nothing is configured:
+/// the tree is read, never committed in.
+pub fn candidate(origin: &Origin, (reference, revision): (&str, &str), dest: &Path) -> Result<()> {
+    ensure!(
+        plain_candidate(reference),
+        "{reference:?} is not a candidate ref"
+    );
+    ensure!(is_commit_id(revision), "{revision:?} is not a commit id");
+    std::fs::create_dir_all(dest).context("make the source tree")?;
+    clone::git_output(dest, &["init", "--quiet", "."])?;
+    let fetch = format!("+{reference}:{CANDIDATE_REF}");
+    let quiet = ["fetch", "--no-tags", "--quiet", "--", &origin.url, &fetch];
+    clone::git_output(dest, &quiet).context("fetch the candidate")?;
+    let fetched = clone::git_output(dest, &["rev-parse", "--verify", CANDIDATE_REF])?;
+    ensure!(
+        fetched == revision,
+        "the candidate ref moved from {revision} to {fetched}"
+    );
+    clone::git_output(dest, &["checkout", "--quiet", "--detach", revision]).map(|_| ())
 }
 
 /// The repository a runner clones from and the identity its launches
@@ -111,5 +169,87 @@ mod tests {
         };
         assert!(head_of(&origin, "--upload-pack=x").is_err());
         assert!(create(&origin, "main", Path::new("nowhere")).is_err());
+    }
+    /// Runs Git in `directory` and returns its trimmed output.
+    fn git(directory: &Path, arguments: &[&str]) -> String {
+        let identity = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"];
+        let mut command = std::process::Command::new("git");
+        command
+            .current_dir(directory)
+            .args(identity)
+            .args(arguments);
+        let output = command.output().unwrap();
+        assert!(output.status.success(), "git {arguments:?}: {output:?}");
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    }
+
+    /// A remote holding one commit at the candidate ref `<prefix>t1/l1`;
+    /// returns its origin and the commit.
+    fn published(root: &Path) -> (Origin, String) {
+        let work = root.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        git(root, &["init", "--bare", "--quiet", "remote.git"]);
+        git(&work, &["init", "--quiet", "."]);
+        std::fs::write(work.join("change.txt"), "change").unwrap();
+        git(&work, &["add", "change.txt"]);
+        git(&work, &["commit", "--quiet", "-m", "change"]);
+        let url = root.join("remote.git").display().to_string();
+        let pushed = format!("HEAD:{CANDIDATE_REF_PREFIX}t1/l1");
+        git(&work, &["push", "--quiet", &url, &pushed]);
+        let origin = Origin {
+            url,
+            name: "n".into(),
+            email: "e@example.invalid".into(),
+        };
+        (origin, git(&work, &["rev-parse", "HEAD"]))
+    }
+
+    #[test]
+    fn a_reviewers_tree_is_the_candidate_only_while_its_ref_names_that_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let (origin, revision) = published(dir.path());
+        let reference = format!("{CANDIDATE_REF_PREFIX}t1/l1");
+        let tree = dir.path().join("source");
+        std::fs::create_dir(&tree).unwrap();
+        let at = At::Candidate {
+            reference: reference.clone(),
+            revision: revision.clone(),
+        };
+        let wanted = Wanted {
+            origin: origin.clone(),
+            at,
+            dest: tree.clone(),
+        };
+        assert_eq!(run(&wanted).unwrap(), revision);
+        assert_eq!(git(&tree, &["rev-parse", "HEAD"]), revision);
+        assert!(
+            tree.join("change.txt").is_file(),
+            "the tree is not checked out"
+        );
+        let other = dir.path().join("other");
+        let moved = candidate(&origin, (&reference, &"a".repeat(40)), &other).unwrap_err();
+        assert!(moved.to_string().contains("moved"), "{moved:#}");
+        for bad in [
+            "refs/heads/main",
+            "--upload-pack=x",
+            &format!("{CANDIDATE_REF_PREFIX}a/../b"),
+        ] {
+            let refused = candidate(&origin, (bad, &revision), &dir.path().join("bad"));
+            assert!(refused.is_err(), "{bad} was fetched");
+        }
+    }
+
+    #[test]
+    fn a_clone_request_names_a_branch_or_a_candidate() {
+        let branch: At = serde_json::from_str(r#"{"branch":"main"}"#).unwrap();
+        assert_eq!(branch, At::Branch("main".into()));
+        let text = r#"{"candidate":{"reference":"r","revision":"c"}}"#;
+        let named: At = serde_json::from_str(text).unwrap();
+        let wanted = At::Candidate {
+            reference: "r".into(),
+            revision: "c".into(),
+        };
+        assert_eq!(named, wanted);
+        assert!(serde_json::from_str::<At>(r#"{"url":"x"}"#).is_err());
     }
 }

@@ -27,6 +27,7 @@ use super::Planner;
 use super::broker::{Role, checked_digests, credential_digest};
 use super::candidate::CandidateSpec;
 use super::followed::Followed;
+use super::launch_clone::At;
 use super::launcher::Staged;
 use super::pipe_client::Client;
 use super::process::Command;
@@ -150,10 +151,10 @@ impl<P: Planner, L: Link> RemoteHost<P, L> {
     /// branch, and waits up to [`CLONE_PATIENCE`] for it. A clone that
     /// fails takes the prepared launch with it.
     fn make_clone(&mut self, launch: &Launch) -> Result<()> {
-        let Some(branch) = self.planner.clone_branch(launch) else {
+        let Some(at) = self.planner.clone_at(launch) else {
             return Ok(());
         };
-        let cloned = self.cloned(launch, &branch);
+        let cloned = self.cloned(launch, &at);
         if cloned.is_err() {
             let mut request = Self::about("cleanup", launch);
             request["remove_directories"] = json!(true);
@@ -164,11 +165,11 @@ impl<P: Planner, L: Link> RemoteHost<P, L> {
         Ok(())
     }
 
-    /// Asks for the clone at `branch` and then how it goes until it is
-    /// made, answering the commit it was made at.
-    fn cloned(&mut self, launch: &Launch, branch: &str) -> Result<String> {
+    /// Asks for the clone at `at` and then how it goes until it is made,
+    /// answering the commit it was made at.
+    fn cloned(&mut self, launch: &Launch, at: &At) -> Result<String> {
         let mut request = Self::about("clone", launch);
-        request["branch"] = json!(branch);
+        request["at"] = json!(at);
         self.call(request)?;
         let asked = Instant::now();
         loop {
@@ -1169,8 +1170,8 @@ mod tests {
             Fixed.plan(launch)
         }
 
-        fn clone_branch(&self, _launch: &Launch) -> Option<String> {
-            Some("main".to_owned())
+        fn clone_at(&self, _launch: &Launch) -> Option<At> {
+            Some(At::Branch("main".to_owned()))
         }
     }
 
@@ -1182,7 +1183,7 @@ mod tests {
         assert_eq!(host.base(&launch), None);
         host.prepare(&launch).unwrap();
         assert_eq!(fake.ops(), ["prepare", "clone", "cloned"]);
-        assert_eq!(fake.0.borrow().asked[1]["branch"], "main");
+        assert_eq!(fake.0.borrow().asked[1]["at"], json!({"branch": "main"}));
         assert_eq!(host.base(&launch).as_deref(), Some("b0b0"));
         host.cleanup(&launch).unwrap();
         assert_eq!(host.base(&launch), None, "the base outlived the launch");
