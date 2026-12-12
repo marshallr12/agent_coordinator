@@ -13,6 +13,7 @@ pub mod registry;
 pub mod scheduler;
 pub mod spawn;
 pub mod token;
+pub mod unix_socket;
 
 use crate::report::Report;
 use crate::spec::Spec;
