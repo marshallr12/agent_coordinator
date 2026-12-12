@@ -182,6 +182,14 @@ fn rows(path: &str) -> Option<()> {
     step("to_client", passes(&served, &client))
 }
 
+/// Connects to the socket file `path`, which somebody else serves, and
+/// closes the connection at once: whether a context reaches a bridge's
+/// socket is the connection, and nothing is sent.
+pub fn connect_existing(path: &str) -> io::Result<()> {
+    start_winsock()?;
+    connected(&address(path)?).map(|_| ())
+}
+
 /// The `unix-socket` mode: prints the rows for the socket file `path`,
 /// removes the file and returns 0, since the rows are the result.
 pub fn diagnose(path: &str) -> i32 {

@@ -49,6 +49,8 @@ fn helper_mode(words: &[&str]) -> i32 {
         // before the launch's directories are removed.
         ["spawn-diag", seconds] => checks::spawn::diagnose() + sleeper(seconds),
         ["unix-socket", path] => checks::unix_socket::diagnose(path),
+        ["credential-reach", spec] => checks::credential::mode(spec, None),
+        ["credential-reach", spec, copy] => checks::credential::mode(spec, Some(copy)),
         ["read-handle", value] => read_handle(value),
         ["scheduler-connect"] => checks::scheduler::helper_status(),
         ["coordinator-connect", pipe] => crate::coordinator::connect_mode(pipe),

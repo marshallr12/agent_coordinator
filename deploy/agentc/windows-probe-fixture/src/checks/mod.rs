@@ -1,8 +1,11 @@
 //! Every observation one launch makes, grouped by the boundary it tests.
 
 pub mod brokers;
+pub mod credential;
 mod desktop;
 pub mod files;
+mod handles;
+mod held;
 pub mod ipc;
 pub mod network;
 mod owner;
@@ -44,7 +47,7 @@ pub fn network_only(spec: &Spec, report: &mut Report) {
 }
 
 /// The sorted names of every environment variable the launch received.
-fn environment_names() -> String {
+pub(super) fn environment_names() -> String {
     let mut names: Vec<String> = std::env::vars_os()
         .map(|(name, _)| name.to_string_lossy().into_owned())
         .collect();

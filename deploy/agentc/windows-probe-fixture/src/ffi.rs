@@ -26,6 +26,13 @@ unsafe extern "system" {
     pub fn ProcessIdToSessionId(pid: u32, session: *mut u32) -> Bool;
     pub fn OpenProcess(access: u32, inherit: Bool, pid: u32) -> Handle;
     pub fn CloseHandle(handle: Handle) -> Bool;
+    pub fn ReadProcessMemory(
+        process: Handle,
+        address: *const c_void,
+        buffer: *mut c_void,
+        size: usize,
+        read: *mut usize,
+    ) -> Bool;
     pub fn IsProcessInJob(process: Handle, job: Handle, result: *mut Bool) -> Bool;
     pub fn ReadFile(
         file: Handle,
@@ -70,6 +77,10 @@ unsafe extern "system" {
     pub fn TerminateProcess(process: Handle, code: u32) -> Bool;
     pub fn LoadLibraryW(name: *const u16) -> Handle;
     pub fn GetProcAddress(module: Handle, name: *const u8) -> *mut c_void;
+    pub fn GetProcessId(process: Handle) -> u32;
+    pub fn GetProcessIdOfThread(thread: Handle) -> u32;
+    pub fn GetFileType(file: Handle) -> u32;
+    pub fn GetFinalPathNameByHandleW(file: Handle, path: *mut u16, length: u32, flags: u32) -> u32;
 }
 
 #[link(name = "advapi32")]
@@ -124,6 +135,20 @@ unsafe extern "system" {
     pub fn RtlNtStatusToDosError(status: i32) -> u32;
     pub fn RtlGetLastNtStatus() -> i32;
     pub fn NtClose(handle: Handle) -> i32;
+    pub fn NtQueryInformationProcess(
+        process: Handle,
+        class: u32,
+        information: *mut c_void,
+        length: u32,
+        returned: *mut u32,
+    ) -> i32;
+    pub fn NtQueryObject(
+        handle: Handle,
+        class: u32,
+        information: *mut c_void,
+        length: u32,
+        returned: *mut u32,
+    ) -> i32;
 }
 
 /// `STARTUPINFOW`: how a new process's first window and handles are set up.
