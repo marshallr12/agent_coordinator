@@ -74,6 +74,8 @@ impl Answerer for ProbeCalls {
                 Answer::Data(json!({"probe": true, "checkpointed": forward.launch}))
             }
             Request::Checkpoint { .. } => Answer::refused(Refusal::BadRequest),
+            // A probe launch has no clone and publishes nothing.
+            Request::Submit { .. } => Answer::refused(Refusal::NoCandidate),
         }
     }
 }

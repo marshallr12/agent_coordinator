@@ -3,6 +3,8 @@ use super::*;
 use anyhow::bail;
 use std::collections::VecDeque;
 
+mod submit;
+
 /// The token the fakes' failures quote, which no answer may carry.
 const TOKEN: &str = "fake-token-0123456789";
 /// A credential path the fakes' failures quote, which no answer may carry.
@@ -36,7 +38,7 @@ impl Api for FakeApi {
         if self.broken {
             bail!("GET failed with token {TOKEN} from {PATH}");
         }
-        Ok(json!({"id": task, "read_with": self.name}))
+        Ok(json!({"id": task, "read_with": self.name, "revision": 4}))
     }
 }
 
@@ -116,6 +118,7 @@ fn live() -> Arc<Live> {
         task: task.into(),
         session: session.into(),
         lease: lease(),
+        base: None,
     };
     live.hold("l1", launch(Role::Implementer, "t1", "s1"));
     live.hold("l2", launch(Role::Reviewer, "t2", "s2"));
@@ -217,10 +220,12 @@ fn a_forward_names_the_launch_a_known_role_and_a_launch_request_only() {
 fn each_role_reads_its_own_launchs_task_with_its_own_credential() {
     let (judge, runs) = judging(FakeCli::default(), false);
     let implementer = judge.answer(&forward("l1", Role::Implementer, Request::Task {}));
-    let expected = json!({"ok": true, "data": {"id": "t1", "read_with": "implementer"}});
+    let expected =
+        json!({"ok": true, "data": {"id": "t1", "read_with": "implementer", "revision": 4}});
     assert_eq!(implementer.to_json(), expected, "{}", wire(&implementer));
     let reviewer = judge.answer(&forward("l2", Role::Reviewer, Request::Task {}));
-    let expected = json!({"ok": true, "data": {"id": "t2", "read_with": "reviewer"}});
+    let expected =
+        json!({"ok": true, "data": {"id": "t2", "read_with": "reviewer", "revision": 4}});
     assert_eq!(reviewer.to_json(), expected, "{}", wire(&reviewer));
     assert!(runs.lock().unwrap().is_empty(), "a read runs no CLI");
 }
