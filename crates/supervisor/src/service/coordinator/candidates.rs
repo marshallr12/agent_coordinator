@@ -9,16 +9,22 @@
 //! The fetched ref is removed again; its objects stay, so the next fetch
 //! brings only what is new.
 //!
-//! Git is whatever `git` the supervisor's `PATH` holds, and the repository
-//! must be readable without a credential: the unpinned minimum of step 8d.
+//! Git is the program the reader is given (`git` on the supervisor's
+//! `PATH` unless a setting names one), and the repository must be readable
+//! without a credential: the unpinned minimum of step 8d. Git may neither
+//! prompt nor ask a credential helper, and gives up on a transfer that
+//! stalls for [`STALL_SECONDS`], so that an unreachable remote ends as a
+//! refusal while the launch still waits for its answer.
 use super::launch_calls::submit::CANDIDATE_REFS;
 use super::launch_calls::{Candidates, Published};
-use crate::clone::git_output;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 /// The ref a candidate is fetched to in the host's repository.
 const FETCHED: &str = "refs/agentc/fetched";
+/// How long a transfer may stall before Git gives up on it.
+const STALL_SECONDS: &str = "30";
 
 /// Candidates read from the repository at `url` into the bare repository
 /// `store`, which is made when first needed.
@@ -26,6 +32,7 @@ const FETCHED: &str = "refs/agentc/fetched";
 pub struct RemoteCandidates {
     url: String,
     store: PathBuf,
+    git: PathBuf,
 }
 
 impl RemoteCandidates {
@@ -34,21 +41,62 @@ impl RemoteCandidates {
         Self {
             url: url.to_owned(),
             store: store.to_owned(),
+            git: PathBuf::from("git"),
         }
     }
 
+    /// This reader, running the Git program `git`.
+    pub fn with_git(mut self, git: &Path) -> Self {
+        self.git = git.to_owned();
+        self
+    }
+
+    /// Runs Git in the store, unable to prompt, run a hook or ask a
+    /// credential helper, and returns its trimmed output.
+    fn git(&self, arguments: &[&str]) -> Result<String> {
+        let quiet = [
+            "credential.helper=",
+            "core.hooksPath=",
+            "core.fsmonitor=false",
+        ];
+        let stall = [
+            "http.lowSpeedLimit=1000".to_owned(),
+            format!("http.lowSpeedTime={STALL_SECONDS}"),
+        ];
+        let mut command = Command::new(&self.git);
+        let settings = quiet
+            .iter()
+            .copied()
+            .chain(stall.iter().map(String::as_str));
+        command
+            .current_dir(&self.store)
+            .args(settings.flat_map(|setting| ["-c", setting]));
+        command
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GCM_INTERACTIVE", "never");
+        let output = command.args(arguments).output().context("run git")?;
+        if !output.status.success() {
+            bail!(
+                "git {}: {}",
+                arguments[0],
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    }
+
     /// Makes the bare repository unless it is there.
-    fn prepared(&self) -> Result<&Path> {
+    fn prepare(&self) -> Result<()> {
         if !self.store.join("HEAD").is_file() {
             std::fs::create_dir_all(&self.store).context("make the candidate store")?;
-            git_output(&self.store, &["init", "--bare", "--quiet", "."])?;
+            self.git(&["init", "--bare", "--quiet", "."])?;
         }
-        Ok(&self.store)
+        Ok(())
     }
 
     /// Fetches `reference` and reads what it names, built on `base`.
     fn read(&self, reference: &str, base: &str) -> Result<Published> {
-        let store = self.prepared()?;
+        self.prepare()?;
         let fetch = format!("+{reference}:{FETCHED}");
         let quiet = [
             "fetch",
@@ -57,13 +105,14 @@ impl RemoteCandidates {
             "--quiet",
             "--",
         ];
-        git_output(store, &[&quiet[..], &[&self.url, &fetch]].concat())?;
-        let id = |what: &str| git_output(store, &["rev-parse", "--verify", what]);
+        self.git(&[&quiet[..], &[&self.url, &fetch]].concat())?;
+        let id = |what: &str| self.git(&["rev-parse", "--verify", what]);
         let revision = id(&format!("{FETCHED}^{{commit}}"))?;
         let tree = id(&format!("{FETCHED}^{{tree}}"))?;
         ensure!(revision != base, "the candidate is the clone's own commit");
         let built_on = ["merge-base", "--is-ancestor", base, &revision];
-        git_output(store, &built_on).context("the candidate is not built on the clone's commit")?;
+        self.git(&built_on)
+            .context("the candidate is not built on the clone's commit")?;
         Ok(Published { revision, tree })
     }
 }
@@ -92,7 +141,7 @@ impl Candidates for RemoteCandidates {
             "{base:?} is not a commit id"
         );
         let read = self.read(reference, base);
-        let _ = git_output(&self.store, &["update-ref", "-d", FETCHED]);
+        let _ = self.git(&["update-ref", "-d", FETCHED]);
         read
     }
 }

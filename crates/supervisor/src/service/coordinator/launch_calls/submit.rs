@@ -14,9 +14,18 @@
 //! host registers the launch's clone under names that say what it is; a
 //! second try finds it registered and goes on, so a submission the
 //! service refused for its evidence can be sent again without another
-//! push.
+//! push. A submission the service recorded, but whose answer was lost on
+//! the way, is found by the attempt's state: once that is `submitted`,
+//! every later try is answered as recorded ([`Submitter::recorded`]).
+//!
+//! The project is looked for in the first page of the service's list of
+//! projects, which is all the CLI's `request` can read; the task and
+//! policy revisions sent are the current ones, as a Linux launch sends
+//! them, and the service refuses them when they are no longer the ones
+//! the claim pinned.
 use super::super::{CliOutput, LOST_EXIT};
 use super::{Answer, LiveLaunch, Refusal, RoleAccess, data_of, refused_by_service};
+use crate::run_loop::renewal;
 use anyhow::{Context, Result, ensure};
 use serde_json::{Map, Value, json};
 
@@ -26,6 +35,8 @@ pub const CANDIDATE_REFS: &str = "refs/agent-coordinator/candidates";
 const EVIDENCE: [&str; 3] = ["summary", "acceptance_evidence", "handoff"];
 /// The service's code for an attempt whose checkout is registered already.
 const REGISTERED: &str = "checkout_registered";
+/// The state of an attempt whose submission the service holds.
+const SUBMITTED: &str = "submitted";
 
 /// The commit a launch published and the commit's tree, as the remote
 /// holds them.
@@ -58,6 +69,10 @@ pub fn evidence(submission: &Map<String, Value>) -> Option<Map<String, Value>> {
     (known && whole).then(|| submission.clone())
 }
 
+/// A published candidate: its ref, what the remote holds there, and the
+/// commit it is built on.
+pub(super) type Candidate<'a> = (&'a str, &'a Published, &'a str);
+
 /// What the service says of the project and the task now.
 struct Facts {
     repository: String,
@@ -78,12 +93,33 @@ pub(super) struct Submitter<'a> {
 }
 
 impl Submitter<'_> {
-    /// Registers the clone and records the submission of `published` at
+    /// Records the submission of `candidate` with the launch's
+    /// `evidence`. A try the service did not take is answered as recorded
+    /// when the attempt is submitted all the same: an earlier try's
+    /// answer was lost.
+    pub fn submit(&self, evidence: Map<String, Value>, candidate: Candidate<'_>) -> Answer {
+        let answer = self.send(evidence, candidate);
+        match answer.refusal() {
+            Some(_) if self.recorded() => Answer::Data(json!({"submitted": true})),
+            _ => answer,
+        }
+    }
+
+    /// Whether the service holds a submission of the launch's attempt.
+    fn recorded(&self) -> bool {
+        let detail = self.access.api.task(self.project, &self.live.task);
+        let state = detail
+            .ok()
+            .and_then(|d| renewal::attempt_state(&d, &self.live.lease.attempt));
+        state.as_deref() == Some(SUBMITTED)
+    }
+
+    /// Registers the clone and posts the submission of `published` at
     /// `reference` on `base` with the launch's `evidence`.
-    pub fn submit(
+    fn send(
         &self,
         evidence: Map<String, Value>,
-        (reference, published, base): (&str, &Published, &str),
+        (reference, published, base): Candidate<'_>,
     ) -> Answer {
         let facts = match self.facts() {
             Ok(facts) => facts,
@@ -170,7 +206,7 @@ fn body(
     mut evidence: Map<String, Value>,
     facts: &Facts,
     live: &LiveLaunch,
-    (reference, published, base): (&str, &Published, &str),
+    (reference, published, base): Candidate<'_>,
 ) -> Value {
     let own = json!({
         "generation": live.lease.generation, "task_revision": facts.task_revision,

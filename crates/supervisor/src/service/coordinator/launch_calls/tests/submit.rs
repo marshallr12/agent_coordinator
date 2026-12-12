@@ -228,6 +228,42 @@ fn a_second_try_finds_the_clone_registered_and_submits_again() {
 }
 
 #[test]
+fn a_try_the_service_refuses_is_answered_recorded_once_the_attempt_is_submitted() {
+    let api = Arc::new(FakeApi {
+        name: "implementer",
+        broken: false,
+        state: "submitted",
+        asked: Mutex::default(),
+    });
+    let expired = json!({"error": {"code": "lease_expired", "message": "over"}});
+    let [projects, policy] = reads();
+    let cli = queued([projects, policy, output(5, expired, "")]);
+    let remote: Arc<Remote> = Arc::default();
+    let judge = Judge::new("p1", cloned())
+        .with_role(Role::Implementer, RoleAccess::new(api, Box::new(cli)))
+        .with_candidates(remote, "host-1");
+    let answer = judge.answer(&forward("l1", Role::Implementer, submit(evidence())));
+    assert_eq!(
+        answer,
+        Answer::Data(json!({"submitted": true})),
+        "{}",
+        wire(&answer)
+    );
+}
+
+/// The publication broker and the judge must name a launch's candidate
+/// ref alike, or no submission ever finds its candidate.
+#[cfg(windows)]
+#[test]
+fn the_judge_reads_the_ref_the_publication_broker_writes() {
+    use coordinator_local::candidate_push::HelperSpec;
+    let work = std::env::temp_dir();
+    let spec = HelperSpec::new("https://example.test/r.git", "t1", "l1", &work).unwrap();
+    assert_eq!(spec.reference(), REFERENCE);
+    assert_eq!(candidate_ref("t1", "l1"), REFERENCE);
+}
+
+#[test]
 fn a_registration_the_service_refuses_stops_the_submission() {
     let refused = json!({"error": {"code": "checkout_in_use", "message": "busy"}});
     let [projects, policy] = reads();
