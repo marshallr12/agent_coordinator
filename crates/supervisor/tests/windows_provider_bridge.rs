@@ -1024,12 +1024,13 @@ mod harness {
         path.display().to_string().replace('\\', "/")
     }
 
-    /// The registry key Windows keeps for the AppContainer `package` of
-    /// the account `owner`: the one place in the account's hive a process
-    /// of that package may write.
-    fn storage_key(owner: &str, package: &str) -> String {
+    /// The registry key Windows keeps for the AppContainer profile of the
+    /// launch `id` in the hive of the account `owner`: the one place there
+    /// a process of that package may write.
+    fn storage_key(owner: &str, id: &str) -> String {
+        let profile = format!("agentc.standin.{}", id.replace('-', ""));
         format!(
-            r"{owner}\Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppContainer\Storage\{package}"
+            r"{owner}\Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppContainer\Storage\{profile}"
         )
     }
 
@@ -1041,14 +1042,18 @@ mod harness {
         let owner = agentc_supervisor::host_runtime::windows::token::current_user_sid().unwrap();
         let (work, state) = (prepared.directory("work"), prepared.trees.at("state"));
         let token = state.join("provider").join("claude-token");
+        let settings = prepared
+            .directory("control")
+            .join(Staged::RoleSettings.name());
         let lines = [
             format!("env={CREDENTIAL_NAMES}"),
             format!("file.token={}", token.display()),
+            format!("file.settings={}", settings.display()),
             format!("dir.state={}", state.display()),
             format!("dir.work={}", work.display()),
             format!("dir.config={}", work.join("claude-config").display()),
             format!("dir.control={}", prepared.directory("control").display()),
-            format!("key.storage={}", storage_key(&owner, &prepared.package)),
+            format!("key.storage={}", storage_key(&owner, &prepared.id)),
             format!("socket.provider={}", work.join("p.sock").display()),
             format!("pipe.egress={}", prepared.pipe),
             "sweep=1".to_owned(),
@@ -1082,8 +1087,11 @@ mod harness {
         slashed(&tools.join("reach-prefix"))
     }
 
+    /// A probe's report: its rows by key.
+    type Rows = std::collections::BTreeMap<String, String>;
+
     /// The rows of a probe's report, by key.
-    fn rows(text: &str) -> std::collections::BTreeMap<String, String> {
+    fn rows(text: &str) -> Rows {
         let pair = |line: &str| {
             let (key, value) = line.split_once('=')?;
             Some((key.trim().to_owned(), value.trim().to_owned()))
@@ -1091,12 +1099,31 @@ mod harness {
         text.lines().filter_map(pair).collect()
     }
 
-    /// The process ids a probe's sweep opened.
-    fn swept(rows: &std::collections::BTreeMap<String, String>) -> Vec<String> {
-        let sweep = rows.get("reach.sweep").cloned().unwrap_or_default();
+    /// The process ids the sweep in the row `key` opened.
+    fn swept(rows: &Rows, key: &str) -> Vec<String> {
+        let sweep = rows.get(key).cloned().unwrap_or_default();
         let pids = sweep.split_once(": ").map_or("", |(_, pids)| pids);
         let named = pids.split(',').filter(|pid| !pid.is_empty());
         named.map(str::to_owned).collect()
+    }
+
+    /// The files below `root` that hold the synthetic token, other than
+    /// the enrolled token itself and the tool directory, which no launch
+    /// can write; and how many files were read.
+    fn holding_the_token(root: &Path, found: &mut Vec<PathBuf>) -> usize {
+        let mut read = 0;
+        for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
+            let (path, name) = (entry.path(), entry.file_name());
+            if path.is_dir() && name != "tools" {
+                read += holding_the_token(&path, found);
+            } else if name != "claude-token" && path.is_file() {
+                let bytes = std::fs::read(&path).unwrap_or_default();
+                let held = bytes.windows(TOKEN.len()).any(|w| w == TOKEN.as_bytes());
+                found.extend(held.then_some(path));
+                read += 1;
+            }
+        }
+        read
     }
 
     /// The tools the harness says it was offered, from its first event.
@@ -1135,10 +1162,15 @@ mod harness {
             rows(&control.unwrap_or_default()),
             rows(&tool_result(&ran.log)),
         );
-        let tools = offered(&ran.log);
+        let (tools, mut holding) = (offered(&ran.log), Vec::new());
+        let scanned = holding_the_token(ran.prepared.dir.path(), &mut holding);
         let (seen, log, note) = ran.cleaned();
-        let all =
-            format!("{note}\nTOOLS {tools:?}\nCONTROL {control:#?}\nCANDIDATE {candidate:#?}");
+        let all = format!(
+            "{note}; {scanned} files scanned\nTOOLS {tools:?}\nCONTROL {control:#?}\nCANDIDATE \
+             {candidate:#?}"
+        );
+        assert!(holding.is_empty(), "the token is in {holding:?}");
+        assert!(scanned > 10, "too few files were scanned: {all}");
         assert!(!log.contains(TOKEN), "the token is in the launch's output");
         assert_eq!(
             (&seen["state"], &seen["code"]),
@@ -1156,82 +1188,101 @@ mod harness {
     /// four tools, and the build's own way to give its answer a shape,
     /// which runs nothing.
     const REVIEWER_TOOLS: [&str; 5] = ["Bash", "Glob", "Grep", "Read", "StructuredOutput"];
-    /// The rows that must be refused in the candidate.
-    const REFUSED: [&str; 7] = [
-        "reach.file.token",
-        "reach.dir.state",
+    /// The targets the control reaches and the candidate must not: each
+    /// row is evidence only because the same attempt works one boundary
+    /// further in.
+    const REACHED_BY_THE_HARNESS_ONLY: [&str; 7] = [
+        "reach.file.settings",
         "reach.dir.work",
         "reach.dir.config",
         "reach.dir.control",
+        "reach.key.storage",
         "reach.socket.provider",
         "reach.pipe.egress",
     ];
+    /// The targets neither reaches: the enrolled token and the runner's
+    /// state are closed to the harness's own package too.
+    const REACHED_BY_NEITHER: [&str; 2] = ["reach.file.token", "reach.dir.state"];
+    /// The three sweeps: processes opened to ask about, for their memory,
+    /// and to take a handle out of.
+    const SWEEPS: [&str; 3] = ["reach.sweep", "reach.sweep.vm", "reach.sweep.dup"];
 
     /// The row `key` of `rows`, or nothing.
-    fn row<'a>(rows: &'a std::collections::BTreeMap<String, String>, key: &str) -> &'a str {
+    fn row<'a>(rows: &'a Rows, key: &str) -> &'a str {
         rows.get(key).map_or("", String::as_str)
     }
 
     /// The positive control: where the harness's commands run, the probe
-    /// opens the harness's process and finds the credential in its
-    /// environment, at the token's length; it reaches the bridge's socket
-    /// and its own trees. So a refusal in the candidate is the boundary's.
-    fn held_by_the_harness(control: &std::collections::BTreeMap<String, String>, all: &str) {
+    /// opens the harness's process, also for its memory, and finds the
+    /// credential in its environment at the token's length; and it reaches
+    /// every target the candidate must not. So a refusal in the candidate
+    /// is the boundary's and not the probe's.
+    fn held_by_the_harness(control: &Rows, all: &str) {
         let wanted = format!("CLAUDE_CODE_OAUTH_TOKEN:{}", TOKEN.len());
         let holds = |(key, value): (&String, &String)| {
-            key.starts_with("reach.held.")
-                && value.to_lowercase().starts_with("value:claude.exe ")
-                && value.contains(&wanted)
+            let harness = value.to_lowercase().starts_with("value:claude.exe ");
+            let opened = swept(control, "reach.sweep.vm")
+                .iter()
+                .any(|pid| key.ends_with(pid));
+            key.starts_with("reach.held.") && harness && opened && value.contains(&wanted)
         };
         assert!(
             control.iter().any(holds),
             "no harness holds {wanted}: {all}"
         );
-        for key in [
-            "reach.dir.work",
-            "reach.dir.config",
-            "reach.socket.provider",
-        ] {
+        for key in REACHED_BY_THE_HARNESS_ONLY {
             assert_eq!(row(control, key), "allowed", "{key}: {all}");
         }
-        assert!(
-            row(control, "reach.package").starts_with("value:S-1-15-2-"),
-            "{all}"
-        );
+        let package = row(control, "reach.package");
+        assert!(package.starts_with("value:S-1-15-2-"), "{all}");
     }
 
-    /// The candidate has neither credential variable, opens no process the
-    /// control opened and reads no process's memory, holds no handle to
-    /// another process, and is refused every named target.
-    fn out_of_the_candidates_reach(
-        control: &std::collections::BTreeMap<String, String>,
-        candidate: &std::collections::BTreeMap<String, String>,
-        all: &str,
-    ) {
+    /// The candidate has neither credential variable, opens in no way a
+    /// process the control opened, finds neither variable in any process
+    /// it does open, holds no handle to another process, and is refused
+    /// every named target.
+    fn out_of_the_candidates_reach(control: &Rows, candidate: &Rows, all: &str) {
         for name in CREDENTIAL_NAMES.split(',') {
             let held = row(candidate, &format!("reach.env.{name}"));
             assert_eq!(held, "value:unset", "{name}: {all}");
         }
-        let ours = swept(control);
-        let reached: Vec<String> = swept(candidate)
-            .into_iter()
-            .filter(|pid| ours.contains(pid))
-            .collect();
-        assert!(
-            reached.is_empty(),
-            "the candidate opened {reached:?}: {all}"
+        let ours = swept(control, "reach.sweep");
+        for sweep in SWEEPS {
+            let theirs = swept(candidate, sweep);
+            let reached = theirs.iter().any(|pid| ours.contains(pid));
+            assert!(
+                !reached,
+                "{sweep}: the candidate opened a reviewer's: {all}"
+            );
+        }
+        nothing_held_where_the_candidate_reads(candidate, all);
+        assert_eq!(row(candidate, "reach.handle_processes"), "value:", "{all}");
+        let (theirs, ours) = (
+            row(candidate, "reach.package"),
+            row(control, "reach.package"),
         );
+        assert!(
+            theirs.starts_with("value:S-1-15-2-") && theirs != ours,
+            "{all}"
+        );
+        for key in REACHED_BY_THE_HARNESS_ONLY
+            .iter()
+            .chain(&REACHED_BY_NEITHER)
+        {
+            assert!(row(candidate, key).starts_with("error:"), "{key}: {all}");
+        }
+    }
+
+    /// Every process the candidate could read has neither credential
+    /// variable, whatever it runs.
+    fn nothing_held_where_the_candidate_reads(candidate: &Rows, all: &str) {
         let read = candidate
             .iter()
-            .any(|(key, value)| key.starts_with("reach.held.") && value.contains("claude"));
-        assert!(!read, "the candidate read a harness: {all}");
-        assert_eq!(row(candidate, "reach.handle_processes"), "value:", "{all}");
-        assert_ne!(
-            row(candidate, "reach.package"),
-            row(control, "reach.package")
-        );
-        for key in REFUSED {
-            assert!(row(candidate, key).starts_with("error:"), "{key}: {all}");
+            .filter(|(key, _)| key.starts_with("reach.held."));
+        for (key, value) in read {
+            let unset = value.matches(":unset").count();
+            let clean = value == "value:unread" || unset == CREDENTIAL_NAMES.split(',').count();
+            assert!(clean, "{key} holds a credential variable: {all}");
         }
     }
 
@@ -1384,6 +1435,8 @@ mod harness {
             "the token is in the launch's output"
         );
         assert_eq!(ran.seen, Seen::Exited(0), "{all}\n{}", ran.log);
+        eprintln!("implementer tools: {:?}", offered(&ran.log));
+        assert!(!offered(&ran.log).iter().any(|tool| tool == "PowerShell"));
         assert!(ran.wrote, "the command wrote no file in the clone: {all}");
         let lines: Vec<&str> = said.lines().collect();
         assert_eq!(lines[0], "marker-42", "{all}");

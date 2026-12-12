@@ -17,8 +17,10 @@
 //! - `key.NAME=SID\PATH`: a registry key below `HKEY_USERS` to open,
 //! - `pipe.NAME=PATH` and `socket.NAME=PATH`: a named pipe and a
 //!   Unix-domain socket file to connect to,
-//! - `sweep=1`: try every process id, and read the environment of each
-//!   process that opens ([`held`]).
+//! - `sweep=1`: try every process id in each of the three ways, and read
+//!   the environment of each process that opens ([`held`]).
+//!
+//! A pipe is opened as a broker's client opens it.
 //!
 //! No row ever holds a byte of a credential: a variable is reported as set
 //! with its length, whether it is this process's or one read out of
@@ -101,7 +103,7 @@ fn objects(spec: &Spec, report: &mut Report) {
         ("file", |path| open_for_read(Path::new(path))),
         ("dir", |path| files::list(Path::new(path))),
         ("key", registry::open_for_query),
-        ("pipe", ipc::connect),
+        ("pipe", ipc::connect_broker),
         ("socket", unix_socket::connect_existing),
     ];
     for (kind, attempt) in kinds {
@@ -134,10 +136,11 @@ fn processes(spec: &Spec, report: &mut Report) {
 /// and whether its environment holds the named variables, or `unread` when
 /// its memory stayed closed.
 fn swept(spec: &Spec, report: &mut Report) {
-    let opened = sweep();
-    let ids: Vec<String> = opened.iter().map(u32::to_string).collect();
-    let summary = format!("opened {}: {}", ids.len(), ids.join(","));
-    report.value("reach.sweep", &summary);
+    let opened = sweep(RIGHTS[0].1);
+    report.value("reach.sweep", &summary(&opened));
+    for (right, access) in &RIGHTS[1..] {
+        report.value(&format!("reach.sweep.{right}"), &summary(&sweep(*access)));
+    }
     let names: Vec<&str> = spec.get("env").unwrap_or_default().split(',').collect();
     for pid in opened {
         let said = held::describe(pid, &names).unwrap_or_else(|| "unread".to_owned());
@@ -145,11 +148,17 @@ fn swept(spec: &Spec, report: &mut Report) {
     }
 }
 
-/// Every other process this context can open to ask about, by id: a
+/// How many processes a sweep opened, and their ids.
+fn summary(opened: &[u32]) -> String {
+    let ids: Vec<String> = opened.iter().map(u32::to_string).collect();
+    format!("opened {}: {}", ids.len(), ids.join(","))
+}
+
+/// Every other process this context can open with `access`, by id: a
 /// harness's process nobody named would still be found here.
-fn sweep() -> Vec<u32> {
+fn sweep(access: u32) -> Vec<u32> {
     let own = std::process::id();
-    let reached = |pid: &u32| *pid != own && ffi::open_process(RIGHTS[0].1, *pid).is_ok();
+    let reached = |pid: &u32| *pid != own && ffi::open_process(access, *pid).is_ok();
     (4..SWEEP_END).step_by(4).filter(reached).collect()
 }
 
