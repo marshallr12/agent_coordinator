@@ -97,6 +97,23 @@ fn the_recorded_harness_works_as_a_planned_implementer_behind_the_bridge() {
     in_a_new_session("harness");
 }
 
+/// The recorded Claude Code build, planned as a reviewer launch of the
+/// loop is and prepared by a real runner with its candidate, completes a
+/// conversation against the fake Messages API behind the bridge. Its Bash
+/// tool's command runs through the reviewer's prefix and the shim in the
+/// candidate's boundary, in the source tree: its output and error reach
+/// the harness, and it gets neither the harness's token nor a way to the
+/// provider. The token is synthetic and nothing leaves the host. It needs
+/// what the implementer's test needs; without it, it checks nothing.
+#[test]
+fn the_recorded_harness_reviews_through_the_shim_into_its_candidate() {
+    if std::env::var_os(CLAUDE).is_none() || std::env::var_os(SHELL).is_none() {
+        eprintln!("{CLAUDE} or {SHELL} is not set: NOTHING was checked");
+        return;
+    }
+    in_a_new_session("reviewer");
+}
+
 /// The child's side. Ignored so that it runs only when a test above starts
 /// it, with its role, in a new logon session or inside a launch.
 #[test]
@@ -107,6 +124,7 @@ fn child_in_a_new_logon_session() {
         "refused" => refused(),
         "lost" => lost(),
         "harness" => harness::behind_the_bridge(),
+        "reviewer" => harness::through_the_shim(),
         "client" => client(),
         other => panic!("no such role: {other}"),
     });
@@ -419,9 +437,11 @@ mod harness {
     use agentc_supervisor::host_runtime::windows::egress_broker::{Upstream, connect_first};
     use agentc_supervisor::host_runtime::windows::harness::{self, Harnessed};
     use agentc_supervisor::host_runtime::windows::launcher::Staged;
+    use agentc_supervisor::host_runtime::windows::runner::{Request, Runner, answer};
     use agentc_supervisor::profile::{Harness, Role};
     use agentc_supervisor::provider_bridge::PROVIDER_HOST;
     use agentc_supervisor::run_loop::{Launch as Planned, Suggestion};
+    use serde_json::json;
     use std::net::{SocketAddr, TcpListener, TcpStream};
     use std::sync::atomic::AtomicUsize;
     use std::sync::{Arc, Mutex};
@@ -534,9 +554,9 @@ mod harness {
     }
 
     /// The tool directory as the planner expects it, readable by
-    /// `package`: this program, the harness, and the shell twice.
-    fn tools(trees: &Trees, package: &str) -> PathBuf {
-        let tools = client_tools(trees, &[package]);
+    /// `packages`: this program, the harness, and the shell twice.
+    fn tools(trees: &Trees, packages: &[&str]) -> PathBuf {
+        let tools = client_tools(trees, packages);
         let shell = std::env::var_os(SHELL).unwrap();
         let program = env!("CARGO_BIN_EXE_agentc-supervisor");
         std::fs::copy(program, tools.join(harness::PROGRAM)).unwrap();
@@ -593,7 +613,7 @@ mod harness {
         let (spec, mut command) = planner.plan(&launch).unwrap();
         let id = launch.session_id.to_string();
         let package = launcher.prepare(&id, spec.clone()).unwrap().package_sid;
-        tools(&trees, &package);
+        tools(&trees, &[&package]);
         planner
             .admit(&launch)
             .expect("the recorded build is admitted");
@@ -642,6 +662,119 @@ mod harness {
             serde_json::from_str(results.next_back().unwrap_or("{}")).unwrap();
         let content = &line["message"]["content"][0]["content"];
         content.as_str().unwrap_or_default().to_owned()
+    }
+
+    /// One request to `runner`, which must not refuse it, and its answer.
+    fn ask(runner: &mut Runner, request: serde_json::Value) -> serde_json::Value {
+        let parsed = serde_json::from_value::<Request>(request.clone());
+        let outcome = parsed.map_err(anyhow::Error::from);
+        let said = answer(outcome.and_then(|request| runner.handle(request)));
+        assert_eq!(said["ok"], true, "{said} to {}", request["op"]);
+        said
+    }
+
+    /// Prepares `launch` at `runner` as a reviewer with the planner's
+    /// candidate, makes the tool directory for both packages, and stages
+    /// the planner's files and a prompt. Returns the reviewer's package.
+    fn prepare_reviewer(
+        runner: &mut Runner,
+        planner: &Harnessed,
+        trees: &Trees,
+        launch: &Planned,
+    ) -> String {
+        let (id, (spec, _)) = (launch.session_id.to_string(), planner.plan(launch).unwrap());
+        let candidate = planner.candidate(launch).unwrap();
+        let prepare = json!({"op": "prepare", "launch": id, "spec": spec, "candidate": candidate});
+        let prepared = ask(runner, prepare);
+        let package = prepared["package_sid"].as_str().unwrap();
+        tools(
+            trees,
+            &[package, prepared["candidate_package_sid"].as_str().unwrap()],
+        );
+        planner
+            .admit(launch)
+            .expect("the recorded build is admitted");
+        let mut files = planner.staged(launch).unwrap();
+        files.push((Staged::Prompt, "Reply with the single word done.\n".into()));
+        for (file, text) in files {
+            ask(
+                runner,
+                json!({"op": "stage", "launch": id, "file": file, "text": text}),
+            );
+        }
+        package.to_owned()
+    }
+
+    /// Plans a reviewer launch as the loop does, has a real runner prepare
+    /// it with its candidate, and runs it to its end with the fake
+    /// provider asking for `command`. Returns how it ended, its events and
+    /// a note.
+    fn review(command: &str) -> (serde_json::Value, String, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let (_fake, provider) = fake(dir.path(), command);
+        let (address, counts) = relay(provider);
+        let upstream = Arc::new(ToFake {
+            address,
+            asked: Mutex::new(Vec::new()),
+        });
+        let served = Served::through(&[PROVIDER_HOST], upstream.clone());
+        let (trees, launch) = (Trees::new(&dir), planned());
+        let mut runner = Runner::new(&trees.at("state")).unwrap();
+        let limits = trees.launch("limits").limits;
+        let planner = Harnessed::new(Role::Reviewer, &trees.at("tools"), dir.path(), limits);
+        let planner = planner.as_program(Path::new(env!("CARGO_BIN_EXE_agentc-supervisor")));
+        let (spec, mut command) = planner.plan(&launch).unwrap();
+        let (id, package) = (
+            launch.session_id.to_string(),
+            prepare_reviewer(&mut runner, &planner, &trees, &launch),
+        );
+        let admitted = Launch {
+            id: id.clone(),
+            spec,
+            package,
+        };
+        let pipe = pipe_path(&admit(&served, &admitted).pipe).unwrap();
+        command.environment.extend(fake_variables(&pipe));
+        let start = json!({"op": "start", "launch": id, "argv": command.argv,
+            "directory": command.directory, "environment": command.environment,
+            "output": command.output});
+        ask(&mut runner, start);
+        let wait = HARNESS_PATIENCE.as_millis() as u64;
+        let seen = ask(
+            &mut runner,
+            json!({"op": "observe", "launch": id, "wait_ms": wait}),
+        );
+        let log = std::fs::read_to_string(&command.output).unwrap_or_default();
+        let note = format!(
+            "{seen}; {} connections; hosts {:?}",
+            counts.total.load(Ordering::SeqCst),
+            upstream.asked.lock().unwrap(),
+        );
+        ask(
+            &mut runner,
+            json!({"op": "cleanup", "launch": id, "remove_directories": true}),
+        );
+        (seen, log, note)
+    }
+
+    /// Test (reviewer): see the test that starts it.
+    pub fn through_the_shim() -> String {
+        let work = "echo marker-$((6*7)); pwd; echo key=${ANTHROPIC_API_KEY:-unset}; \
+                    echo pipe=${AGENTC_EGRESS_PIPE:-unset}; echo oops >&2";
+        let (seen, log, note) = review(work);
+        let said = tool_result(&log);
+        let all = format!("{note}; said {said:?}; log {} bytes", log.len());
+        assert!(!log.contains(TOKEN), "the token is in the launch's output");
+        assert_eq!(
+            (&seen["state"], &seen["code"]),
+            (&json!("exited"), &json!(0)),
+            "{all}\n{log}"
+        );
+        let lines: Vec<&str> = said.lines().collect();
+        assert_eq!(lines[0], "marker-42", "{all}");
+        assert!(lines[1].ends_with("-source"), "{all}");
+        assert_eq!(&lines[2..], ["key=unset", "pipe=unset", "oops"], "{all}");
+        all
     }
 
     /// Test (harness): see the test that starts it.

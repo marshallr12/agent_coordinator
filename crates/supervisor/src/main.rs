@@ -825,6 +825,9 @@ fn windows_candidate_shell(command: &Commands) -> Option<u32> {
     else {
         return None;
     };
+    // A harness's shell hands this program its streams only in the C
+    // runtime's start-up table; without them the command's output is lost.
+    agentc_supervisor::host_runtime::windows::crt_streams::adopt();
     let wait = wait_seconds.map_or(BUSY_WAIT, std::time::Duration::from_secs);
     let shim = Shim {
         pipe: pipe.clone(),
