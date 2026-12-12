@@ -695,11 +695,13 @@ mod hand_in {
     use super::*;
     use agentc_supervisor::host_runtime::windows::clones::{CloneSettings, Clones};
     use agentc_supervisor::host_runtime::windows::launch_calls_pipe::LaunchCallsServer;
-    use agentc_supervisor::host_runtime::windows::launch_clone::{At, Origin};
+    use agentc_supervisor::host_runtime::windows::launch_clone::{self, At, Origin};
     use agentc_supervisor::host_runtime::windows::launch_coordinator_pipe::{
         self as coordinator_pipe, Caller, Route,
     };
     use agentc_supervisor::host_runtime::windows::process::Command;
+    use agentc_supervisor::host_runtime::windows::reader::create_directory;
+    use agentc_supervisor::host_runtime::windows::sddl;
     use agentc_supervisor::run_loop::lease::Lease;
     use agentc_supervisor::service::coordinator::candidates::RemoteCandidates;
     use agentc_supervisor::service::coordinator::launch_calls::{
@@ -854,6 +856,91 @@ mod hand_in {
         agentc-supervisor.exe windows-launch-submit --checkout . --input ../evidence.json; \
         echo submit=$?";
 
+    /// What the shell runs in the second launch, in the source tree the
+    /// candidate was checked out in: it reads the change, compares it
+    /// with the base in a copy of its own, and tries to write the tree.
+    const REVIEW: &str = "mkdir \"$SCRATCH/base\"; git log -1 --format=head=%H; cat change.txt; \
+        git diff --stat BASE..HEAD > \"$SCRATCH/diff\"; echo diff=$?; \
+        grep -c change.txt \"$SCRATCH/diff\"; \
+        git archive BASE | tar -x -C \"$SCRATCH/base\"; echo base=$?; \
+        test -e \"$SCRATCH/base/base.txt\"; echo base_file=$?; \
+        test -e \"$SCRATCH/base/change.txt\"; echo in_base=$?; \
+        echo x > planted.txt; echo write=$?; echo x >> .git/config; echo config=$?";
+
+    /// Checks the published candidate out as a reviewer's runner does,
+    /// in a tree `reviewer`'s package may only read, and runs [`REVIEW`]
+    /// there in that launch; returns what it printed.
+    fn reviewed(
+        launcher: &mut Launcher,
+        reviewer: &Launch,
+        tools: &Path,
+        sides: (&Origin, &str, &str),
+    ) -> String {
+        let (origin, reference, base) = sides;
+        let (me, work) = (
+            token::current_user_sid().unwrap(),
+            reviewer.spec.work.clone(),
+        );
+        let source = work.parent().unwrap().join("review-source");
+        let shared = sddl::shared_source(&me, &[&reviewer.package]).unwrap();
+        create_directory(&source, &shared).unwrap();
+        let revision = git(Path::new(&origin.url), &["rev-parse", reference]);
+        launch_clone::candidate(origin, (reference, &revision), &source).unwrap();
+        std::fs::create_dir(work.join("tmp")).unwrap();
+        let script = REVIEW.replace("BASE", base);
+        let shell = tools.join("sh.exe").display().to_string();
+        let command = Command {
+            argv: vec![shell, "-c".into(), script],
+            environment: scratch(environment(tools, &work, ["", ""]), &work),
+            output: work.join("out.log"),
+            directory: source.clone(),
+        };
+        launcher.start(&reviewer.id, &command, &[]).unwrap();
+        let seen = launcher
+            .observe(&reviewer.id, Duration::from_secs(120))
+            .unwrap();
+        let said = std::fs::read_to_string(&command.output).unwrap_or_default();
+        assert!(
+            !source.join("planted.txt").exists(),
+            "the tree was written: {said}"
+        );
+        format!("{seen:?}: head={revision} {said}")
+    }
+
+    /// `environment` with `SCRATCH` naming the temporary directory in
+    /// `work`: Windows replaces a contained process's own `TEMP`.
+    fn scratch(mut environment: BTreeMap<String, String>, work: &Path) -> BTreeMap<String, String> {
+        let temp = work.join("tmp").display().to_string();
+        environment.insert("SCRATCH".to_owned(), temp);
+        environment
+    }
+
+    /// Asserts what [`REVIEW`] printed: the candidate was read and
+    /// compared with a copy of the base, and the tree stayed as it was.
+    fn judged_readable(said: &str) {
+        let head = said
+            .split("head=")
+            .nth(1)
+            .and_then(|rest| rest.split_whitespace().next());
+        assert!(
+            said.contains(&format!("head={}\n", head.unwrap())),
+            "{said}"
+        );
+        for line in [
+            "change\n",
+            "diff=0\n1\n",
+            "base=0\n",
+            "base_file=0\n",
+            "in_base=1\n",
+        ] {
+            assert!(said.contains(line), "no {line:?} in {said}");
+        }
+        assert!(
+            !said.contains("write=0") && !said.contains("config=0"),
+            "{said}"
+        );
+    }
+
     /// A directory of the drive's root whose attributes every
     /// less-privileged package may read: Git reads those of every
     /// directory above a repository.
@@ -942,7 +1029,8 @@ mod hand_in {
         let dir = root();
         let (trees, mut launcher) = (Trees::new(&dir), Launcher::new().unwrap());
         let launch = prepare(&mut launcher, &trees, &id("implementer"));
-        let tools = client_tools(&trees, &[&launch.package]);
+        let reviewer = prepare(&mut launcher, &trees, &id("reviewer"));
+        let tools = client_tools(&trees, &[&launch.package, &reviewer.package]);
         fill(&tools);
         let repository = Repository::new(&trees, &tools);
         let services = Services::start(&trees, &repository.remote);
@@ -954,7 +1042,7 @@ mod hand_in {
             name: "Launch".into(),
             email: "launch@example.invalid".into(),
         };
-        let base = cloned(origin, &launch.spec.work.join("clone"));
+        let base = cloned(origin.clone(), &launch.spec.work.join("clone"));
         let judged = judged(
             &launch,
             &base,
@@ -983,7 +1071,15 @@ mod hand_in {
         );
         recorded(&judged, &repository.remote, &reference, &base);
         launcher.cleanup(&launch.id).unwrap();
-        said.replace('\n', " | ")
+        let read = reviewed(
+            &mut launcher,
+            &reviewer,
+            &tools,
+            (&origin, &reference, &base),
+        );
+        judged_readable(&read);
+        launcher.cleanup(&reviewer.id).unwrap();
+        format!("{said} || {read}").replace('\n', " | ")
     }
 
     /// Asserts that the judge registered the clone and posted the launch's

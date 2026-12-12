@@ -27,6 +27,7 @@ use super::stand_in::{StandIn, StandInSettings};
 use crate::host_runtime::HostRuntime;
 use crate::profile::{Harness, Role};
 use crate::run_loop::lease::Lease;
+use crate::run_loop::review::ReviewDriver;
 use crate::run_loop::{Driver, Launch};
 use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -386,6 +387,8 @@ pub struct LoopDriver<H: HostRuntime, W: Work, P: Pace> {
     /// The length of each held launch's output when it was last seen to
     /// change, and when that was; forgotten with the launch.
     written: RefCell<BTreeMap<Uuid, (u64, i64)>>,
+    /// The host's reviewer side; `None` on a host that reviews nothing.
+    reviewer: Option<Box<dyn ReviewDriver>>,
 }
 
 impl<H: HostRuntime, W: Work, P: Pace> LoopDriver<H, W, P> {
@@ -403,6 +406,7 @@ impl<H: HostRuntime, W: Work, P: Pace> LoopDriver<H, W, P> {
             quiet_hours: QuietHours::default(),
             refused: None,
             written: RefCell::default(),
+            reviewer: None,
         }
     }
 
@@ -437,6 +441,13 @@ impl<H: HostRuntime, W: Work, P: Pace> LoopDriver<H, W, P> {
     /// until just before its release.
     pub fn with_authority(mut self, authority: Arc<Authority>) -> Self {
         self.authority = Some(authority);
+        self
+    }
+
+    /// This driver, taking reviews through `reviewer` before each poll for
+    /// a task, when the loop's settings say it reviews.
+    pub fn with_reviewer(mut self, reviewer: Box<dyn ReviewDriver>) -> Self {
+        self.reviewer = Some(reviewer);
         self
     }
 
@@ -515,6 +526,14 @@ impl<H: HostRuntime, W: Work, P: Pace> Driver for LoopDriver<H, W, P> {
     /// No repository is cloned on the supervisor's side.
     fn instructions(&mut self, _launch: &Launch) -> Vec<(String, String)> {
         Vec::new()
+    }
+
+    /// The reviewer side the service was built with, if any.
+    fn reviewer(&mut self) -> Option<&mut dyn ReviewDriver> {
+        match &mut self.reviewer {
+            Some(reviewer) => Some(reviewer.as_mut()),
+            None => None,
+        }
     }
 
     /// A launch on this host holds no coordinator credential and hands

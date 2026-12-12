@@ -39,10 +39,9 @@ in its own temporary directory, `$TEMP`.
    a check you could not run does not by itself block approval; a check you
    ran that fails does, unless you prove the failure is on the base too. To
    prove that, run the same command on a copy of `{{base}}` and keep both
-   results. The tree cannot hold a second worktree, so make the copy in
-   your temporary directory:
-   `git clone --quiet --no-checkout . "$TEMP/base"`, then
-   `git -C "$TEMP/base" checkout --quiet {{base}}`.
+   results. The tree cannot hold a second worktree, so unpack the base's
+   files in your temporary directory:
+   `mkdir "$TEMP/base" && git archive {{base}} | tar -x -C "$TEMP/base"`.
 3. Check every acceptance criterion against the code and what you ran. Read
    the submission's evidence, but verify it rather than trust it: recompute
    any figure from the tree or from your own runs, and treat a claim you

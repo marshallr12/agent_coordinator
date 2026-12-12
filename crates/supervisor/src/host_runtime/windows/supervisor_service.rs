@@ -27,7 +27,7 @@
 //! pipe.
 use super::Planner;
 use super::authority_pipe::AuthorityServer;
-use super::harness_launches::{self, Submissions};
+use super::harness_launches::{self, ReviewerSide, Submissions};
 use super::job::Limits;
 use super::launch_calls_pipe::LaunchCallsServer;
 use super::launcher::LaunchSpec;
@@ -40,6 +40,7 @@ use super::text::wide;
 use crate::config::Config;
 use crate::host_runtime::{HostRuntime, Refusing};
 use crate::run_loop::Launch;
+use crate::run_loop::review::ReviewDriver;
 use crate::service::authority::{AttemptReader, Authority};
 use crate::service::caps::Caps;
 use crate::service::coordinator::launch_calls::{Answerer, Judge, Live, Role, RoleAccess};
@@ -167,6 +168,7 @@ fn with_coordinator(
         host,
         access,
         api,
+        reviewer: None,
     };
     if !settings.harness.enabled {
         let fixture = Fixture::coordinator(&settings.coordinator).holding(held);
@@ -174,8 +176,9 @@ fn with_coordinator(
     }
     let remote = &config.windows_publication.remote;
     let branch = harness_launches::target_branch(&*run.api, &settings.coordinator, remote)?;
-    let planner = harness_launches::planner(settings, &branch).holding(held);
+    let planner = harness_launches::planner(settings, &branch).holding(held.clone());
     let candidates = harness_launches::candidates(settings, remote);
+    let run = run.reviewing(remote, &branch, held)?;
     run.launching(planner, Some(candidates), pace)
 }
 
@@ -187,9 +190,36 @@ struct Coordinated<'a> {
     host: &'a Host,
     access: Access,
     api: Arc<ServiceApi>,
+    /// The host's reviewer side, when it has one.
+    reviewer: Option<Box<dyn ReviewDriver>>,
 }
 
 impl Coordinated<'_> {
+    /// This loop, also taking reviews of candidates in `remote`, whose
+    /// work lands on `branch`, when a reviewer credential is installed
+    /// and a reviewer runner is named. `held` are the host's credentials.
+    fn reviewing(mut self, remote: &str, branch: &str, held: Vec<String>) -> Result<Self> {
+        let coordinator = &self.settings.coordinator;
+        let (api, cli) = (
+            self.access.reviewer_api()?,
+            self.access.reviewer_cli(coordinator),
+        );
+        let (Some(api), Some(cli)) = (api, cli) else {
+            return Ok(self);
+        };
+        let side = ReviewerSide {
+            api: Arc::new(api),
+            cli,
+            remote,
+            branch,
+            held,
+            signal: self.host.shared_signal(),
+            config: self.config,
+        };
+        self.reviewer = harness_launches::reviewer(self.settings, side);
+        Ok(self)
+    }
+
     /// Runs the loop with launches planned by `planner`. The authority
     /// pipe reads each attempt from the coordinator, and the launch-calls
     /// pipe answers each launch's own coordinator calls while the loop
@@ -215,9 +245,14 @@ impl Coordinated<'_> {
         }
         let _calls = Serving::launch_calls(settings, Arc::new(judge))?;
         let signal = self.host.shared_signal();
-        let driver = LoopDriver::new(recorded, work, pace, signal).with_live(live);
+        let mut driver = LoopDriver::new(recorded, work, pace, signal).with_live(live);
+        let mut config = self.config.clone();
+        config.run.reviewer = self.reviewer.is_some();
+        if let Some(reviewer) = self.reviewer {
+            driver = driver.with_reviewer(reviewer);
+        }
         let reader = Box::new(Reader::new(project, self.api));
-        run_with_authority(driver.with_limits(settings), settings, reader, self.config)
+        run_with_authority(driver.with_limits(settings), settings, reader, &config)
     }
 }
 

@@ -1,7 +1,7 @@
 //! What the supervisor and runner services make from
 //! `[windows_supervisor.harness]` (phase 8, step 8d): the implementer's
-//! harness planner, the reader of published candidates, and a runner's
-//! clone settings.
+//! harness planner, the reader of published candidates, the reviewer side
+//! and a runner's clone settings.
 //!
 //! All three use one repository, `[windows_publication] remote`: the
 //! runner clones it, the publication broker pushes candidates to it and
@@ -10,14 +10,19 @@
 //! ([`target_branch`]), since the service accepts a submission for no
 //! other.
 use super::clones::CloneSettings;
-use super::harness::Harnessed;
-use super::launch_clone::Origin;
+use super::harness::{Harnessed, Reviewed};
+use super::launch_clone::{At, Origin};
+use super::remote::{PipeLink, RemoteHost};
 use super::supervisor_service::limits_of;
 use crate::config::Config;
 use crate::profile::Role;
-use crate::service::coordinator::candidates::RemoteCandidates;
+use crate::run_loop::review::ReviewDriver;
+use crate::service::coordinator::ProcessCli;
+use crate::service::coordinator::candidates::{CleanClones, RemoteCandidates};
 use crate::service::coordinator::launch_calls::Candidates;
+use crate::service::coordinator::reviews::{HostReviewer, Naming, Parts, ReviewApi, Tick};
 use crate::service::coordinator::{Api, CoordinatorSettings};
+use crate::service::lifecycle::Signal;
 use crate::service::supervisor::SupervisorSettings;
 use anyhow::{Context, Result, ensure};
 use std::sync::Arc;
@@ -84,6 +89,96 @@ pub fn candidates(settings: &SupervisorSettings, remote: &str) -> Submissions {
     let store = settings.state_dir.join(STORE);
     let reader = RemoteCandidates::new(remote, &store).with_git(&harness.git());
     (Arc::new(reader), harness.workstation())
+}
+
+/// The name of the directory, in the supervisor's state directory, where
+/// the clean clones of review claims are made.
+const CHECKOUTS: &str = "review-checkouts";
+
+/// What the reviewer side is made from besides the settings.
+pub struct ReviewerSide<'a> {
+    /// The reviewer's reads and its CLI.
+    pub api: Arc<dyn ReviewApi>,
+    pub cli: ProcessCli,
+    /// The repository and the branch its work lands on.
+    pub remote: &'a str,
+    pub branch: &'a str,
+    /// The host's coordinator credentials, which no launch may carry.
+    pub held: Vec<String>,
+    pub signal: Arc<Signal>,
+    pub config: &'a Config,
+}
+
+/// The host's reviewer side: reviews are claimed with the reviewer's
+/// credential and their launches run at the reviewer runner, each in the
+/// candidate its review names. `None` when no reviewer runner is named.
+pub fn reviewer(
+    settings: &SupervisorSettings,
+    side: ReviewerSide<'_>,
+) -> Option<Box<dyn ReviewDriver>> {
+    let (pipe, sid) = settings.reviewer_runner()?;
+    let harness = &settings.harness;
+    let reviewed = Reviewed::default();
+    let (tools, root) = (&harness.tools_dir, &harness.launch_root);
+    let planner = Harnessed::new(Role::Reviewer, tools, root, limits_of(&settings.caps));
+    let planner = planner
+        .with_git(&harness.git_dir)
+        .holding(side.held.clone());
+    let host = RemoteHost::new(
+        planner.reviewing(reviewed.clone()),
+        PipeLink::new(pipe, sid),
+    );
+    let cli = side.cli.clone().with_git(&harness.git_dir);
+    let parts = parts(settings, side, reviewed);
+    Some(Box::new(HostReviewer::new(host, cli, parts)))
+}
+
+/// What the reviewer is made of besides its host and CLI: its clean
+/// clones come from the candidate reader's repository, its launches are
+/// told their candidate through `reviewed`, and a wait ends when the
+/// service is asked to stop.
+fn parts(settings: &SupervisorSettings, side: ReviewerSide<'_>, reviewed: Reviewed) -> Parts {
+    let harness = &settings.harness;
+    let store = settings.state_dir.join(STORE);
+    let reader = RemoteCandidates::new(side.remote, &store).with_git(&harness.git());
+    let branch = side.branch.to_owned();
+    Parts {
+        project: settings.coordinator.project_id.clone(),
+        api: side.api,
+        checkouts: Box::new(CleanClones { reader, branch }),
+        work: settings.state_dir.join(CHECKOUTS),
+        workstation: harness.workstation(),
+        name: naming(reviewed),
+        tick: tick(side.signal),
+        config: side.config.clone(),
+    }
+}
+
+/// Names in `reviewed` the candidate a review's launch judges, or
+/// forgets the launch.
+fn naming(reviewed: Reviewed) -> Naming {
+    Box::new(move |session, candidate| match candidate {
+        Some((reference, revision)) => {
+            let (reference, revision) = (reference.to_owned(), revision.to_owned());
+            reviewed.name(
+                session,
+                At::Candidate {
+                    reference,
+                    revision,
+                },
+            );
+        }
+        None => reviewed.forget(session),
+    })
+}
+
+/// Waits a second between looks at a reviewer launch, and says to go on
+/// until `signal` holds a stop or preshutdown request.
+fn tick(signal: Arc<Signal>) -> Tick {
+    Box::new(move || {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        !(signal.stop_requested() || signal.preshutdown_requested())
+    })
 }
 
 /// What a runner clones for its launches: nothing unless the harness is
@@ -161,5 +256,29 @@ mod tests {
         assert!(settings.git_dir.unwrap().ends_with(r"git\bin"));
         config.windows_publication.remote.clear();
         assert_eq!(clone_settings(&config), None);
+    }
+    #[test]
+    fn a_reviews_candidate_reaches_its_launchs_planner_until_it_is_forgotten() {
+        use super::super::Planner;
+        use crate::run_loop::{Launch, Suggestion};
+        let (settings, reviewed) = (SupervisorSettings::default(), Reviewed::default());
+        let (tools, root) = (&settings.harness.tools_dir, &settings.harness.launch_root);
+        let planner = Harnessed::new(Role::Reviewer, tools, root, limits_of(&settings.caps));
+        let (planner, name) = (planner.reviewing(reviewed.clone()), naming(reviewed));
+        let suggestion = Suggestion {
+            task: "t".into(),
+            revision: 1,
+            title: String::new(),
+        };
+        let launch = Launch::plan(&Config::default(), "p", suggestion);
+        assert_eq!(planner.clone_at(&launch), None);
+        name(launch.session_id, Some(("refs/x", "abc")));
+        let named = At::Candidate {
+            reference: "refs/x".into(),
+            revision: "abc".into(),
+        };
+        assert_eq!(planner.clone_at(&launch), Some(named));
+        name(launch.session_id, None);
+        assert_eq!(planner.clone_at(&launch), None);
     }
 }
