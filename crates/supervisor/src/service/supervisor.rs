@@ -370,6 +370,9 @@ pub struct LoopDriver<H: HostRuntime, W: Work, P: Pace> {
     /// The admission refusal last recorded, so the ledger gets one line
     /// when the reason changes and not one per poll.
     refused: Option<String>,
+    /// The length of the running launch's output when it last grew, and
+    /// when that was seen; one launch runs at a time.
+    written: std::cell::Cell<(u64, i64)>,
 }
 
 impl<H: HostRuntime, W: Work, P: Pace> LoopDriver<H, W, P> {
@@ -386,6 +389,7 @@ impl<H: HostRuntime, W: Work, P: Pace> LoopDriver<H, W, P> {
             caps: Caps::default(),
             quiet_hours: QuietHours::default(),
             refused: None,
+            written: std::cell::Cell::new((0, 0)),
         }
     }
 
@@ -498,9 +502,10 @@ impl<H: HostRuntime, W: Work, P: Pace> Driver for LoopDriver<H, W, P> {
         Vec::new()
     }
 
-    /// No harness reads a prompt.
-    fn install_prompt(&mut self, _launch: &Launch, _prompt: &str) -> Result<()> {
-        Ok(())
+    /// The host places the prompt, when the launch's harness reads one:
+    /// the supervisor cannot write a launch's files itself.
+    fn install_prompt(&mut self, launch: &Launch, prompt: &str) -> Result<()> {
+        self.host.stage_prompt(launch, prompt)
     }
 
     /// Claims, and holds the launch's attempt for the broker's questions.
@@ -515,10 +520,21 @@ impl<H: HostRuntime, W: Work, P: Pace> Driver for LoopDriver<H, W, P> {
         Ok(())
     }
 
-    /// No harness writes events, so a launch counts as active while it
-    /// runs; `[run] budget_minutes` still bounds it.
-    fn last_event_ms(&self, _launch: &Launch) -> Option<i64> {
-        Some(self.pace.now_ms())
+    /// When the launch's harness last wrote, as far as the host can say:
+    /// when its output was last seen longer than before. A launch whose
+    /// output the host does not read (a fixture's) counts as active while
+    /// it runs; `[run] budget_minutes` still bounds it.
+    fn last_event_ms(&self, launch: &Launch) -> Option<i64> {
+        let now = self.pace.now_ms();
+        let Some(size) = self.host.output_size(launch) else {
+            return Some(now);
+        };
+        let (seen, at) = self.written.get();
+        if size != seen || at == 0 {
+            self.written.set((size, now));
+            return Some(now);
+        }
+        Some(at)
     }
 
     /// Renews, holding the attempt as the renewal describes it.
@@ -579,10 +595,10 @@ impl<H: HostRuntime, W: Work, P: Pace> Driver for LoopDriver<H, W, P> {
         self.work.available(self.pace.now_ms())
     }
 
-    /// A launch on this host leaves no event stream on the supervisor's
-    /// side.
-    fn events(&self, _launch: &Launch) -> Option<Vec<u8>> {
-        None
+    /// A harness launch's event stream, read by the host from where the
+    /// launch's output is kept; a fixture's launch has none.
+    fn events(&self, launch: &Launch) -> Option<Vec<u8>> {
+        self.host.output(launch)
     }
 
     fn stderr(&self, _launch: &Launch) -> Option<Vec<u8>> {

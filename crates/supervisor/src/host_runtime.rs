@@ -140,6 +140,25 @@ pub trait HostRuntime {
     /// Removes the launch's source tree and run directory, and says
     /// whether there was anything to remove.
     fn cleanup(&mut self, launch: &Launch) -> Result<Removed>;
+    /// Places the prepared launch's prompt where its harness reads it, on
+    /// a host where only the host can write there. Nothing by default: a
+    /// driver that can write the launch's files itself does so, and a
+    /// launch that runs no harness reads no prompt.
+    fn stage_prompt(&mut self, _launch: &Launch, _prompt: &str) -> Result<()> {
+        Ok(())
+    }
+    /// How many bytes the launch's harness has written so far, on a host
+    /// that keeps its output where only the host can read it; `None`
+    /// where the driver reads the output itself, or when it cannot be
+    /// read now.
+    fn output_size(&self, _launch: &Launch) -> Option<u64> {
+        None
+    }
+    /// The launch's harness output, its event stream, on such a host: all
+    /// of it, or its end when it is longer than the host reads at once.
+    fn output(&self, _launch: &Launch) -> Option<Vec<u8>> {
+        None
+    }
 }
 
 /// The runtime of a host with no backend: it prepares and starts nothing,

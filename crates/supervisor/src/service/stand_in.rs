@@ -350,6 +350,18 @@ impl<H: HostRuntime> HostRuntime for Recorded<H> {
         self.inner.cpu_ms(launch)
     }
 
+    fn stage_prompt(&mut self, launch: &Launch, prompt: &str) -> Result<()> {
+        self.inner.stage_prompt(launch, prompt)
+    }
+
+    fn output_size(&self, launch: &Launch) -> Option<u64> {
+        self.inner.output_size(launch)
+    }
+
+    fn output(&self, launch: &Launch) -> Option<Vec<u8>> {
+        self.inner.output(launch)
+    }
+
     fn request_stop(&mut self, launch: &Launch) {
         self.note("stop_requested", &launch.session_id.to_string(), json!({}));
         self.inner.request_stop(launch);

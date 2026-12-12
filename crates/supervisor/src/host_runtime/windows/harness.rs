@@ -414,8 +414,8 @@ impl super::Planner for Harnessed {
             .context("the launch is refused before it is prepared")
     }
 
-    /// Every harness launch gets its role's provider credential.
-    fn provider_credential(&self) -> bool {
+    /// Every launch of this planner runs the harness.
+    fn harness(&self) -> bool {
         true
     }
 

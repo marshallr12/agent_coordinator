@@ -147,10 +147,12 @@ pub trait Planner {
         Ok(Vec::new())
     }
 
-    /// Whether this planner's launches get their role's provider
-    /// credential, which the runner holds and adds at the start
-    /// ([`provider_credential`]). Not by default: only a harness needs it.
-    fn provider_credential(&self) -> bool {
+    /// Whether this planner's launches run a provider harness. Such a
+    /// launch gets its role's provider credential, which the runner holds
+    /// and adds at the start ([`provider_credential`]); it reads a prompt
+    /// from its control directory; and its output is its event stream.
+    /// Not by default.
+    fn harness(&self) -> bool {
         false
     }
 }
