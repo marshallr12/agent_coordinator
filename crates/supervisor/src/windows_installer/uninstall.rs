@@ -3,7 +3,10 @@
 //! both trees, and removes what Windows kept for the services' accounts.
 //! The coordinator CLI goes with the program directory, and the
 //! coordinator's directories and credentials, and each role's provider
-//! token, with the state root.
+//! token, with the state root. The provider harness's launch root, a
+//! directory at the root of the state tree's drive that a host with a
+//! provider token has, is removed after them; one that is a link, a file or
+//! somebody else's is refused before anything changes.
 //!
 //! Every step looks at the host as it is, so a second run, or one after a
 //! restart, does only what is left. Nothing is removed through a link and
@@ -97,7 +100,8 @@ pub fn uninstall(
     remove_services(host, services, layout, &mut report)?;
     remove_network_policy(host, layout, &mut report)?;
     reclaim_cli_state(host, layout, &mut report)?;
-    for root in [&layout.program_dir, &layout.state_root] {
+    let launches = layout.harness_launches();
+    for root in [&layout.program_dir, &layout.state_root, &launches] {
         remove_root(host, root, &mut report)?;
     }
     remove_profiles(host, layout, &mut report)?;
@@ -114,7 +118,18 @@ fn refusals(host: &dyn Machine, layout: &Layout, source: &str) -> Result<Vec<Str
         .collect();
     found.extend(tree_refusal(host, &layout.program_dir, &PROGRAM_ENTRIES)?);
     found.extend(tree_refusal(host, &layout.state_root, &STATE_ENTRIES)?);
+    found.extend(launch_root_refusal(host, &layout.harness_launches())?);
     Ok(found)
+}
+
+/// Why the harness launch root at `root` may not be removed: a link, a
+/// file, or a directory someone other than the system and administrators
+/// owns. Any user may make a directory at a drive's root, so the name alone
+/// does not show the installer made it. What it holds is not looked at: the
+/// runners name their launches' directories there.
+fn launch_root_refusal(host: &dyn Machine, root: &str) -> Result<Option<String>> {
+    let state = host.path(root)?;
+    Ok(plan::directory_refusal(root, &[], &state).map(|refusal| refusal.to_string()))
 }
 
 /// Why the tree at `root` may not be removed: a link, a file, a directory

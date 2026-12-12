@@ -4,7 +4,7 @@
 //! tests show about a report is that it names no token file; the Windows
 //! host's own tests show that copying a secret returns none of its bytes.
 use super::access::{
-    ADMINISTRATORS, AccessList, Entry, FULL, Kind, READ, READ_EXECUTE, SYSTEM, USERS,
+    ADMINISTRATORS, AccessList, Entry, FULL, Kind, MODIFY, READ, READ_EXECUTE, SYSTEM, USERS,
 };
 use super::control::RunState;
 use super::coordinator;
@@ -18,6 +18,7 @@ use super::provider_token;
 use super::release::Release;
 use super::uninstall::{UninstallReport, uninstall};
 use super::update::{Request, Run, UpdateReport, update};
+use crate::service::harness_settings::HarnessSettings;
 
 /// The remote the publication broker is given.
 const REMOTE: &str = "https://github.com/example/project.git";
@@ -167,9 +168,10 @@ fn each_roles_provider_token_is_installed_from_its_file_and_a_second_run_changes
         let mut host = installed(&[]);
         let report = install(&mut host, &token_run(role));
         assert!(report.clean(), "{report:?}");
-        let path = layout.provider_dir(role);
+        let made = |path| Action::CreateDirectory { path };
         let wanted = [
-            Action::CreateDirectory { path },
+            made(layout.provider_dir(role)),
+            made(layout.harness_launches()),
             Action::WriteManifest,
             install_action(role),
         ];
@@ -277,6 +279,101 @@ fn a_provider_token_is_where_its_runner_reads_it_below_its_own_state_directory()
     }
     for service in [Role::Egress, Role::Publication, Role::Supervisor] {
         assert!(desired.provider_token(service).is_none(), "{service:?}");
+    }
+}
+
+/// The launch root's whole access list on a host laid out as `layout`.
+fn launch_root_access(layout: &Layout) -> AccessList {
+    let sids = Sids::of(layout);
+    let runners = [&*sids.runner, &*sids.reviewer_runner].map(|sid| (sid, MODIFY));
+    let grants = [
+        (SYSTEM, FULL),
+        (ADMINISTRATORS, FULL),
+        runners[0],
+        runners[1],
+    ];
+    let mut wanted = AccessList::directory(&grants);
+    wanted.entries.insert(Entry {
+        kind: Kind::Allow,
+        sid: provider_token::RESTRICTED_PACKAGES.into(),
+        mask: provider_token::READ_ATTRIBUTES,
+        inheritance: 0,
+        inherited: false,
+    });
+    wanted
+}
+
+#[test]
+fn a_host_with_a_token_has_a_launch_root_at_the_drive_root_and_one_without_has_none() {
+    let layout = Layout::default();
+    let root = layout.harness_launches();
+    assert_eq!(root, r"C:\agentc-launches");
+    let default = HarnessSettings::default().launch_root;
+    assert_eq!(default.to_str(), Some(&*root), "the harness's default");
+    let enrolments: [&[Role]; 3] = [&[Role::Runner], &[Role::ReviewerRunner], &Role::RUNNERS];
+    for roles in enrolments {
+        let host = installed(roles);
+        let desired = Desired::new(layout.clone(), recorded(&host), binary(), None).unwrap();
+        let spec = desired.directory(&root).unwrap();
+        assert_eq!(spec.access, launch_root_access(&layout), "{roles:?}");
+        assert!(spec.owners.is_empty(), "{spec:?}");
+        assert_eq!(desired.directories.last(), Some(spec), "it comes last");
+        let made = &host.paths[&root];
+        assert!(matches!(made, PathState::Directory { .. }), "{made:?}");
+        assert!(status(&host).clean(), "{:?}", status(&host));
+    }
+    let plain = installed(&[]);
+    assert!(!plain.paths.contains_key(&root));
+    let desired = Desired::new(layout, recorded(&plain), binary(), None).unwrap();
+    assert!(desired.directory(&root).is_none());
+}
+
+#[test]
+fn the_launch_root_hands_a_contained_process_its_own_attributes_and_nothing_below() {
+    let access = launch_root_access(&Layout::default());
+    let packages = |e: &&Entry| e.sid == provider_token::RESTRICTED_PACKAGES;
+    let granted: Vec<&Entry> = access.entries.iter().filter(packages).collect();
+    assert_eq!(granted.len(), 1, "{access:?}");
+    assert_eq!((granted[0].mask, granted[0].inheritance), (0x80, 0));
+    let sddl = access.sddl().unwrap();
+    assert!(sddl.contains("(A;;0x80;;;S-1-15-2-2)"), "{sddl}");
+    assert!(!access.entries.iter().any(|e| e.sid == USERS), "{access:?}");
+}
+
+#[test]
+fn the_launch_root_follows_the_state_trees_drive_and_the_prefix() {
+    let layout = Layout {
+        state_root: r"D:\hosts\second".into(),
+        prefix: "agentc2".into(),
+        ..Layout::default()
+    };
+    assert_eq!(layout.harness_launches(), r"D:\agentc2-launches");
+}
+
+#[test]
+fn a_launch_root_somebody_else_made_or_a_link_there_is_refused_by_install_and_uninstall() {
+    let layout = Layout::default();
+    let root = layout.harness_launches();
+    let strangers = PathState::Directory {
+        owner: "S-1-5-21-1-2-3-1001".into(),
+        access: launch_root_access(&layout),
+    };
+    let cases = [
+        (PathState::Link, "is a link or reparse point"),
+        (strangers, "is owned by"),
+    ];
+    for (state, why) in cases {
+        let mut host = installed(&[]);
+        host.paths.insert(root.clone(), state);
+        let before = host.clone();
+        let refused = install(&mut host, &token_run(Role::Runner));
+        assert!(refuses(&refused, &[&root, why]), "{refused:?}");
+        assert!(refused.applied.is_empty(), "{refused:?}");
+        let mut services = FakeServices::of(&host, &layout);
+        let report = uninstall(&mut host, &mut services, &layout, SOURCE).unwrap();
+        let named = |r: &String| r.contains(&root) && r.contains(why);
+        assert!(report.refusals.iter().any(named), "{report:?}");
+        assert_eq!(host, before, "nothing is removed");
     }
 }
 
@@ -536,6 +633,9 @@ fn uninstall_removes_each_provider_token_and_notes_that_it_stays_valid_at_the_pr
         assert!(report.clean(), "{report:?}");
         assert!(!host.paths.contains_key(&layout.provider_token(role)));
         assert!(!host.paths.contains_key(&layout.provider_dir(role)));
+        let launches = layout.harness_launches();
+        assert!(!host.paths.contains_key(&launches), "{:?}", host.paths);
+        assert!(report.removed.contains(&launches), "{report:?}");
         assert!(noted(&report, role), "{report:?}");
         assert!(!noted(&report, other(role)), "the control: {report:?}");
     }

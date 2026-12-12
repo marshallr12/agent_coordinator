@@ -11,8 +11,21 @@
 //! text, and the copy has its own access list from its first byte. The two
 //! roles are independent of each other and of the coordinator: a host may
 //! enroll one role only, and turning the coordinator off keeps both.
-use super::access::{ADMINISTRATORS, AccessList, FULL, READ, READ_EXECUTE, SYSTEM};
+//!
+//! A host with a token runs the provider harness, whose launches work in
+//! Git repositories, so the installer also makes the harness launch root
+//! ([`Layout::harness_launches`]): a third tree, at the root of the state
+//! tree's drive.
+use super::access::{
+    ADMINISTRATORS, AccessList, Entry, FULL, Kind, MODIFY, READ, READ_EXECUTE, SYSTEM,
+};
 use super::model::{DirectorySpec, Inputs, KeySpec, Layout, Role, Sids, directory};
+
+/// Every less-privileged AppContainer package (ALL RESTRICTED APPLICATION
+/// PACKAGES).
+pub const RESTRICTED_PACKAGES: &str = "S-1-15-2-2";
+/// The right to read a file's or directory's attributes, and no more.
+pub const READ_ATTRIBUTES: u32 = 0x80;
 
 /// The directory in a runner's state directory that holds its role's
 /// provider token: the one the runner reads.
@@ -30,6 +43,39 @@ impl Layout {
     pub fn provider_token(&self, role: Role) -> String {
         format!(r"{}\{FILE}", self.provider_dir(role))
     }
+
+    /// The root of the provider harness's launch directories: the
+    /// directory `<prefix>-launches` at the root of the state tree's
+    /// drive, `C:\agentc-launches` by default, which is also the default
+    /// of `[windows_supervisor.harness] launch_root`. It is not in the
+    /// state tree because Git, in a launch, reads the attributes of every
+    /// directory above its repository, and a contained process may read
+    /// none of the state tree's.
+    pub fn harness_launches(&self) -> String {
+        let drive = self.state_root.get(..2).unwrap_or("C:");
+        format!(r"{drive}\{}-launches", self.prefix)
+    }
+}
+
+/// The harness launch root: both runners may modify it, so each makes
+/// its launches' directories there with access lists of their own, and
+/// every less-privileged package may read the attributes of the root
+/// alone, which Git needs of each directory above a repository. Only the
+/// system and administrators may own it.
+fn launch_root(layout: &Layout, sids: &Sids) -> DirectorySpec {
+    let runners = [
+        (sids.runner.as_str(), MODIFY),
+        (sids.reviewer_runner.as_str(), MODIFY),
+    ];
+    let mut root = directory(layout.harness_launches(), &runners, &[]);
+    root.access.entries.insert(Entry {
+        kind: Kind::Allow,
+        sid: RESTRICTED_PACKAGES.to_owned(),
+        mask: READ_ATTRIBUTES,
+        inheritance: 0,
+        inherited: false,
+    });
+    root
 }
 
 /// What one `install` run's command line says about the provider tokens.
@@ -76,14 +122,19 @@ fn wanted(inputs: &Inputs, role: Role) -> bool {
 /// runner may read and traverse it, the system and administrators have
 /// full control, and nobody else is granted anything: not the supervisor
 /// and not the other runner. Only the system and administrators may own
-/// it, so a directory the runner made there itself is refused.
+/// it, so a directory the runner made there itself is refused. With any
+/// token installed, the harness launch root comes last.
 pub(super) fn directories(layout: &Layout, inputs: &Inputs, sids: &Sids) -> Vec<DirectorySpec> {
     let enrolled = Role::RUNNERS.into_iter().filter(|r| wanted(inputs, *r));
     let spec = |role| {
         let grant = [(sids.get(role), READ_EXECUTE)];
         directory(layout.provider_dir(role), &grant, &[])
     };
-    enrolled.map(spec).collect()
+    let mut all: Vec<DirectorySpec> = enrolled.map(spec).collect();
+    if !all.is_empty() {
+        all.push(launch_root(layout, sids));
+    }
+    all
 }
 
 /// The place and access list of the provider token of the runner `role`,
