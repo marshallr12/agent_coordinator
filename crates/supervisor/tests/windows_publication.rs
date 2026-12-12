@@ -70,6 +70,25 @@ fn only_an_authorized_implementer_launch_publishes_and_only_its_own_ref() {
     in_a_new_session("publication");
 }
 
+/// An implementer launch commits in the clone its runner's code made for
+/// it and hands the commit in with the supervisor program's hand-in: the
+/// commit is published to the launch's own ref on the remote, on top of
+/// the commit the clone was made at. With no coordinator pipe in this test
+/// the hand-in then says that nothing was submitted. It needs the Git tree
+/// and the pinned shell the variables name; without them it checks nothing.
+#[test]
+fn a_launch_hands_in_the_commit_it_made_in_its_runners_clone() {
+    if std::env::var_os(hand_in::GIT).is_none() || std::env::var_os(hand_in::SHELL).is_none() {
+        eprintln!(
+            "{} or {} is not set: NOTHING was checked",
+            hand_in::GIT,
+            hand_in::SHELL
+        );
+        return;
+    }
+    in_a_new_session("hand_in");
+}
+
 /// A launch whose attempt ended, and one whose supervisor is not serving
 /// its authority pipe, publish nothing.
 #[test]
@@ -128,6 +147,7 @@ fn child_in_a_new_logon_session() {
     child_main(|role| match role {
         "publication" => publication(),
         "lost" => lost(),
+        "hand_in" => hand_in::published(),
         "runner" => runner::admitted_starts(),
         "digests" => digests::sent_and_refused(),
         "roles" => roles::host(),
@@ -662,6 +682,147 @@ fn lost() -> String {
         launcher.cleanup(&launch.id).unwrap();
     }
     said.join("; ")
+}
+
+// ---- A launch's own commit, handed in ----
+
+mod hand_in {
+    use super::*;
+    use agentc_supervisor::host_runtime::windows::launch_clone::{self, Origin};
+    use agentc_supervisor::host_runtime::windows::process::Command;
+    use std::collections::BTreeMap;
+
+    /// Names a directory that holds a native Git for Windows: `bin\git.exe`
+    /// and the libraries beside it.
+    pub const GIT: &str = "AGENTC_TEST_GIT";
+    /// Names the pinned POSIX shell.
+    pub const SHELL: &str = "AGENTC_TEST_POSIX_SHELL";
+
+    /// What the shell runs in the launch: a commit in the clone, then the
+    /// hand-in.
+    const WORK: &str = "cd clone && echo change > change.txt && git add change.txt && \
+        git commit -q -m change; echo commit=$?; \
+        agentc-supervisor.exe windows-launch-submit --checkout . --input ../evidence.json; \
+        echo submit=$?";
+
+    /// A directory of the drive's root whose attributes every
+    /// less-privileged package may read: Git reads those of every
+    /// directory above a repository.
+    fn root() -> tempfile::TempDir {
+        let made = tempfile::Builder::new()
+            .prefix("agentc-hand-in-")
+            .tempdir_in("C:\\");
+        let dir = made.unwrap();
+        let mut icacls = std::process::Command::new("icacls");
+        let grant = ["/grant", "*S-1-15-2-2:(RA)"];
+        let granted = icacls.arg(dir.path()).args(grant).output().unwrap();
+        assert!(granted.status.success(), "{granted:?}");
+        dir
+    }
+
+    /// Copies Git, the shell and the supervisor program into `tools`.
+    fn fill(tools: &Path) {
+        let from = PathBuf::from(std::env::var_os(GIT).unwrap()).join("bin");
+        let bin = tools.join("git").join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        for entry in std::fs::read_dir(&from).unwrap().flatten() {
+            let name = entry.file_name().to_string_lossy().to_lowercase();
+            if name == "git.exe" || name.ends_with(".dll") {
+                std::fs::copy(entry.path(), bin.join(entry.file_name())).unwrap();
+            }
+        }
+        std::fs::copy(std::env::var_os(SHELL).unwrap(), tools.join("sh.exe")).unwrap();
+        let program = env!("CARGO_BIN_EXE_agentc-supervisor");
+        std::fs::copy(program, tools.join("agentc-supervisor.exe")).unwrap();
+    }
+
+    /// The launch's environment: Git and the tools on `PATH`, a home and
+    /// a temp in its work directory, and its publication pipe.
+    fn environment(tools: &Path, work: &Path, pipe: &str) -> BTreeMap<String, String> {
+        let root = std::env::var("SystemRoot").unwrap();
+        let git = tools.join("git").join("bin");
+        let path = format!("{};{};{root}\\System32", git.display(), tools.display());
+        let (home, temp) = (
+            work.display().to_string(),
+            work.join("tmp").display().to_string(),
+        );
+        let pairs = [
+            ("PATH", path),
+            ("SystemRoot", root),
+            ("LOCALAPPDATA", home.clone()),
+            ("HOME", home.clone()),
+            ("USERPROFILE", home),
+            ("TEMP", temp.clone()),
+            ("TMP", temp),
+            (PUBLICATION_VARIABLE, pipe.to_owned()),
+            // An elevated test session's files belong to Administrators.
+            ("GIT_CONFIG_COUNT", "1".into()),
+            ("GIT_CONFIG_KEY_0", "safe.directory".into()),
+            ("GIT_CONFIG_VALUE_0", "*".into()),
+        ];
+        pairs.into_iter().map(|(k, v)| (k.to_owned(), v)).collect()
+    }
+
+    /// Runs [`WORK`] in `launch` and returns what it printed.
+    fn work(launcher: &mut Launcher, launch: &Launch, tools: &Path, pipe: &str) -> String {
+        let work = launch.spec.work.clone();
+        std::fs::create_dir(work.join("tmp")).unwrap();
+        let evidence = r#"{"summary": "s", "acceptance_evidence": [], "handoff": "h"}"#;
+        std::fs::write(work.join("evidence.json"), evidence).unwrap();
+        let command = Command {
+            argv: vec![
+                tools.join("sh.exe").display().to_string(),
+                "-c".into(),
+                WORK.into(),
+            ],
+            environment: environment(tools, &work, pipe),
+            output: work.join("out.log"),
+            directory: work,
+        };
+        launcher.start(&launch.id, &command, &[]).unwrap();
+        let seen = launcher
+            .observe(&launch.id, Duration::from_secs(120))
+            .unwrap();
+        let said = std::fs::read_to_string(&command.output).unwrap_or_default();
+        format!("{seen:?}: {said}")
+    }
+
+    /// Test (hand_in): see the test that starts it.
+    pub fn published() -> String {
+        let dir = root();
+        let (trees, mut launcher) = (Trees::new(&dir), Launcher::new().unwrap());
+        let launch = prepare(&mut launcher, &trees, &id("implementer"));
+        let tools = client_tools(&trees, &[&launch.package]);
+        fill(&tools);
+        let repository = Repository::new(&trees, &tools);
+        let services = Services::start(&trees, &repository.remote);
+        let opened = services.admit(&launch, Role::Implementer);
+        services.hold(&launch);
+        let url = repository.remote.display().to_string();
+        let origin = Origin {
+            url,
+            name: "Launch".into(),
+            email: "launch@example.invalid".into(),
+        };
+        let base = launch_clone::head_of(&origin, "main").unwrap();
+        launch_clone::create(&origin, &base, &launch.spec.work.join("clone")).unwrap();
+        let pipe = pipe_path(&opened.pipe).unwrap();
+        let said = work(&mut launcher, &launch, &tools, &pipe);
+        let reference = candidate_ref(&launch);
+        assert!(said.contains("commit=0"), "{said}");
+        assert!(said.contains(&format!(" as {reference}")), "{said}");
+        assert!(
+            said.contains("nothing was submitted") && said.contains("submit=1"),
+            "{said}"
+        );
+        let parent = git(&repository.remote, &["rev-parse", &format!("{reference}^")]);
+        assert_eq!(
+            parent, base,
+            "the candidate is not on the clone's base: {said}"
+        );
+        launcher.cleanup(&launch.id).unwrap();
+        said.replace('\n', " | ")
+    }
 }
 
 // ---- The client's side, inside a launch ----

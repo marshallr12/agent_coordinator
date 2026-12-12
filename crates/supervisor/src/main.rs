@@ -168,6 +168,20 @@ enum Commands {
         #[arg(last = true)]
         arguments: Vec<String>,
     },
+    /// On Windows: an implementer launch's hand-in. It publishes the
+    /// commit at the clone's `HEAD` through the launch's publication pipe
+    /// and has the host record the submission with the evidence file.
+    #[cfg(windows)]
+    #[command(hide = true)]
+    WindowsLaunchSubmit {
+        /// The launch's clone, with the work committed.
+        #[arg(long)]
+        checkout: PathBuf,
+        /// A JSON file: the summary, the acceptance evidence and the
+        /// handoff.
+        #[arg(long)]
+        input: PathBuf,
+    },
     /// On Windows: a provider harness's bridge to the egress broker, the
     /// first process of a launch. It listens on the socket file, runs the
     /// command with that file's path in `ANTHROPIC_UNIX_SOCKET`, carries
@@ -586,6 +600,11 @@ fn run(cli: Cli) -> Result<ExitCode> {
         std::process::exit(status as i32);
     }
     #[cfg(windows)]
+    if let Some(status) = windows_launch_submit(&cli.command) {
+        // Needs no configuration: the runner named both pipes.
+        std::process::exit(status as i32);
+    }
+    #[cfg(windows)]
     if let Some(status) = windows_provider_bridge(&cli.command) {
         // Needs no configuration: the runner and the planner fixed it all.
         std::process::exit(status as i32);
@@ -642,7 +661,9 @@ fn run(cli: Cli) -> Result<ExitCode> {
             unreachable!("dispatched before loading config")
         }
         #[cfg(windows)]
-        Commands::WindowsProviderBridge { .. } | Commands::WindowsLaunchShell { .. } => {
+        Commands::WindowsProviderBridge { .. }
+        | Commands::WindowsLaunchShell { .. }
+        | Commands::WindowsLaunchSubmit { .. } => {
             unreachable!("dispatched before loading config")
         }
         #[cfg(windows)]
@@ -860,6 +881,34 @@ fn windows_launch_shell(command: &Commands) -> Option<u32> {
         clone: clone.clone(),
     };
     Some(run(&local, arguments))
+}
+
+/// Runs an implementer launch's hand-in when `command` is that subcommand
+/// and returns its status, 0 once the host recorded the submission;
+/// `None` for every other subcommand.
+#[cfg(windows)]
+fn windows_launch_submit(command: &Commands) -> Option<u32> {
+    use agentc_supervisor::host_runtime::windows::launch_submit::{Submit, run};
+    let Commands::WindowsLaunchSubmit { checkout, input } = command else {
+        return None;
+    };
+    // The harness's shell hands this program its streams only in the C
+    // runtime's start-up table; without them nothing it prints arrives.
+    agentc_supervisor::host_runtime::windows::crt_streams::adopt();
+    let submit = Submit {
+        checkout: checkout.clone(),
+        input: input.clone(),
+    };
+    Some(match run(&submit) {
+        Ok(said) => {
+            println!("{said}");
+            0
+        }
+        Err(error) => {
+            eprintln!("agentc-supervisor: nothing was submitted: {error:#}");
+            1
+        }
+    })
 }
 
 /// Runs the provider bridge when `command` is that subcommand and returns
