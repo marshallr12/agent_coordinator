@@ -447,7 +447,7 @@ impl<H: HostRuntime, W: Work, P: Pace> LoopDriver<H, W, P> {
                 task: launch.suggestion.task.clone(),
                 session: id.clone(),
                 lease: lease.clone(),
-                base: None,
+                base: self.host.base(launch),
             };
             live.hold(&id, held);
         }

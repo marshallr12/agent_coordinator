@@ -40,8 +40,13 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use uuid::Uuid;
+
+/// How long the host waits for a runner to make a launch's clone.
+pub const CLONE_PATIENCE: Duration = Duration::from_secs(300);
+/// How long the host waits between two questions about a clone.
+const CLONE_TICK: Duration = Duration::from_millis(250);
 
 /// One request to the runner and its answer. An error means the exchange
 /// failed and the request's outcome is unknown.
@@ -120,6 +125,9 @@ pub struct RemoteHost<P: Planner, L: Link> {
     /// What has been read of each harness launch's output; a cell for the
     /// same reason as `link`, and forgotten with the launch's cleanup.
     outputs: RefCell<BTreeMap<Uuid, Followed>>,
+    /// The commit each launch's clone was made at; forgotten with the
+    /// launch's cleanup.
+    bases: BTreeMap<Uuid, String>,
 }
 
 impl<P: Planner, L: Link> RemoteHost<P, L> {
@@ -134,6 +142,45 @@ impl<P: Planner, L: Link> RemoteHost<P, L> {
             exceeded: BTreeMap::new(),
             cpu_ms: BTreeMap::new(),
             outputs: RefCell::default(),
+            bases: BTreeMap::new(),
+        }
+    }
+
+    /// Has the runner make `launch`'s clone, when its planner names a
+    /// branch, and waits up to [`CLONE_PATIENCE`] for it. A clone that
+    /// fails takes the prepared launch with it.
+    fn make_clone(&mut self, launch: &Launch) -> Result<()> {
+        let Some(branch) = self.planner.clone_branch(launch) else {
+            return Ok(());
+        };
+        let cloned = self.cloned(launch, &branch);
+        if cloned.is_err() {
+            let mut request = Self::about("cleanup", launch);
+            request["remove_directories"] = json!(true);
+            let _ = self.call(request);
+        }
+        self.bases
+            .insert(launch.session_id, cloned.context("clone the repository")?);
+        Ok(())
+    }
+
+    /// Asks for the clone at `branch` and then how it goes until it is
+    /// made, answering the commit it was made at.
+    fn cloned(&mut self, launch: &Launch, branch: &str) -> Result<String> {
+        let mut request = Self::about("clone", launch);
+        request["branch"] = json!(branch);
+        self.call(request)?;
+        let asked = Instant::now();
+        loop {
+            let answer = self.call(Self::about("cloned", launch))?;
+            if answer["done"] == true {
+                let base = answer["base"]
+                    .as_str()
+                    .context("the runner named no commit")?;
+                return Ok(base.to_owned());
+            }
+            ensure!(asked.elapsed() < CLONE_PATIENCE, "the clone took too long");
+            std::thread::sleep(CLONE_TICK);
         }
     }
 
@@ -320,6 +367,7 @@ impl<P: Planner, L: Link> HostRuntime for RemoteHost<P, L> {
         }
         let answer = self.call(request)?;
         self.stage(launch)?;
+        self.make_clone(launch)?;
         let text = |field: &str| answer[field].as_str().map(str::to_owned);
         let intent = StartIntent {
             boot_id: String::new(),
@@ -358,6 +406,11 @@ impl<P: Planner, L: Link> HostRuntime for RemoteHost<P, L> {
         outputs
             .get(&launch.session_id)
             .map(|read| read.bytes().to_vec())
+    }
+
+    /// The commit the launch's clone was made at, once its runner made it.
+    fn base(&self, launch: &Launch) -> Option<String> {
+        self.bases.get(&launch.session_id).cloned()
     }
 
     /// Asks the runner to start the planned command, once. The command is
@@ -476,6 +529,7 @@ impl<P: Planner, L: Link> HostRuntime for RemoteHost<P, L> {
         self.exceeded.remove(&launch.session_id);
         self.cpu_ms.remove(&launch.session_id);
         self.outputs.borrow_mut().remove(&launch.session_id);
+        self.bases.remove(&launch.session_id);
         let op = match self.standing(&id)? {
             Standing::Absent => return Ok(Removed::Nothing),
             Standing::Held { .. } => "cleanup",
@@ -535,6 +589,8 @@ mod tests {
         broken: Vec<&'static str>,
         /// Requests the runner refuses, by `op`.
         refused: Vec<&'static str>,
+        /// The commit `cloned` says the clone was made at.
+        base: &'static str,
     }
 
     /// A link to a shared [`Script`].
@@ -558,6 +614,7 @@ mod tests {
                 "start" => json!({"ok": true, "pid": 4242, "created": 77}),
                 "observe" => json!({"ok": true, "state": script.state, "code": 3_221_225_786_u64}),
                 "terminate" => json!({"ok": true, "quiescent": true}),
+                "cloned" => json!({"ok": true, "done": true, "base": script.base}),
                 "recover" => json!({"ok": true, "launches": script.journal,
                                     "unreadable": script.unreadable}),
                 // What follows the offset in a file of 11 bytes.
@@ -1102,6 +1159,47 @@ mod tests {
         // Unknown to the runner: ended, gone, nothing to remove.
         let expected = (Recovery::Ended, Observation::Gone, Some(Removed::Nothing));
         assert_eq!(asker.join().unwrap(), expected);
+    }
+
+    /// A planner whose launches work in a clone of `main`.
+    struct Cloning;
+
+    impl Planner for Cloning {
+        fn plan(&self, launch: &Launch) -> Result<(LaunchSpec, Command)> {
+            Fixed.plan(launch)
+        }
+
+        fn clone_branch(&self, _launch: &Launch) -> Option<String> {
+            Some("main".to_owned())
+        }
+    }
+
+    #[test]
+    fn a_launch_that_works_in_a_clone_is_prepared_with_one_and_knows_its_base() {
+        let (fake, launch) = (Fake::default(), launch());
+        fake.0.borrow_mut().base = "b0b0";
+        let mut host = RemoteHost::new(Cloning, fake.clone());
+        assert_eq!(host.base(&launch), None);
+        host.prepare(&launch).unwrap();
+        assert_eq!(fake.ops(), ["prepare", "clone", "cloned"]);
+        assert_eq!(fake.0.borrow().asked[1]["branch"], "main");
+        assert_eq!(host.base(&launch).as_deref(), Some("b0b0"));
+        host.cleanup(&launch).unwrap();
+        assert_eq!(host.base(&launch), None, "the base outlived the launch");
+    }
+
+    #[test]
+    fn a_clone_the_runner_refuses_fails_the_prepare_and_removes_the_launch() {
+        let (fake, launch) = (Fake::default(), launch());
+        fake.0.borrow_mut().refused = vec!["cloned"];
+        let mut host = RemoteHost::new(Cloning, fake.clone());
+        let failed = host.prepare(&launch).unwrap_err();
+        assert!(
+            format!("{failed:#}").contains("clone the repository"),
+            "{failed:#}"
+        );
+        assert_eq!(fake.ops(), ["prepare", "clone", "cloned", "cleanup"]);
+        assert_eq!(host.base(&launch), None);
     }
 
     /// A harness planner whose launch writes its output to a given file.

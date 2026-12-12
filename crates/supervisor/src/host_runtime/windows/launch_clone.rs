@@ -17,6 +17,25 @@ use crate::clone;
 use anyhow::{Context, Result, ensure};
 use std::path::Path;
 
+/// The name of an implementer launch's clone in its working directory.
+pub const CLONE_DIR: &str = "clone";
+
+/// One clone to make: `branch`'s newest commit at `origin`, in `dest`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Wanted {
+    pub origin: Origin,
+    pub branch: String,
+    pub dest: std::path::PathBuf,
+}
+
+/// Makes the clone `wanted` describes and returns the commit it was made
+/// at: what the `windows-launch-clone` subcommand prints.
+pub fn run(wanted: &Wanted) -> Result<String> {
+    let head = head_of(&wanted.origin, &wanted.branch)?;
+    create(&wanted.origin, &head, &wanted.dest)?;
+    Ok(head)
+}
+
 /// The repository a runner clones from and the identity its launches
 /// commit as, all from the runner's settings.
 #[derive(Debug, Clone, PartialEq, Eq)]

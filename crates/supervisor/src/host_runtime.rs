@@ -159,6 +159,12 @@ pub trait HostRuntime {
     fn output(&self, _launch: &Launch) -> Option<Vec<u8>> {
         None
     }
+    /// The commit the launch's clone was made at, on a host that makes
+    /// the clone itself when it prepares the launch; `None` anywhere else
+    /// and for a launch without a clone.
+    fn base(&self, _launch: &Launch) -> Option<String> {
+        None
+    }
 }
 
 /// The runtime of a host with no backend: it prepares and starts nothing,

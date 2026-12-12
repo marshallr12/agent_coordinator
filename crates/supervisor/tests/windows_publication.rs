@@ -73,9 +73,14 @@ fn only_an_authorized_implementer_launch_publishes_and_only_its_own_ref() {
 /// An implementer launch commits in the clone its runner's code made for
 /// it and hands the commit in with the supervisor program's hand-in: the
 /// commit is published to the launch's own ref on the remote, on top of
-/// the commit the clone was made at. With no coordinator pipe in this test
-/// the hand-in then says that nothing was submitted. It needs the Git tree
-/// and the pinned shell the variables name; without them it checks nothing.
+/// the commit the clone was made at. The clone is made by the program's
+/// own clone subcommand, as a runner starts it. The hand-in's submission,
+/// with evidence as long as the service takes, then goes through the
+/// launch's coordinator pipe and a launch-calls pipe to the judge, which
+/// reads the candidate back from the remote and posts the submission
+/// through a coordinator CLI that only records what it is asked. It needs
+/// the Git tree and the pinned shell the variables name; without them it
+/// checks nothing.
 #[test]
 fn a_launch_hands_in_the_commit_it_made_in_its_runners_clone() {
     if std::env::var_os(hand_in::GIT).is_none() || std::env::var_os(hand_in::SHELL).is_none() {
@@ -688,9 +693,155 @@ fn lost() -> String {
 
 mod hand_in {
     use super::*;
-    use agentc_supervisor::host_runtime::windows::launch_clone::{self, Origin};
+    use agentc_supervisor::host_runtime::windows::clones::{CloneSettings, Clones};
+    use agentc_supervisor::host_runtime::windows::launch_calls_pipe::LaunchCallsServer;
+    use agentc_supervisor::host_runtime::windows::launch_clone::Origin;
+    use agentc_supervisor::host_runtime::windows::launch_coordinator_pipe::{
+        self as coordinator_pipe, Caller, Route,
+    };
     use agentc_supervisor::host_runtime::windows::process::Command;
+    use agentc_supervisor::run_loop::lease::Lease;
+    use agentc_supervisor::service::coordinator::candidates::RemoteCandidates;
+    use agentc_supervisor::service::coordinator::launch_calls::{
+        self, Callers, Judge, Live, LiveLaunch, RoleAccess,
+    };
+    use agentc_supervisor::service::coordinator::{Api, Cli, CliOutput};
+    use serde_json::{Value, json};
     use std::collections::BTreeMap;
+
+    /// The project the judge submits in.
+    const PROJECT: &str = "p1";
+
+    /// A coordinator whose task has one active attempt.
+    struct Tasks;
+
+    impl Api for Tasks {
+        fn next(&self, _project: &str, _exclude: &[String]) -> anyhow::Result<Value> {
+            anyhow::bail!("no next in this test")
+        }
+
+        fn task(&self, _project: &str, task: &str) -> anyhow::Result<Value> {
+            let attempts = json!([{"id": "a1", "state": "active"}]);
+            Ok(json!({"id": task, "revision": 4, "attempts": attempts}))
+        }
+    }
+
+    /// The runs of a CLI: each one's arguments and input.
+    type Runs = Arc<Mutex<Vec<(Vec<String>, String)>>>;
+
+    /// A coordinator CLI that answers the two reads a submission makes and
+    /// takes every post, recording each run's arguments and input.
+    #[derive(Clone)]
+    struct Recording {
+        repository: String,
+        runs: Runs,
+    }
+
+    impl Cli for Recording {
+        fn run(&self, _session: &str, args: &[String], input: &[u8]) -> anyhow::Result<CliOutput> {
+            let input = String::from_utf8_lossy(input).into_owned();
+            self.runs.lock().unwrap().push((args.to_vec(), input));
+            let project = json!({"id": PROJECT, "repository_url": self.repository,
+                                 "policy_revision": 2});
+            let data = match args.last().map(String::as_str) {
+                Some("--path=/api/v1/projects") => json!({"items": [project]}),
+                Some(path) if path.ends_with("/workflow-policy") => {
+                    json!({"revision": 5, "canonical_repository_key": "example.test/r"})
+                }
+                _ => json!({"saved": true}),
+            };
+            let stdout = serde_json::to_vec(&json!({"data": data})).unwrap();
+            Ok(CliOutput {
+                code: Some(0),
+                stdout,
+                stderr: Vec::new(),
+            })
+        }
+    }
+
+    /// The judge's side of a launch's submission: a launch-calls pipe
+    /// served to this account, and what the judge asked its CLI.
+    struct Judged {
+        _calls: Serving,
+        route: Route,
+        runs: Runs,
+    }
+
+    /// Serves a judge that holds `launch` on a clone made at `base`, reads
+    /// candidates from `remote` into `store`, and submits through a
+    /// recording CLI.
+    fn judged(launch: &Launch, base: &str, remote: &Path, store: &Path) -> Judged {
+        let me = token::current_user_sid().unwrap();
+        let repository = remote.display().to_string();
+        let cli = Recording {
+            repository: repository.clone(),
+            runs: Arc::default(),
+        };
+        let runs = cli.runs.clone();
+        let live = Arc::new(Live::default());
+        live.hold(&launch.id, live_launch(base));
+        let access = RoleAccess::new(Arc::new(Tasks), Box::new(cli));
+        let reader = Arc::new(RemoteCandidates::new(&repository, store));
+        let judge = Judge::new(PROJECT, live)
+            .with_role(launch_calls::Role::Implementer, access)
+            .with_candidates(reader, "host-1");
+        let name = format!("agentc-test-calls-{}", std::process::id());
+        let callers = Callers::new(&me, None).unwrap();
+        let mut server =
+            LaunchCallsServer::new(&name, &me, callers, Arc::new(judge), None).unwrap();
+        let serve = move |stop: &dyn Fn() -> bool| {
+            let _ = server.serve_one(Duration::from_millis(200), stop);
+        };
+        Judged {
+            _calls: Serving::start(serve),
+            route: Route::new(&name, &me).unwrap(),
+            runs,
+        }
+    }
+
+    /// An implementer launch of [`TASK`] holding attempt `a1`, on a clone
+    /// made at `base`.
+    fn live_launch(base: &str) -> LiveLaunch {
+        let attempt = json!({"id": "a1", "generation": 3,
+                             "expires_at": "2026-12-07T02:00:00Z",
+                             "last_progress_at": "2026-12-07T01:00:00Z"});
+        let claim = json!({"attempt": attempt, "lease_remaining_ms": 600_000});
+        let body = json!({"data": {"claim": claim, "renew_after_seconds": 60}});
+        LiveLaunch {
+            role: launch_calls::Role::Implementer,
+            task: TASK.into(),
+            session: "s1".into(),
+            lease: Lease::parse(&body).unwrap(),
+            base: Some(base.to_owned()),
+        }
+    }
+
+    /// Evidence as long as the service takes: about 30 KiB.
+    fn evidence() -> Value {
+        let criteria: Vec<Value> = (0..8)
+            .map(|n| json!({"criterion": format!("c{n}"), "evidence": "e".repeat(700)}))
+            .collect();
+        json!({"summary": "s".repeat(8000), "acceptance_evidence": criteria,
+               "handoff": "h".repeat(16000)})
+    }
+
+    /// Has this program's clone subcommand clone `origin`'s `main` into
+    /// `dest`, as a runner does, and returns the commit it was made at.
+    fn cloned(origin: Origin, dest: &Path) -> String {
+        let settings = CloneSettings {
+            origin,
+            git_dir: None,
+        };
+        let program = Path::new(env!("CARGO_BIN_EXE_agentc-supervisor"));
+        let mut clones = Clones::run_by(Some(settings), program);
+        clones.start("l1", "main", dest).unwrap();
+        loop {
+            match clones.poll("l1").unwrap() {
+                Some(base) => return base,
+                None => std::thread::sleep(Duration::from_millis(100)),
+            }
+        }
+    }
 
     /// Names a directory that holds a native Git for Windows: `bin\git.exe`
     /// and the libraries beside it.
@@ -737,8 +888,9 @@ mod hand_in {
     }
 
     /// The launch's environment: Git and the tools on `PATH`, a home and
-    /// a temp in its work directory, and its publication pipe.
-    fn environment(tools: &Path, work: &Path, pipe: &str) -> BTreeMap<String, String> {
+    /// a temp in its work directory, and its publication and coordinator
+    /// pipes.
+    fn environment(tools: &Path, work: &Path, pipes: [&str; 2]) -> BTreeMap<String, String> {
         let root = std::env::var("SystemRoot").unwrap();
         let git = tools.join("git").join("bin");
         let path = format!("{};{};{root}\\System32", git.display(), tools.display());
@@ -754,7 +906,8 @@ mod hand_in {
             ("USERPROFILE", home),
             ("TEMP", temp.clone()),
             ("TMP", temp),
-            (PUBLICATION_VARIABLE, pipe.to_owned()),
+            (PUBLICATION_VARIABLE, pipes[0].to_owned()),
+            (coordinator_pipe::VARIABLE, pipes[1].to_owned()),
             // An elevated test session's files belong to Administrators.
             ("GIT_CONFIG_COUNT", "1".into()),
             ("GIT_CONFIG_KEY_0", "safe.directory".into()),
@@ -764,18 +917,17 @@ mod hand_in {
     }
 
     /// Runs [`WORK`] in `launch` and returns what it printed.
-    fn work(launcher: &mut Launcher, launch: &Launch, tools: &Path, pipe: &str) -> String {
+    fn work(launcher: &mut Launcher, launch: &Launch, tools: &Path, pipes: [&str; 2]) -> String {
         let work = launch.spec.work.clone();
         std::fs::create_dir(work.join("tmp")).unwrap();
-        let evidence = r#"{"summary": "s", "acceptance_evidence": [], "handoff": "h"}"#;
-        std::fs::write(work.join("evidence.json"), evidence).unwrap();
+        std::fs::write(work.join("evidence.json"), evidence().to_string()).unwrap();
         let command = Command {
             argv: vec![
                 tools.join("sh.exe").display().to_string(),
                 "-c".into(),
                 WORK.into(),
             ],
-            environment: environment(tools, &work, pipe),
+            environment: environment(tools, &work, pipes),
             output: work.join("out.log"),
             directory: work,
         };
@@ -804,15 +956,26 @@ mod hand_in {
             name: "Launch".into(),
             email: "launch@example.invalid".into(),
         };
-        let base = launch_clone::head_of(&origin, "main").unwrap();
-        launch_clone::create(&origin, &base, &launch.spec.work.join("clone")).unwrap();
+        let base = cloned(origin, &launch.spec.work.join("clone"));
+        let judged = judged(
+            &launch,
+            &base,
+            &repository.remote,
+            &dir.path().join("store"),
+        );
+        let me = token::current_user_sid().unwrap();
+        let caller = Caller::new(&launch.id, Role::Implementer);
+        let ends = (me.as_str(), launch.package.as_str());
+        let served = coordinator_pipe::Server::start(caller, ends, Some(&judged.route)).unwrap();
+        let coordinator = pipe_path(&coordinator_pipe::pipe_name(&launch.id)).unwrap();
         let pipe = pipe_path(&opened.pipe).unwrap();
-        let said = work(&mut launcher, &launch, &tools, &pipe);
+        let said = work(&mut launcher, &launch, &tools, [&pipe, &coordinator]);
+        served.stop();
         let reference = candidate_ref(&launch);
         assert!(said.contains("commit=0"), "{said}");
         assert!(said.contains(&format!(" as {reference}")), "{said}");
         assert!(
-            said.contains("nothing was submitted") && said.contains("submit=1"),
+            said.contains("submitted: end your session now") && said.contains("submit=0"),
             "{said}"
         );
         let parent = git(&repository.remote, &["rev-parse", &format!("{reference}^")]);
@@ -820,8 +983,44 @@ mod hand_in {
             parent, base,
             "the candidate is not on the clone's base: {said}"
         );
+        recorded(&judged, &repository.remote, &reference, &base);
         launcher.cleanup(&launch.id).unwrap();
         said.replace('\n', " | ")
+    }
+
+    /// Asserts that the judge registered the clone and posted the launch's
+    /// whole evidence with the candidate the remote holds at `reference`.
+    fn recorded(judged: &Judged, remote: &Path, reference: &str, base: &str) {
+        let runs = judged.runs.lock().unwrap().clone();
+        let posted = |what: &str| {
+            let found = runs
+                .iter()
+                .find(|(args, _)| args.iter().any(|a| a.ends_with(what)));
+            let (_, input) = found.unwrap_or_else(|| panic!("no post to {what}: {runs:?}"));
+            serde_json::from_str::<Value>(input).unwrap()
+        };
+        let checkout = posted("/attempts/a1/checkout");
+        assert_eq!(
+            (&checkout["base_revision"], &checkout["workstation_id"]),
+            (&json!(base), &json!("host-1"))
+        );
+        let sent = posted("/attempts/a1/submissions");
+        let id = |what: &str| json!(git(remote, &["rev-parse", &format!("{reference}{what}")]));
+        assert_eq!(sent["candidate_revision"], id(""));
+        assert_eq!(sent["candidate_tree"], id("^{tree}"));
+        assert_eq!(
+            (&sent["candidate_ref"], &sent["base_revision"]),
+            (&json!(reference), &json!(base))
+        );
+        assert_eq!(
+            sent["handoff"],
+            evidence()["handoff"],
+            "the evidence was cut"
+        );
+        assert_eq!(
+            sent["acceptance_evidence"],
+            evidence()["acceptance_evidence"]
+        );
     }
 }
 

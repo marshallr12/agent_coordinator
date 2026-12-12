@@ -79,6 +79,9 @@ pub struct Harnessed {
     /// The program the tool directory's copy must be: this one, unless a
     /// test says otherwise.
     program: Option<PathBuf>,
+    /// The branch an implementer's clone is made at; `None` has the
+    /// runner make no clone.
+    branch: Option<String>,
 }
 
 /// Where one launch's parts are.
@@ -103,7 +106,15 @@ impl Harnessed {
             limits,
             held_credentials: Vec::new(),
             program: None,
+            branch: None,
         }
+    }
+
+    /// This planner, having each implementer launch's runner clone its
+    /// repository at `branch`'s newest commit.
+    pub fn cloning(mut self, branch: &str) -> Self {
+        self.branch = Some(branch.to_owned());
+        self
     }
 
     /// This planner, holding the tool directory's copy of this program to
@@ -147,7 +158,7 @@ impl Harnessed {
         let work = self.directory(launch, "work");
         let packages = work.join("Packages").join(Self::profile(launch));
         let clone = match self.role {
-            Role::Implementer => work.join("clone"),
+            Role::Implementer => work.join(super::launch_clone::CLONE_DIR),
             Role::Reviewer => self.directory(launch, "source"),
         };
         Paths {
@@ -417,6 +428,12 @@ impl super::Planner for Harnessed {
     /// Every launch of this planner runs the harness.
     fn harness(&self) -> bool {
         true
+    }
+
+    /// An implementer's clone is made at the configured branch.
+    fn clone_branch(&self, _launch: &Launch) -> Option<String> {
+        let branch = self.branch.clone();
+        branch.filter(|_| self.role == Role::Implementer)
     }
 
     /// The role's settings and, for an implementer, its prefix script. A

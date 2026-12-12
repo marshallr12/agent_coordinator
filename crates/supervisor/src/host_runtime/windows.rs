@@ -49,6 +49,7 @@ pub mod broker_service;
 pub mod candidate;
 pub mod candidate_pipe;
 pub mod candidate_shell;
+pub mod clones;
 pub mod crt_streams;
 pub mod desktop;
 pub mod egress_admission;
@@ -148,6 +149,14 @@ pub trait Planner {
     /// None by default.
     fn staged(&self, _launch: &Launch) -> Result<Vec<(launcher::Staged, String)>> {
         Ok(Vec::new())
+    }
+
+    /// The branch whose newest commit `launch`'s clone is made at, for a
+    /// launch that works in a clone its runner makes: the remote host
+    /// asks for the clone once the launch is prepared, and waits for it.
+    /// None by default.
+    fn clone_branch(&self, _launch: &Launch) -> Option<String> {
+        None
     }
 
     /// Whether this planner's launches run a provider harness. Such a

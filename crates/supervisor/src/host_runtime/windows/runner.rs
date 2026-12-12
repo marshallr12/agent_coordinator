@@ -10,9 +10,11 @@
 use super::broker::{Role, checked_digests, credential_digest};
 use super::candidate::{self, Candidate, CandidateSpec, Tuning};
 use super::candidate_pipe::{self, Server};
+use super::clones::Clones;
 use super::desktop::StationNotOurs;
 use super::egress_admission::{Admissions, BrokerRoute, EgressRoute};
 use super::journal::{CandidateRecord, Entry, Journal, Stage};
+use super::launch_clone::CLONE_DIR;
 use super::launch_coordinator_pipe::{self as coordinator_pipe, Caller, Route};
 use super::launcher::{LaunchSpec, Launcher, Prepared, Seen, Staged, job_owner};
 use super::process::Command;
@@ -165,6 +167,13 @@ pub enum Request {
         file: Staged,
         text: String,
     },
+    /// Start cloning the runner's own repository, at `branch`'s newest
+    /// commit, into a prepared implementer launch's working directory
+    /// ([`super::clones`]).
+    Clone { launch: String, branch: String },
+    /// How the launch's clone goes: `done` and, once, the commit it was
+    /// made at as `base`.
+    Cloned { launch: String },
     /// End every process of the launch.
     Terminate { launch: String },
     /// Watch a process the launch reported, if it is in the launch's job.
@@ -219,7 +228,8 @@ impl Request {
             | Self::HoldFile { .. }
             | Self::Start { .. }
             | Self::PutProbeSpec { .. }
-            | Self::Stage { .. } => Kind::Begins,
+            | Self::Stage { .. }
+            | Self::Clone { .. } => Kind::Begins,
             Self::Identity
             | Self::Observe { .. }
             | Self::RequestStop { .. }
@@ -227,6 +237,7 @@ impl Request {
             | Self::Watch { .. }
             | Self::WatchedEnded { .. }
             | Self::Cleanup { .. }
+            | Self::Cloned { .. }
             | Self::Read { .. }
             | Self::CandidateReady { .. }
             | Self::Recover
@@ -310,6 +321,8 @@ pub struct Runner {
     network: Guard,
     /// Where this runner's role keeps its provider credential.
     provider: Store,
+    /// The clones being made for this run's launches.
+    clones: Clones,
 }
 
 /// A reviewer launch's candidate and the threads that serve its pipe.
@@ -349,6 +362,35 @@ impl Runner {
             launch_calls: None,
             network: Guard::default(),
             provider: Store::below(state),
+            clones: Clones::new(None)?,
+        })
+    }
+
+    /// This runner, making its launches' clones through `clones`.
+    pub fn with_clones(mut self, clones: Clones) -> Self {
+        self.clones = clones;
+        self
+    }
+
+    /// Starts the clone of `branch` for the prepared implementer launch
+    /// `launch`, in its working directory.
+    fn clone_for(&mut self, launch: &str, branch: &str) -> Result<Value> {
+        let entry = self.entry(launch)?;
+        ensure!(
+            entry.stage == Stage::Prepared && entry.role == Some(Role::Implementer),
+            "launch {launch} is not a prepared implementer launch"
+        );
+        let work = entry.work.context("the launch has no working directory")?;
+        self.clones.start(launch, branch, &work.join(CLONE_DIR))?;
+        Ok(json!({}))
+    }
+
+    /// How the clone of `launch` goes.
+    fn cloned(&mut self, launch: &str) -> Result<Value> {
+        self.entry(launch)?;
+        Ok(match self.clones.poll(launch)? {
+            Some(base) => json!({"done": true, "base": base}),
+            None => json!({"done": false}),
         })
     }
 
@@ -499,6 +541,8 @@ impl Runner {
                 Ok(read_answer(&read(&root, &relative, offset, limit)?))
             }
             Request::CandidateReady { launch } => Ok(ready_answer(&self.readiness(&launch))),
+            Request::Clone { launch, branch } => self.clone_for(&launch, &branch),
+            Request::Cloned { launch } => self.cloned(&launch),
             Request::Recover => self.recover(),
             Request::Reclaim {
                 launch,
@@ -872,6 +916,7 @@ impl Runner {
     /// journals the end once Windows reports the job empty.
     fn terminate(&mut self, launch: &str) -> Result<Value> {
         let mut entry = self.entry(launch)?;
+        self.clones.forget(launch);
         self.close_coordinator(launch);
         let quiescent = self.launcher.terminate(launch)?;
         if quiescent {
@@ -889,6 +934,7 @@ impl Runner {
     /// is retired.
     fn cleanup(&mut self, launch: &str, remove: bool) -> Result<Value> {
         let entry = self.entry(launch)?;
+        self.clones.forget(launch);
         self.close_coordinator(launch);
         self.retire_candidate(launch)?;
         let egress = self.egress.release(launch);

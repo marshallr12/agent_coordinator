@@ -362,6 +362,10 @@ impl<H: HostRuntime> HostRuntime for Recorded<H> {
         self.inner.output(launch)
     }
 
+    fn base(&self, launch: &Launch) -> Option<String> {
+        self.inner.base(launch)
+    }
+
     fn request_stop(&mut self, launch: &Launch) {
         self.note("stop_requested", &launch.session_id.to_string(), json!({}));
         self.inner.request_stop(launch);

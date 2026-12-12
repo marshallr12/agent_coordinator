@@ -168,9 +168,30 @@ enum Commands {
         #[arg(last = true)]
         arguments: Vec<String>,
     },
-    /// On Windows: an implementer launch's hand-in. It publishes the
-    /// commit at the clone's `HEAD` through the launch's publication pipe
-    /// and has the host record the submission with the evidence file.
+    /// On Windows, run by a runner service outside every launch: clones
+    /// the repository at a branch's newest commit for a harness launch and
+    /// prints that commit.
+    #[cfg(windows)]
+    #[command(hide = true)]
+    WindowsLaunchClone {
+        /// The repository to clone.
+        #[arg(long)]
+        url: String,
+        /// The branch whose newest commit the clone is made at.
+        #[arg(long)]
+        branch: String,
+        /// The name and email the clone's commits carry.
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        email: String,
+        /// The directory to make, which must not exist.
+        #[arg(long)]
+        dest: PathBuf,
+    },
+    /// On Windows, inside an implementer launch: publishes the commit at
+    /// the clone's `HEAD` through the launch's publication pipe and has
+    /// the host record the submission with the evidence file.
     #[cfg(windows)]
     #[command(hide = true)]
     WindowsLaunchSubmit {
@@ -600,6 +621,11 @@ fn run(cli: Cli) -> Result<ExitCode> {
         std::process::exit(status as i32);
     }
     #[cfg(windows)]
+    if let Some(status) = windows_launch_clone(&cli.command) {
+        // Needs no configuration: the runner named it all.
+        std::process::exit(status);
+    }
+    #[cfg(windows)]
     if let Some(status) = windows_launch_submit(&cli.command) {
         // Needs no configuration: the runner named both pipes.
         std::process::exit(status as i32);
@@ -663,6 +689,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
         #[cfg(windows)]
         Commands::WindowsProviderBridge { .. }
         | Commands::WindowsLaunchShell { .. }
+        | Commands::WindowsLaunchClone { .. }
         | Commands::WindowsLaunchSubmit { .. } => {
             unreachable!("dispatched before loading config")
         }
@@ -881,6 +908,44 @@ fn windows_launch_shell(command: &Commands) -> Option<u32> {
         clone: clone.clone(),
     };
     Some(run(&local, arguments))
+}
+
+/// Makes a launch's clone when `command` is that subcommand, printing the
+/// commit it was made at, and returns its status; `None` for every other
+/// subcommand.
+#[cfg(windows)]
+fn windows_launch_clone(command: &Commands) -> Option<i32> {
+    use agentc_supervisor::host_runtime::windows::launch_clone::{Origin, Wanted, run};
+    let Commands::WindowsLaunchClone {
+        url,
+        branch,
+        name,
+        email,
+        dest,
+    } = command
+    else {
+        return None;
+    };
+    let origin = Origin {
+        url: url.clone(),
+        name: name.clone(),
+        email: email.clone(),
+    };
+    let wanted = Wanted {
+        origin,
+        branch: branch.clone(),
+        dest: dest.clone(),
+    };
+    Some(match run(&wanted) {
+        Ok(base) => {
+            println!("{base}");
+            0
+        }
+        Err(error) => {
+            eprintln!("agentc-supervisor: no clone was made: {error:#}");
+            1
+        }
+    })
 }
 
 /// Runs an implementer launch's hand-in when `command` is that subcommand
