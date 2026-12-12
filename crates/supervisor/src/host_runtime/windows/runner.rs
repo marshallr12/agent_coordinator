@@ -14,7 +14,7 @@ use super::desktop::StationNotOurs;
 use super::egress_admission::{Admissions, BrokerRoute, EgressRoute};
 use super::journal::{CandidateRecord, Entry, Journal, Stage};
 use super::launch_coordinator_pipe::{self as coordinator_pipe, Caller, Route};
-use super::launcher::{LaunchSpec, Launcher, Prepared, Seen, job_owner};
+use super::launcher::{LaunchSpec, Launcher, Prepared, Seen, Staged, job_owner};
 use super::process::Command;
 use super::reader::{Part, PathRefused, validated_read};
 use super::recovery;
@@ -151,6 +151,14 @@ pub enum Request {
     /// Give a prepared probe launch the targets it attacks, once, as the
     /// spec file in its control directory.
     PutProbeSpec { launch: String, text: String },
+    /// Give a prepared harness launch one of the files it reads, once, in
+    /// its control directory. `file` chooses among the launcher's fixed
+    /// names; the caller names no file.
+    Stage {
+        launch: String,
+        file: Staged,
+        text: String,
+    },
     /// End every process of the launch.
     Terminate { launch: String },
     /// Watch a process the launch reported, if it is in the launch's job.
@@ -200,7 +208,8 @@ impl Request {
             Self::Prepare { .. }
             | Self::HoldFile { .. }
             | Self::Start { .. }
-            | Self::PutProbeSpec { .. } => Kind::Begins,
+            | Self::PutProbeSpec { .. }
+            | Self::Stage { .. } => Kind::Begins,
             Self::Identity
             | Self::Observe { .. }
             | Self::RequestStop { .. }
@@ -441,6 +450,10 @@ impl Runner {
             Request::Terminate { launch } => self.terminate(&launch),
             Request::PutProbeSpec { launch, text } => {
                 self.launcher.put_probe_spec(&launch, &text)?;
+                Ok(json!({}))
+            }
+            Request::Stage { launch, file, text } => {
+                self.launcher.stage(&launch, file, &text)?;
                 Ok(json!({}))
             }
             Request::Watch { launch, pid } => {
@@ -1169,6 +1182,23 @@ mod tests {
         let named = json!({"op": "put_probe_spec", "launch": "l1", "text": "", "name": "go"});
         let refused = serde_json::from_value::<Request>(named);
         assert!(refused.is_err(), "the file's name is not the caller's");
+    }
+
+    #[test]
+    fn a_staged_file_is_chosen_among_fixed_names_and_never_named() {
+        let request = json!({"op": "stage", "launch": "l1", "file": "prompt", "text": "do it\n"});
+        let parsed: Request = serde_json::from_value(request).unwrap();
+        assert_eq!(parsed.kind(), Kind::Begins, "an ending runner refuses it");
+        let Request::Stage { file, text, .. } = parsed else {
+            panic!("not a staging request");
+        };
+        assert_eq!((file.name(), text.as_str()), ("prompt.md", "do it\n"));
+        for file in ["spec.txt", "candidate-shell", "..\\x", "prompt.md"] {
+            let other = json!({"op": "stage", "launch": "l1", "file": file, "text": ""});
+            assert!(serde_json::from_value::<Request>(other).is_err(), "{file}");
+        }
+        let names = [Staged::RoleSettings, Staged::LaunchShell, Staged::Prompt].map(Staged::name);
+        assert_eq!(names, ["role-settings.json", "launch-shell", "prompt.md"]);
     }
 
     /// A `read` request of the file `log` in `root`, with `extra` fields

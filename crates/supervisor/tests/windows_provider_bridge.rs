@@ -35,6 +35,10 @@ use support::{
     in_a_new_session, outcome, prepare, wait_for,
 };
 
+/// Names a copy of the recorded Claude Code build.
+const CLAUDE: &str = "AGENTC_TEST_CLAUDE";
+/// Names the pinned POSIX shell, which the harness is given as its shell.
+const SHELL: &str = "AGENTC_TEST_POSIX_SHELL";
 /// Which probe the client behind the bridge runs.
 const PROBE: &str = "AGENTC_BRIDGE_TEST_PROBE";
 /// The bridge's name in a launch's tool directory.
@@ -73,6 +77,26 @@ fn closing_a_launch_ends_its_connection_and_a_left_socket_file_is_removable() {
     in_a_new_session("lost");
 }
 
+/// The recorded Claude Code build, planned as an implementer launch of the
+/// loop is and behind the bridge in a launch with `registryRead` alone,
+/// completes a conversation against the repository's fake Messages API,
+/// which is the test broker's destination for the provider host. Its Bash
+/// tool runs a command through the launch's own prefix in its clone: the
+/// command writes a file there, its output and error reach the harness,
+/// and it does not get the harness's token. A command the role's rules
+/// deny is refused though the harness's mode asks for no permission. The
+/// token is synthetic and nothing leaves the host. It needs the build
+/// named by [`CLAUDE`], the pinned shell named by [`SHELL`] and `python`;
+/// without them it says so and checks nothing.
+#[test]
+fn the_recorded_harness_works_as_a_planned_implementer_behind_the_bridge() {
+    if std::env::var_os(CLAUDE).is_none() || std::env::var_os(SHELL).is_none() {
+        eprintln!("{CLAUDE} or {SHELL} is not set: NOTHING was checked");
+        return;
+    }
+    in_a_new_session("harness");
+}
+
 /// The child's side. Ignored so that it runs only when a test above starts
 /// it, with its role, in a new logon session or inside a launch.
 #[test]
@@ -82,6 +106,7 @@ fn child_in_a_new_logon_session() {
         "carried" => carried(),
         "refused" => refused(),
         "lost" => lost(),
+        "harness" => harness::behind_the_bridge(),
         "client" => client(),
         other => panic!("no such role: {other}"),
     });
@@ -381,4 +406,271 @@ fn hold(socket: &str) -> String {
         None => "no connection".to_owned(),
     };
     format!("held = {said}, {ended}")
+}
+
+// ---- The recorded harness behind the bridge ----
+
+/// The real harness, planned as the loop plans it, against the
+/// repository's fake Messages API.
+mod harness {
+    use super::*;
+    use agentc_supervisor::config::Config;
+    use agentc_supervisor::host_runtime::windows::Planner;
+    use agentc_supervisor::host_runtime::windows::egress_broker::{Upstream, connect_first};
+    use agentc_supervisor::host_runtime::windows::harness::{self, Harnessed};
+    use agentc_supervisor::host_runtime::windows::launcher::Staged;
+    use agentc_supervisor::profile::{Harness, Role};
+    use agentc_supervisor::provider_bridge::PROVIDER_HOST;
+    use agentc_supervisor::run_loop::{Launch as Planned, Suggestion};
+    use std::net::{SocketAddr, TcpListener, TcpStream};
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::{Arc, Mutex};
+
+    /// The fake Messages API of the containment suite.
+    const FAKE: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../deploy/agentc/fake-messages-api.py"
+    );
+    /// A provider credential that is none.
+    const TOKEN: &str = "synthetic-provider-token-8d";
+    /// How long the harness may take.
+    const HARNESS_PATIENCE: Duration = Duration::from_secs(240);
+
+    /// The fake provider's process, ended when dropped.
+    struct Fake(std::process::Child);
+
+    impl Drop for Fake {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// Starts the fake provider, which has the harness run `command` with
+    /// its Bash tool once and then ends the conversation, and returns it
+    /// with its loopback address.
+    fn fake(dir: &Path, command: &str) -> (Fake, SocketAddr) {
+        let (port, asked) = (dir.join("fake.port"), dir.join("fake.command"));
+        let _ = std::fs::remove_file(&port);
+        std::fs::write(&asked, command).unwrap();
+        let mut python = std::process::Command::new("python");
+        python.args([Path::new(FAKE), &port, &asked]).arg("600");
+        let fake = Fake(python.spawn().expect("start python"));
+        let written = || std::fs::read_to_string(&port).is_ok_and(|p| !p.is_empty());
+        wait_for(written, "fake provider");
+        let port: u16 = std::fs::read_to_string(&port)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        (fake, SocketAddr::from(([127, 0, 0, 1], port)))
+    }
+
+    /// Counts the connections that pass through it to the fake provider:
+    /// how many in all, how many at once at most.
+    #[derive(Default)]
+    struct Counts {
+        total: AtomicUsize,
+        open: AtomicUsize,
+        peak: AtomicUsize,
+    }
+
+    /// A listener that passes each connection on to `to` and counts it.
+    fn relay(to: SocketAddr) -> (SocketAddr, Arc<Counts>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (address, counts) = (listener.local_addr().unwrap(), Arc::<Counts>::default());
+        let counted = Arc::clone(&counts);
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let counts = Arc::clone(&counted);
+                std::thread::spawn(move || pass(stream, to, &counts));
+            }
+        });
+        (address, counts)
+    }
+
+    /// Carries one connection to `to` and back until both sides are done.
+    fn pass(from: TcpStream, to: SocketAddr, counts: &Counts) {
+        counts.total.fetch_add(1, Ordering::SeqCst);
+        let open = counts.open.fetch_add(1, Ordering::SeqCst) + 1;
+        counts.peak.fetch_max(open, Ordering::SeqCst);
+        if let Ok(onward) = TcpStream::connect(to) {
+            let (mut up, mut down) = (from.try_clone().unwrap(), onward.try_clone().unwrap());
+            let back = std::thread::spawn(move || {
+                let _ = std::io::copy(&mut down, &mut &from);
+                let _ = from.shutdown(std::net::Shutdown::Both);
+            });
+            let _ = std::io::copy(&mut up, &mut &onward);
+            let _ = onward.shutdown(std::net::Shutdown::Both);
+            let _ = back.join();
+        }
+        counts.open.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    /// Sends the provider host to the relay and remembers every host asked.
+    struct ToFake {
+        address: SocketAddr,
+        asked: Mutex<Vec<String>>,
+    }
+
+    impl Upstream for ToFake {
+        fn connect(&self, host: &str) -> anyhow::Result<Option<TcpStream>> {
+            self.asked.lock().unwrap().push(host.to_owned());
+            match host == PROVIDER_HOST {
+                true => connect_first(&[self.address]),
+                false => Ok(None),
+            }
+        }
+    }
+
+    /// A planned implementer launch of the task `t`.
+    fn planned() -> Planned {
+        let suggestion = Suggestion {
+            task: "t".into(),
+            revision: 1,
+            title: String::new(),
+        };
+        Planned::plan(&Config::default(), "p", suggestion)
+    }
+
+    /// The tool directory as the planner expects it, readable by
+    /// `package`: this program, the harness, and the shell twice.
+    fn tools(trees: &Trees, package: &str) -> PathBuf {
+        let tools = client_tools(trees, &[package]);
+        let shell = std::env::var_os(SHELL).unwrap();
+        let program = env!("CARGO_BIN_EXE_agentc-supervisor");
+        std::fs::copy(program, tools.join(harness::PROGRAM)).unwrap();
+        std::fs::copy(
+            std::env::var_os(CLAUDE).unwrap(),
+            tools.join(harness::HARNESS),
+        )
+        .unwrap();
+        std::fs::copy(&shell, tools.join(harness::SHELL)).unwrap();
+        std::fs::copy(&shell, tools.join(harness::BASH)).unwrap();
+        tools
+    }
+
+    /// What one launch of the harness did.
+    struct Ran {
+        seen: Seen,
+        /// The launch's output: the harness's events.
+        log: String,
+        /// Whether the command left `out.txt` in the launch's clone.
+        wrote: bool,
+        /// What is worth printing besides.
+        note: String,
+    }
+
+    /// The variables the fake provider needs besides the planner's: a
+    /// plain-HTTP base URL for the provider host, so the fake needs no
+    /// certificate, the synthetic token, and the launch's egress pipe.
+    fn fake_variables(pipe: &str) -> [(String, String); 3] {
+        [
+            (
+                "ANTHROPIC_BASE_URL".into(),
+                format!("http://{PROVIDER_HOST}"),
+            ),
+            ("ANTHROPIC_API_KEY".into(), TOKEN.into()),
+            (PIPE_VARIABLE.into(), pipe.to_owned()),
+        ]
+    }
+
+    /// Plans an implementer launch as the loop does, stages its files as
+    /// its runner does, and runs it to its end with the fake provider
+    /// asking for `command`.
+    fn run(command: &str) -> Ran {
+        let dir = tempfile::tempdir().unwrap();
+        let (_fake, provider) = fake(dir.path(), command);
+        let (address, counts) = relay(provider);
+        let asked = Mutex::new(Vec::new());
+        let upstream = Arc::new(ToFake { address, asked });
+        let served = Served::through(&[PROVIDER_HOST], upstream.clone());
+        let (trees, mut launcher) = (Trees::new(&dir), Launcher::new().unwrap());
+        let (limits, launch) = (trees.launch("limits").limits, planned());
+        let program = Path::new(env!("CARGO_BIN_EXE_agentc-supervisor"));
+        let planner = Harnessed::new(Role::Implementer, &trees.at("tools"), dir.path(), limits);
+        let planner = planner.as_program(program);
+        let (spec, mut command) = planner.plan(&launch).unwrap();
+        let id = launch.session_id.to_string();
+        let package = launcher.prepare(&id, spec.clone()).unwrap().package_sid;
+        tools(&trees, &package);
+        planner
+            .admit(&launch)
+            .expect("the recorded build is admitted");
+        let (tools, role) = (trees.at("tools"), Role::Implementer);
+        let build = harness::admitted(&tools, role, Harness::Claude, program);
+        for (file, text) in planner.staged(&launch).unwrap() {
+            launcher.stage(&id, file, &text).unwrap();
+        }
+        launcher
+            .stage(&id, Staged::Prompt, "Reply with the single word done.\n")
+            .unwrap();
+        let admitted = Launch {
+            id: id.clone(),
+            spec: spec.clone(),
+            package,
+        };
+        let pipe = pipe_path(&admit(&served, &admitted).pipe).unwrap();
+        command.environment.extend(fake_variables(&pipe));
+        let started = std::time::Instant::now();
+        launcher.start(&id, &command, &[]).unwrap();
+        let seen = launcher.observe(&id, HARNESS_PATIENCE).unwrap();
+        let note = format!(
+            "{seen:?} in {:?} as {}; exceeded {:?}; {} connections, {} at once; hosts {:?}",
+            started.elapsed(),
+            build.unwrap().map_or("no build", |build| build.version),
+            launcher.exceeded(&id).unwrap(),
+            counts.total.load(Ordering::SeqCst),
+            counts.peak.load(Ordering::SeqCst),
+            upstream.asked.lock().unwrap(),
+        );
+        let log = std::fs::read_to_string(&command.output).unwrap_or_default();
+        let wrote = spec.work.join("clone").join("out.txt").exists();
+        launcher.cleanup(&id).unwrap();
+        Ran {
+            seen,
+            log,
+            wrote,
+            note,
+        }
+    }
+
+    /// The text of the Bash tool's result in the harness's events.
+    fn tool_result(log: &str) -> String {
+        let mut results = log.lines().filter(|line| line.contains("\"tool_result\""));
+        let line: serde_json::Value =
+            serde_json::from_str(results.next_back().unwrap_or("{}")).unwrap();
+        let content = &line["message"]["content"][0]["content"];
+        content.as_str().unwrap_or_default().to_owned()
+    }
+
+    /// Test (harness): see the test that starts it.
+    pub fn behind_the_bridge() -> String {
+        let work = "echo marker-$((6*7)) > out.txt; cat out.txt; pwd; \
+                    echo key=${ANTHROPIC_API_KEY:-unset}; echo oops >&2";
+        let ran = run(work);
+        let said = tool_result(&ran.log);
+        let all = format!("{}; said {said:?}; log {} bytes", ran.note, ran.log.len());
+        assert!(
+            !ran.log.contains(TOKEN),
+            "the token is in the launch's output"
+        );
+        assert_eq!(ran.seen, Seen::Exited(0), "{all}\n{}", ran.log);
+        assert!(ran.wrote, "the command wrote no file in the clone: {all}");
+        let lines: Vec<&str> = said.lines().collect();
+        assert_eq!(lines[0], "marker-42", "{all}");
+        assert!(lines[1].ends_with("-work/clone"), "{all}");
+        assert_eq!(&lines[2..], ["key=unset", "oops"], "{all}");
+        let pushed = run("git push origin main");
+        let refused = tool_result(&pushed.log);
+        assert_eq!(
+            pushed.seen,
+            Seen::Exited(0),
+            "{}\n{}",
+            pushed.note,
+            pushed.log
+        );
+        assert!(refused.contains("has been denied"), "{refused:?}");
+        format!("{all}; a denied command: {refused:?}")
+    }
 }

@@ -73,6 +73,13 @@ pub fn recorded_shell(sha256: &str) -> Result<&'static Recorded, String> {
 /// the prefix, so it and any other tool are refused.
 pub const ROUTED_TOOLS: &[&str] = &["Read", "Glob", "Grep", "Bash"];
 
+/// Tools an implementer may be offered on Windows: the reviewer's and the
+/// two that change files. Its Bash commands are its own work and run in
+/// its own boundary, through a prefix that keeps only the command; the
+/// PowerShell tool has no such prefix, so it and any other tool are
+/// refused.
+pub const IMPLEMENTER_TOOLS: &[&str] = &["Read", "Edit", "Write", "Glob", "Grep", "Bash"];
+
 /// Whether the launch's candidate runner answered its readiness check.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Runner {
@@ -100,7 +107,7 @@ pub const LINUX_CODEX: &str = "Codex reviewer launches cannot isolate candidate 
 /// How `facts`' launch isolates candidate code, or why it cannot launch.
 pub fn decide(facts: &Facts<'_>) -> Result<Isolation, String> {
     if facts.role != Role::Reviewer {
-        return Ok(Isolation::NotNeeded);
+        return implementer(facts);
     }
     match (facts.host, facts.harness) {
         (Host::Linux, Harness::Claude) => Ok(Isolation::Bubblewrap),
@@ -114,6 +121,31 @@ pub fn decide(facts: &Facts<'_>) -> Result<Isolation, String> {
     }
 }
 
+/// An implementer runs no candidate code through a prefix, so it needs no
+/// isolation. On Linux that is the whole answer. On Windows the harness
+/// itself must still be one whose behaviour in a launch was observed: a
+/// recorded Claude Code build offered only [`IMPLEMENTER_TOOLS`]. Anything
+/// else is refused, since nothing is known about what it would run where.
+fn implementer(facts: &Facts<'_>) -> Result<Isolation, String> {
+    match (facts.host, facts.harness) {
+        (Host::Linux, _) => Ok(Isolation::NotNeeded),
+        (Host::Windows, Harness::Codex) => Err(
+            "Codex implementer launches are refused on Windows: no Codex build has \
+             recorded evidence in a launch there"
+                .into(),
+        ),
+        (Host::Windows, Harness::Claude) => {
+            let (version, sha256) = facts.build.ok_or(
+                "the Claude Code build of this implementer launch is unknown; only a \
+                 recorded build may run on Windows",
+            )?;
+            recorded(version, sha256)?;
+            offered(facts.tools, IMPLEMENTER_TOOLS, IMPLEMENTER)?;
+            Ok(Isolation::NotNeeded)
+        }
+    }
+}
+
 /// A Claude reviewer on Windows: a recorded build, only routed tools and a
 /// ready candidate runner, each checked in turn.
 fn windows_claude(facts: &Facts<'_>) -> Result<Isolation, String> {
@@ -122,7 +154,7 @@ fn windows_claude(facts: &Facts<'_>) -> Result<Isolation, String> {
          are not known to reach the candidate runner",
     )?;
     recorded(version, sha256)?;
-    routed(facts.tools)?;
+    offered(facts.tools, ROUTED_TOOLS, REVIEWER)?;
     match &facts.runner {
         Runner::Ready => Ok(Isolation::CandidateRunner),
         Runner::Missing => Err("the candidate runner is missing; the reviewer is refused".into()),
@@ -140,23 +172,33 @@ fn recorded(version: &str, sha256: &str) -> Result<(), String> {
     known.then_some(()).ok_or_else(|| {
         format!(
             "Claude Code {version} (SHA-256 {sha256}) has no recorded command-path evidence \
-             on Windows; only a recorded build may review"
+             on Windows; only a recorded build may run there"
         )
     })
 }
 
-/// Ok when every offered tool is one whose code reaches the prefix or runs
-/// no code.
-fn routed(tools: &[&str]) -> Result<(), String> {
+/// The recorded Windows build whose executable has the hash `sha256`.
+/// A launch's build is named from its file and never by running it.
+pub fn recorded_claude(sha256: &str) -> Option<&'static Recorded> {
+    let known = |build: &&Recorded| build.sha256.eq_ignore_ascii_case(sha256);
+    WINDOWS_CLAUDE.iter().find(known)
+}
+
+/// Who a reviewer's refused tools are named for, and why.
+const REVIEWER: (&str, &str) = ("the reviewer", "outside the candidate runner");
+/// Who an implementer's refused tools are named for, and why.
+const IMPLEMENTER: (&str, &str) = ("the implementer", "which no recorded prefix covers");
+
+/// Ok when every tool `who` would be offered is among `allowed`: for a
+/// reviewer the ones whose code reaches the prefix or that run no code.
+fn offered(tools: &[&str], allowed: &[&str], who: (&str, &str)) -> Result<(), String> {
     let other: Vec<&str> = (tools.iter().copied())
-        .filter(|tool| !ROUTED_TOOLS.contains(tool))
+        .filter(|tool| !allowed.contains(tool))
         .collect();
-    other.is_empty().then_some(()).ok_or_else(|| {
-        format!(
-            "the reviewer would be offered {} outside the candidate runner",
-            other.join(", ")
-        )
-    })
+    other
+        .is_empty()
+        .then_some(())
+        .ok_or_else(|| format!("{} would be offered {} {}", who.0, other.join(", "), who.1))
 }
 
 #[cfg(test)]
@@ -195,20 +237,71 @@ mod tests {
     }
 
     #[test]
-    fn implementers_need_no_candidate_isolation_on_either_host() {
-        for host in [Host::Linux, Host::Windows] {
-            for harness in [Harness::Claude, Harness::Codex] {
-                let facts = Facts {
-                    host,
-                    harness,
-                    role: Role::Implementer,
-                    build: None,
-                    runner: Runner::Missing,
-                    ..windows()
-                };
-                assert_eq!(decide(&facts), Ok(Isolation::NotNeeded));
-            }
+    fn a_linux_implementer_needs_no_candidate_isolation_whatever_its_build() {
+        for harness in [Harness::Claude, Harness::Codex] {
+            let facts = Facts {
+                host: Host::Linux,
+                harness,
+                role: Role::Implementer,
+                build: None,
+                runner: Runner::Missing,
+                ..windows()
+            };
+            assert_eq!(decide(&facts), Ok(Isolation::NotNeeded));
         }
+    }
+
+    /// A Windows implementer of the recorded build, with no candidate.
+    fn implementer() -> Facts<'static> {
+        Facts {
+            role: Role::Implementer,
+            tools: IMPLEMENTER_TOOLS,
+            runner: Runner::Missing,
+            ..windows()
+        }
+    }
+
+    #[test]
+    fn a_windows_implementer_is_admitted_only_as_a_recorded_claude_build() {
+        assert_eq!(decide(&implementer()), Ok(Isolation::NotNeeded));
+        let unknown = Facts {
+            build: None,
+            ..implementer()
+        };
+        assert!(decide(&unknown).unwrap_err().contains("unknown"));
+        let other = Facts {
+            build: Some(("2.1.325", UNCONTAINED)),
+            ..implementer()
+        };
+        assert!(decide(&other).unwrap_err().contains("no recorded"));
+        let codex = Facts {
+            harness: Harness::Codex,
+            ..implementer()
+        };
+        assert!(decide(&codex).unwrap_err().contains("Codex implementer"));
+    }
+
+    #[test]
+    fn a_windows_implementer_is_refused_a_tool_with_no_prefix() {
+        let tools = ["Read", "Bash", "PowerShell", "WebFetch"];
+        let facts = Facts {
+            tools: &tools,
+            ..implementer()
+        };
+        let refused = decide(&facts).unwrap_err();
+        assert!(
+            refused.contains("the implementer would be offered PowerShell, WebFetch"),
+            "{refused}"
+        );
+    }
+
+    #[test]
+    fn a_recorded_build_is_named_from_its_hash_alone() {
+        assert_eq!(
+            recorded_claude(&SHA.to_uppercase()).map(|r| r.version),
+            Some("2.1.326")
+        );
+        assert!(recorded_claude(UNCONTAINED).is_none());
     }
 
     #[test]
@@ -296,6 +389,12 @@ mod tests {
     fn the_reviewer_allowlist_offers_only_routed_tools() {
         let tools = crate::role_settings::tools(Role::Reviewer);
         assert_eq!(tools, ROUTED_TOOLS);
-        assert_eq!(routed(&tools), Ok(()));
+        assert_eq!(offered(&tools, ROUTED_TOOLS, REVIEWER), Ok(()));
+    }
+
+    #[test]
+    fn the_implementer_allowlist_offers_only_the_recorded_tools() {
+        let tools = crate::role_settings::tools(Role::Implementer);
+        assert_eq!(tools, IMPLEMENTER_TOOLS);
     }
 }

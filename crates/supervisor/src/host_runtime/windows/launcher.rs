@@ -56,6 +56,44 @@ pub struct LaunchSpec {
     pub work: PathBuf,
 }
 
+/// The files a harness launch is given in its control directory. The
+/// caller chooses among these and never names a file itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Staged {
+    /// The role's Claude Code settings.
+    RoleSettings,
+    /// An implementer's shell prefix ([`super::launch_shell`]).
+    LaunchShell,
+    /// The prompt the harness reads as its standard input.
+    Prompt,
+}
+
+impl Staged {
+    /// The file's name in the control directory.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::RoleSettings => crate::profile::run_files::SETTINGS,
+            Self::LaunchShell => super::launch_shell::SCRIPT_NAME,
+            Self::Prompt => crate::profile::run_files::PROMPT,
+        }
+    }
+}
+
+/// The longest text of one staged file.
+pub const STAGED_LIMIT: usize = 1024 * 1024;
+
+/// Writes `text` whole as `name` in `directory`: by a temporary name and a
+/// rename, so a launch never reads half of it.
+fn put_once(directory: &Path, name: &str, text: &str) -> Result<()> {
+    let (partial, whole) = (
+        directory.join(format!("{name}.partial")),
+        directory.join(name),
+    );
+    std::fs::write(&partial, text).with_context(|| format!("write {}", partial.display()))?;
+    std::fs::rename(&partial, &whole).with_context(|| format!("rename to {}", whole.display()))
+}
+
 /// What a prepared launch is known by.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Prepared {
@@ -340,10 +378,30 @@ impl Launcher {
             text.len()
         );
         let control = self.slot(id)?.spec.control.clone();
-        let (partial, spec) = (control.join("spec.partial"), control.join(PROBE_SPEC));
-        ensure!(!spec.exists(), "launch {id} already has its probe spec");
-        std::fs::write(&partial, text).with_context(|| format!("write {}", partial.display()))?;
-        std::fs::rename(&partial, &spec).with_context(|| format!("rename to {}", spec.display()))
+        ensure!(
+            !control.join(PROBE_SPEC).exists(),
+            "launch {id} already has its probe spec"
+        );
+        put_once(&control, PROBE_SPEC, text)
+    }
+
+    /// Gives the prepared launch `id` one of the files a harness reads:
+    /// `text` appears whole under `file`'s fixed name in its control
+    /// directory, which it can read and cannot change. Written once, as a
+    /// probe spec is; an over-long text is refused.
+    pub fn stage(&mut self, id: &str, file: Staged, text: &str) -> Result<()> {
+        let (name, limit) = (file.name(), STAGED_LIMIT);
+        ensure!(
+            text.len() <= limit,
+            "a {name} of {} bytes is longer than {limit}",
+            text.len()
+        );
+        let control = self.slot(id)?.spec.control.clone();
+        ensure!(
+            !control.join(name).exists(),
+            "launch {id} already has its {name}"
+        );
+        put_once(&control, name, text)
     }
 
     /// Ends every process of the launch's current start and closes its job;

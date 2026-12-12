@@ -36,9 +36,11 @@
 //! forwards from ([`launch_coordinator_pipe`]).
 //!
 //! [`WindowsHost`] is the [`HostRuntime`] over one [`launcher::Launcher`].
-//! No provider harness is supported on Windows yet, so what a launch runs
-//! comes from a [`Planner`] the caller supplies; nothing in this crate
-//! builds a harness launch for it.
+//! What a launch runs comes from a [`Planner`] the caller supplies: a
+//! fixture's ([`supervisor_service::Fixture`]) or a provider harness's
+//! ([`harness::Harnessed`]), which runs a recorded Claude Code build behind
+//! the provider bridge ([`provider_bridge`]). The services do not use the
+//! harness planner yet.
 pub mod adoption;
 pub mod authority_pipe;
 pub mod broker;
@@ -47,15 +49,18 @@ pub mod broker_service;
 pub mod candidate;
 pub mod candidate_pipe;
 pub mod candidate_shell;
+pub mod crt_streams;
 pub mod desktop;
 pub mod egress_admission;
 pub mod egress_broker;
+pub mod harness;
 pub mod inspection;
 pub mod installer;
 pub mod job;
 pub mod journal;
 pub mod launch_calls_pipe;
 pub mod launch_coordinator_pipe;
+pub mod launch_shell;
 pub mod launcher;
 pub mod pipe;
 pub mod pipe_client;
@@ -122,6 +127,23 @@ pub trait Planner {
     /// name one.
     fn candidate(&self, _launch: &Launch) -> Result<Option<candidate::CandidateSpec>> {
         Ok(None)
+    }
+
+    /// Whether `launch` may be prepared at all, decided from what is on
+    /// this host now. A harness planner refuses here a build that is not
+    /// in the capability record ([`harness`]); [`Planner::plan`] stays
+    /// cheap and repeatable. Admitted by default, for a planner whose
+    /// launches run no harness.
+    fn admit(&self, _launch: &Launch) -> Result<()> {
+        Ok(())
+    }
+
+    /// The files `launch` reads from its control directory, which only its
+    /// runner can write: a harness's role settings and shell prefix. The
+    /// remote host sends each to the runner after the launch's `prepare`.
+    /// None by default.
+    fn staged(&self, _launch: &Launch) -> Result<Vec<(launcher::Staged, String)>> {
+        Ok(Vec::new())
     }
 }
 

@@ -4,7 +4,7 @@
 //! A Windows launch has no network capability. Its harness is pointed at a
 //! Unix-domain socket file ([`SOCKET_VARIABLE`]) for its provider requests,
 //! and a bridge inside the launch
-//! ([`crate::host_runtime::windows::provider_bridge`]) listens there. For
+//! (`host_runtime::windows::provider_bridge`) listens there. For
 //! each connection the bridge opens a session on the launch's egress pipe,
 //! sends one `CONNECT host:443` ([`request`]) for the host its own command
 //! line names, and carries bytes both ways once the broker answers `200`

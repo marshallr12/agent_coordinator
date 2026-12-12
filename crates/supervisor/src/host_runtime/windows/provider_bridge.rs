@@ -28,6 +28,7 @@ use crate::provider_bridge::{Answer, SOCKET_VARIABLE, check_socket_path, read_an
 use anyhow::{Context, Result, bail, ensure};
 use std::ffi::OsString;
 use std::io::{Read, Write};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -61,6 +62,15 @@ pub struct Bridge {
     pub host: String,
     /// How long a connection waits for a free instance of the pipe.
     pub wait: Duration,
+    /// The file the command reads as its standard input: a harness's
+    /// prompt, which is too long for a command line and is written after
+    /// the launch was planned. Without one the command has the bridge's.
+    pub stdin: Option<PathBuf>,
+    /// The directory the command runs in, made if it is not there: a
+    /// harness's clone, inside the launch's working directory, which only
+    /// the launch itself may write. Without one the command runs where
+    /// the bridge does.
+    pub directory: Option<PathBuf>,
 }
 
 /// What every connection of one bridge needs: where to ask and what for.
@@ -91,17 +101,36 @@ fn serve(bridge: &Bridge, command: &[OsString]) -> Result<u32> {
     let (program, arguments) = command.split_first().context("no command was given")?;
     check_socket_path(&bridge.socket)?;
     let listener = Listener::bind(&bridge.socket)?;
+    make_temp();
     std::thread::spawn(move || accept_all(&listener, &route));
-    let status = child_status(program, arguments, &bridge.socket);
+    let status = child_status(bridge, program, arguments);
     let _ = std::fs::remove_file(&bridge.socket);
     status
 }
 
-/// Runs the command with the socket's path in its environment, and this
-/// process's standard streams, to its end.
-fn child_status(program: &OsString, arguments: &[OsString], socket: &str) -> Result<u32> {
+/// Makes this process's temporary directory if it is not there. Windows
+/// points `TEMP` of a process in an AppContainer at a directory below its
+/// package's folder, whatever the launch was given, and makes none of it;
+/// the harness needs it, and only something inside the launch knows it.
+/// A failure is left for the harness to report.
+fn make_temp() {
+    let _ = std::fs::create_dir_all(std::env::temp_dir());
+}
+
+/// Runs the command with the socket's path in its environment, the
+/// bridge's standard input file or this process's own, and this process's
+/// other standard streams, to its end.
+fn child_status(bridge: &Bridge, program: &OsString, arguments: &[OsString]) -> Result<u32> {
     let mut command = std::process::Command::new(program);
-    command.args(arguments).env(SOCKET_VARIABLE, socket);
+    command.args(arguments).env(SOCKET_VARIABLE, &bridge.socket);
+    if let Some(directory) = &bridge.directory {
+        std::fs::create_dir_all(directory).context("make the command's directory")?;
+        command.current_dir(directory);
+    }
+    if let Some(file) = &bridge.stdin {
+        let input = std::fs::File::open(file).context("open the standard input file")?;
+        command.stdin(input);
+    }
     let status = command.status().context("start the command")?;
     // Windows statuses are unsigned; a process always has one.
     Ok(status.code().map_or(1, |code| code as u32))
@@ -255,6 +284,8 @@ mod tests {
             pipe: pipe.to_owned(),
             host: "allowed.test".into(),
             wait: Duration::from_millis(300),
+            stdin: None,
+            directory: None,
         }
     }
 
@@ -363,6 +394,35 @@ mod tests {
         }
         assert_eq!(run(&good, &[]), REFUSED_STATUS);
         assert!(!marker.exists());
+    }
+
+    #[test]
+    fn the_command_reads_the_file_it_is_given_as_its_standard_input() {
+        let (dir, socket) = socket_file();
+        let (prompt, seen) = (dir.path().join("prompt.md"), dir.path().join("seen.txt"));
+        std::fs::write(&prompt, "the prompt\r\n").unwrap();
+        let script = format!("findstr prompt > {}", seen.display());
+        let command: Vec<OsString> = ["cmd.exe", "/c", &script].map(OsString::from).into();
+        let mut fed = bridge(&socket, r"\\.\pipe\agentc-test-unused");
+        fed.stdin = Some(prompt);
+        assert_eq!(run(&fed, &command), 0);
+        assert_eq!(std::fs::read_to_string(seen).unwrap().trim(), "the prompt");
+        fed.stdin = Some(dir.path().join("none.md"));
+        assert_eq!(run(&fed, &command), REFUSED_STATUS);
+    }
+
+    #[test]
+    fn the_command_runs_in_the_directory_it_is_given_which_is_made() {
+        let (dir, socket) = socket_file();
+        let clone = dir.path().join("work").join("clone");
+        let command: Vec<OsString> = ["cmd.exe", "/c", "cd > where.txt"]
+            .map(OsString::from)
+            .into();
+        let mut placed = bridge(&socket, r"\\.\pipe\agentc-test-unused");
+        placed.directory = Some(clone.clone());
+        assert_eq!(run(&placed, &command), 0);
+        let said = std::fs::read_to_string(clone.join("where.txt")).unwrap();
+        assert_eq!(std::path::Path::new(said.trim()), clone);
     }
 
     #[test]

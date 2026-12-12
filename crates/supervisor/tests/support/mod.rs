@@ -179,7 +179,7 @@ impl Trees {
     }
 
     /// A launch spec with a fresh profile, its directories named `prefix`.
-    fn launch(&self, prefix: &str) -> LaunchSpec {
+    pub fn launch(&self, prefix: &str) -> LaunchSpec {
         LaunchSpec {
             profile: format!("agentc.test.{}", uuid::Uuid::new_v4().simple()),
             less_privileged: true,

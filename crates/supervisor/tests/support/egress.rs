@@ -115,8 +115,23 @@ impl Served {
 
     /// As [`Served::start`] on the control pipe `name`.
     pub fn named(name: &str, upstream: Arc<ToListener>) -> Self {
+        Self::allowing(name, &[ALLOWED], upstream)
+    }
+
+    /// Serves a broker on a control pipe of its own whose egress handler
+    /// allows the hosts `allow` through `upstream`.
+    pub fn through(allow: &[&str], upstream: Arc<dyn Upstream>) -> Self {
+        let id = uuid::Uuid::new_v4().simple();
+        let name = format!("{}-{id}", control_pipe_name("test"));
+        Self::allowing(&name, allow, upstream)
+    }
+
+    /// The broker on the control pipe `name`, allowing `allow` through
+    /// `upstream`.
+    fn allowing(name: &str, allow: &[&str], upstream: Arc<dyn Upstream>) -> Self {
         let (me, name) = (token::current_user_sid().unwrap(), name.to_owned());
-        let egress = Egress::new(vec![ALLOWED.into()], upstream);
+        let allow = allow.iter().map(|host| host.to_string()).collect();
+        let egress = Egress::new(allow, upstream);
         let broker = Broker::new(SERVICE, &me, Arc::new(egress)).unwrap();
         let control = Control::new(&name, broker, &[(&me, Serves::Any)], None).unwrap();
         let done = Arc::new(AtomicBool::new(false));

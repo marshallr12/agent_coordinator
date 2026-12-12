@@ -148,6 +148,26 @@ enum Commands {
         #[arg(last = true)]
         arguments: Vec<String>,
     },
+    /// On Windows: the shell prefix of a launch that has no candidate, an
+    /// implementer's. It keeps only the command in the harness's one
+    /// argument and runs it under the pinned shell in the launch's clone;
+    /// anything else is refused with status 126 before anything runs.
+    #[cfg(windows)]
+    #[command(hide = true)]
+    WindowsLaunchShell {
+        /// The pinned POSIX shell.
+        #[arg(long)]
+        shell: PathBuf,
+        /// The launch's temp, where the harness keeps its cwd file.
+        #[arg(long)]
+        temp: String,
+        /// The launch's clone, which every command starts in.
+        #[arg(long)]
+        clone: String,
+        /// What the harness passed its prefix.
+        #[arg(last = true)]
+        arguments: Vec<String>,
+    },
     /// On Windows: a provider harness's bridge to the egress broker, the
     /// first process of a launch. It listens on the socket file, runs the
     /// command with that file's path in `ANTHROPIC_UNIX_SOCKET`, carries
@@ -166,6 +186,12 @@ enum Commands {
         /// How long a connection waits for a free tunnel (default: 60).
         #[arg(long)]
         wait_seconds: Option<u64>,
+        /// The file the command reads as its standard input.
+        #[arg(long)]
+        stdin: Option<PathBuf>,
+        /// The directory the command runs in, made if it is not there.
+        #[arg(long)]
+        directory: Option<PathBuf>,
         /// The harness's command line.
         #[arg(last = true, required = true)]
         command: Vec<std::ffi::OsString>,
@@ -522,6 +548,11 @@ fn run(cli: Cli) -> Result<ExitCode> {
         std::process::exit(status as i32);
     }
     #[cfg(windows)]
+    if let Some(status) = windows_launch_shell(&cli.command) {
+        // Needs no configuration: the planner fixed it all.
+        std::process::exit(status as i32);
+    }
+    #[cfg(windows)]
     if let Some(status) = windows_provider_bridge(&cli.command) {
         // Needs no configuration: the runner and the planner fixed it all.
         std::process::exit(status as i32);
@@ -578,7 +609,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             unreachable!("dispatched before loading config")
         }
         #[cfg(windows)]
-        Commands::WindowsProviderBridge { .. } => {
+        Commands::WindowsProviderBridge { .. } | Commands::WindowsLaunchShell { .. } => {
             unreachable!("dispatched before loading config")
         }
         #[cfg(windows)]
@@ -771,6 +802,30 @@ fn windows_candidate_shell(command: &Commands) -> Option<u32> {
     Some(run(&shim, arguments))
 }
 
+/// Runs an implementer launch's shell prefix when `command` is that
+/// subcommand and returns the status for the harness; `None` for every
+/// other subcommand.
+#[cfg(windows)]
+fn windows_launch_shell(command: &Commands) -> Option<u32> {
+    use agentc_supervisor::host_runtime::windows::launch_shell::{Local, run};
+    let Commands::WindowsLaunchShell {
+        shell,
+        temp,
+        clone,
+        arguments,
+    } = command
+    else {
+        return None;
+    };
+    agentc_supervisor::host_runtime::windows::crt_streams::adopt();
+    let local = Local {
+        shell: shell.clone(),
+        temp: temp.clone(),
+        clone: clone.clone(),
+    };
+    Some(run(&local, arguments))
+}
+
 /// Runs the provider bridge when `command` is that subcommand and returns
 /// the status of the command behind it; `None` for every other subcommand.
 /// The egress pipe comes from the variable the runner set, never from an
@@ -784,12 +839,16 @@ fn windows_provider_bridge(command: &Commands) -> Option<u32> {
         socket,
         host,
         wait_seconds,
+        stdin,
+        directory,
         command,
     } = command
     else {
         return None;
     };
     let bridge = Bridge {
+        stdin: stdin.clone(),
+        directory: directory.clone(),
         socket: socket.clone(),
         pipe: std::env::var(PIPE_VARIABLE).unwrap_or_default(),
         host: host.clone(),

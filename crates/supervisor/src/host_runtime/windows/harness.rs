@@ -1,0 +1,430 @@
+//! The planner of a provider harness launch (step 8d).
+//!
+//! A launch of the loop runs Claude Code, not a fixture. This planner names
+//! everything about it that the host decides: the boundary, the command
+//! line, the exact environment and the files in the launch's control
+//! directory. It is paired with the runner of its role, as every planner
+//! is ([`super::Planner::role`]).
+//!
+//! **The command.** The harness does not start by itself. The launch runs
+//! the provider bridge ([`super::provider_bridge`]) from the tool
+//! directory, and the bridge runs the harness in the launch's clone with
+//! the prompt file as its standard input. The launch has `registryRead`
+//! and no network capability: the harness reaches its provider only
+//! through the bridge's socket file and the launch's egress pipe.
+//!
+//! **The tool directory.** One directory holds the programs a launch
+//! runs: the harness as [`HARNESS`], the pinned shell as [`SHELL`] and as
+//! [`BASH`], and this program as [`PROGRAM`]. Launches may read it and
+//! nothing in it is secret. Before a launch is prepared the planner hashes
+//! what is there ([`admitted`]): a harness build that is not in the
+//! capability record, a shell that is not the recorded one, or a copy of
+//! this program that is not this program refuses the launch. The build is
+//! named from its hash alone and is never run to ask.
+//!
+//! **The permission mode.** A reviewer runs as on Linux: `dontAsk` with
+//! the role's allow list. An implementer runs with `bypassPermissions`,
+//! because the recorded build, inside a launch, refuses under `dontAsk`
+//! every Bash command that writes a file, whatever the allow list says
+//! (seen 2026-12-11; outside a launch the same settings allow it). The
+//! tools it is offered are still only the role's, and the role's deny
+//! rules were seen to hold in that mode. The launch's boundary, not the
+//! harness's own rules, is what keeps an implementer in its directories.
+//!
+//! **What is not here.** The provider credential is added at the start,
+//! not planned ([`super::Planner::plan`] is repeatable and its result is
+//! kept). The prompt is staged when the attempt is known.
+use super::candidate::CandidateSpec;
+use super::job::Limits;
+use super::launch_shell;
+use super::launcher::{LaunchSpec, Staged};
+use super::process::Command;
+use crate::candidate::capability::{self, Facts, Host, Recorded, Runner};
+use crate::profile::{Harness, Role, review_schema};
+use crate::provider_bridge::check_socket_path;
+use crate::role_settings;
+use crate::run_loop::Launch;
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use serde_json::json;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+/// The harness in the tool directory.
+pub const HARNESS: &str = "claude.exe";
+/// The pinned POSIX shell in the tool directory, as commands run it.
+pub const SHELL: &str = "sh.exe";
+/// The same shell under the name the harness is given as its shell.
+pub const BASH: &str = "bash.exe";
+/// This program in the tool directory: the bridge, the shell prefix and a
+/// reviewer's shim.
+pub const PROGRAM: &str = "agentc-supervisor.exe";
+/// The bridge's socket file in the launch's working directory. Short,
+/// since a socket path has a small limit.
+const SOCKET: &str = "p.sock";
+/// The one capability of a launch ([`super::supervisor_service`]).
+const CHILD_START_CAPABILITY: &str = "registryRead";
+/// Every launch's profile prefix, which the installer's sweep knows.
+const PROFILE_PREFIX: &str = "agentc.standin.";
+
+/// Plans every harness launch of one role.
+///
+/// It has no `Debug`: it holds the host's coordinator credentials, whose
+/// text is never printed.
+pub struct Harnessed {
+    role: Role,
+    tools: PathBuf,
+    launch_root: PathBuf,
+    limits: Limits,
+    held_credentials: Vec<String>,
+    /// The program the tool directory's copy must be: this one, unless a
+    /// test says otherwise.
+    program: Option<PathBuf>,
+}
+
+/// Where one launch's parts are.
+struct Paths {
+    control: PathBuf,
+    work: PathBuf,
+    /// The harness's working directory.
+    clone: PathBuf,
+    /// The `TEMP` Windows gives a process of the launch: below its
+    /// `LOCALAPPDATA`, which is its working directory.
+    temp: PathBuf,
+}
+
+impl Harnessed {
+    /// A planner for `role`'s launches, their programs in `tools` and
+    /// their directories below `launch_root`, each job bounded by `limits`.
+    pub fn new(role: Role, tools: &Path, launch_root: &Path, limits: Limits) -> Self {
+        Self {
+            role,
+            tools: tools.to_owned(),
+            launch_root: launch_root.to_owned(),
+            limits,
+            held_credentials: Vec::new(),
+            program: None,
+        }
+    }
+
+    /// This planner, holding the tool directory's copy of this program to
+    /// `program` and not to the running one. A test's process is not the
+    /// supervisor program; nothing else has a reason to call it.
+    pub fn as_program(mut self, program: &Path) -> Self {
+        self.program = Some(program.to_owned());
+        self
+    }
+
+    /// The program the tool directory's copy must be.
+    fn program(&self) -> Result<PathBuf> {
+        match &self.program {
+            Some(program) => Ok(program.clone()),
+            None => std::env::current_exe().context("find this program"),
+        }
+    }
+
+    /// This planner, naming `tokens` (the host's coordinator credentials)
+    /// for every launch it plans.
+    pub fn holding(mut self, tokens: Vec<String>) -> Self {
+        self.held_credentials = tokens;
+        self
+    }
+
+    /// The launch's directory called `kind`.
+    fn directory(&self, launch: &Launch, kind: &str) -> PathBuf {
+        let name = format!("{}-{kind}", launch.session_id);
+        self.launch_root.join(name)
+    }
+
+    /// The launch's AppContainer profile.
+    fn profile(launch: &Launch) -> String {
+        format!("{PROFILE_PREFIX}{}", launch.session_id.simple())
+    }
+
+    /// Where `launch`'s parts are. An implementer's clone is inside its
+    /// working directory; a reviewer's is its candidate's source, which
+    /// both may read and neither may change.
+    fn paths(&self, launch: &Launch) -> Paths {
+        let work = self.directory(launch, "work");
+        let packages = work.join("Packages").join(Self::profile(launch));
+        let clone = match self.role {
+            Role::Implementer => work.join("clone"),
+            Role::Reviewer => self.directory(launch, "source"),
+        };
+        Paths {
+            control: self.directory(launch, "control"),
+            temp: packages.join("AC").join("Temp"),
+            work,
+            clone,
+        }
+    }
+
+    /// A program in the tool directory, as text.
+    fn tool(&self, name: &str) -> String {
+        text(&self.tools.join(name))
+    }
+
+    /// The boundary of `launch`, or of its candidate when `kind` names
+    /// one: less privileged, `registryRead` alone, in two directories.
+    fn boundary(&self, launch: &Launch, profile: String, kind: &str) -> LaunchSpec {
+        LaunchSpec {
+            profile,
+            less_privileged: true,
+            capabilities: vec![CHILD_START_CAPABILITY.to_owned()],
+            limits: self.limits,
+            control: self.directory(launch, &format!("{kind}control")),
+            work: self.directory(launch, &format!("{kind}work")),
+        }
+    }
+
+    /// The bridge's command line around the harness's.
+    fn argv(&self, launch: &Launch, paths: &Paths) -> Vec<String> {
+        let prompt = paths.control.join(Staged::Prompt.name());
+        let mut line = vec![self.tool(PROGRAM), "windows-provider-bridge".to_owned()];
+        line.extend(["--socket".to_owned(), text(&paths.work.join(SOCKET))]);
+        line.extend(["--stdin".to_owned(), text(&prompt)]);
+        line.extend(["--directory".to_owned(), text(&paths.clone)]);
+        line.extend(["--".to_owned(), self.tool(HARNESS)]);
+        line.extend(flags(self.role, launch, &paths.control));
+        line
+    }
+
+    /// The harness's exact environment. Its home, its application data
+    /// and its `LOCALAPPDATA` are the launch's working directory, the only
+    /// tree it may change. No credential is among them.
+    fn environment(&self, paths: &Paths) -> BTreeMap<String, String> {
+        let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned());
+        let (work, prefix) = (
+            text(&paths.work),
+            paths.control.join(prefix_name(self.role)),
+        );
+        let mut pairs = vec![
+            ("PATH", format!(r"{};{root}\System32", text(&self.tools))),
+            ("SystemRoot", root),
+            ("CLAUDE_CONFIG_DIR", text(&paths.work.join("claude-config"))),
+            ("CLAUDE_CODE_GIT_BASH_PATH", self.tool(BASH)),
+            ("CLAUDE_CODE_SHELL_PREFIX", text(&prefix).replace('\\', "/")),
+            ("DISABLE_AUTOUPDATER", "1".to_owned()),
+            ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1".to_owned()),
+        ];
+        for name in ["LOCALAPPDATA", "USERPROFILE", "HOME", "APPDATA"] {
+            pairs.push((name, work.clone()));
+        }
+        pairs.into_iter().map(|(k, v)| (k.to_owned(), v)).collect()
+    }
+
+    /// An implementer's prefix script: this program's local shell in the
+    /// tool directory, with the launch's temp and clone.
+    fn prefix_script(&self, paths: &Paths) -> String {
+        let (program, shell) = (self.tool(PROGRAM), self.tool(SHELL));
+        launch_shell::script(&program, &shell, &text(&paths.temp), &text(&paths.clone))
+    }
+}
+
+/// `path` as text. Launch paths are made from configured text and
+/// identifiers, so nothing is lost.
+fn text(path: &Path) -> String {
+    path.display().to_string()
+}
+
+/// The file in a launch's control directory that `role`'s harness is given
+/// as its shell prefix: the runner's script into the candidate for a
+/// reviewer, the local shell for an implementer.
+fn prefix_name(role: Role) -> &'static str {
+    match role {
+        Role::Implementer => launch_shell::SCRIPT_NAME,
+        Role::Reviewer => crate::candidate::shim::SCRIPT_NAME,
+    }
+}
+
+/// The harness's permission mode for `role` (see the module's text).
+pub fn permission_mode(role: Role) -> &'static str {
+    match role {
+        Role::Implementer => "bypassPermissions",
+        Role::Reviewer => "dontAsk",
+    }
+}
+
+/// The role's settings on Windows: the generated rules, the role's
+/// permission mode, and Claude's own sandbox off, since it has none here.
+pub fn settings(role: Role) -> String {
+    let mut document = role_settings::settings(role, Path::new(""));
+    document["sandbox"] = json!({"enabled": false});
+    document["permissions"]["defaultMode"] = json!(permission_mode(role));
+    let mut text = serde_json::to_string_pretty(&document).expect("static JSON");
+    text.push('\n');
+    text
+}
+
+/// The harness's flags, as on Linux (`profile::command`): print mode,
+/// safe mode, the generated settings only, nothing can prompt, events as
+/// a stream, and only the role's tools.
+fn flags(role: Role, launch: &Launch, control: &Path) -> Vec<String> {
+    let fixed = "-p --safe-mode --setting-sources user --permission-prompts none \
+                 --strict-mcp-config --output-format stream-json --verbose";
+    let mut flags: Vec<String> = fixed.split_whitespace().map(str::to_owned).collect();
+    let settings = text(&control.join(Staged::RoleSettings.name()));
+    let session = launch.session_id.to_string();
+    let named = [
+        ("--permission-mode", permission_mode(role)),
+        ("--settings", &settings),
+        ("--session-id", &session),
+        ("--model", &launch.vendor.model),
+        ("--effort", &launch.vendor.effort),
+    ];
+    flags.extend(
+        named
+            .iter()
+            .flat_map(|(flag, value)| [flag.to_string(), value.to_string()]),
+    );
+    if role == Role::Reviewer {
+        flags.extend(["--json-schema".to_owned(), review_schema().to_string()]);
+    }
+    flags.push("--tools".to_owned());
+    flags.extend(role_settings::tools(role).into_iter().map(str::to_owned));
+    flags
+}
+
+/// The SHA-256, in hex, of the tool `name` in `tools`.
+fn tool_hash(tools: &Path, name: &str) -> Result<String> {
+    let path = tools.join(name);
+    file_hash(&path)?.ok_or_else(|| anyhow!("the tool directory has no {name}"))
+}
+
+/// The SHA-256, in hex, of the file at `path`, when there is one.
+fn file_hash(path: &Path) -> Result<Option<String>> {
+    let path = path.to_str().context("a tool's path is not text")?;
+    super::installer::files::sha256(path)
+}
+
+/// The recorded harness build in `tools` when a launch of `role` with
+/// `harness` may run from it, or why none may: the capability record's
+/// answer for the build found there ([`capability::decide`]), a recorded
+/// shell under both of its names, and a copy of `program` (this program)
+/// that is that program. A reviewer's candidate runner is checked by its
+/// runner at the launch's start, so it counts as ready here.
+pub fn admitted(
+    tools: &Path,
+    role: Role,
+    harness: Harness,
+    program: &Path,
+) -> Result<Option<&'static Recorded>> {
+    let found = match harness {
+        Harness::Claude => Some(tool_hash(tools, HARNESS)?),
+        Harness::Codex => None,
+    };
+    let build = found.as_deref().map(|sha256| (version_of(sha256), sha256));
+    let role_tools = role_settings::tools(role);
+    let facts = Facts {
+        host: Host::Windows,
+        role,
+        harness,
+        build,
+        tools: &role_tools,
+        runner: Runner::Ready,
+    };
+    capability::decide(&facts).map_err(|why| anyhow!(why))?;
+    same_program(tools, program)?;
+    for shell in [SHELL, BASH] {
+        capability::recorded_shell(&tool_hash(tools, shell)?).map_err(|why| anyhow!(why))?;
+    }
+    Ok(found.as_deref().and_then(capability::recorded_claude))
+}
+
+/// The recorded version of the build with the hash `sha256`, or a word
+/// that is no version.
+fn version_of(sha256: &str) -> &'static str {
+    capability::recorded_claude(sha256).map_or("of an unrecorded build", |build| build.version)
+}
+
+/// Ok when the tool directory's copy of this program is `program`, so
+/// the bridge, the prefix and the shim a launch runs are the ones this
+/// host was built with. An update that left the copy behind refuses every
+/// launch until the copy is replaced.
+fn same_program(tools: &Path, program: &Path) -> Result<()> {
+    let mine = file_hash(program)?.context("this program's file is gone")?;
+    ensure!(
+        tool_hash(tools, PROGRAM)?.eq_ignore_ascii_case(&mine),
+        "the tool directory's {PROGRAM} is not this program (SHA-256 {mine}); copy this \
+         program there"
+    );
+    Ok(())
+}
+
+impl super::Planner for Harnessed {
+    /// The same plan for the same launch. A socket path longer than a
+    /// socket address holds refuses the launch here, before anything is
+    /// made: the launch root must be shorter.
+    fn plan(&self, launch: &Launch) -> Result<(LaunchSpec, Command)> {
+        let paths = self.paths(launch);
+        if let Err(why) = check_socket_path(&text(&paths.work.join(SOCKET))) {
+            bail!(
+                "the launch root {} is too long: {why}",
+                self.launch_root.display()
+            );
+        }
+        let command = Command {
+            argv: self.argv(launch, &paths),
+            directory: paths.work.clone(),
+            environment: self.environment(&paths),
+            output: paths.control.join("output.log"),
+        };
+        Ok((self.boundary(launch, Self::profile(launch), ""), command))
+    }
+
+    /// Every coordinator credential the host holds, whatever the launch.
+    fn coordinator_credentials(&self, _launch: &Launch) -> Result<Vec<String>> {
+        Ok(self.held_credentials.clone())
+    }
+
+    /// The role this planner was made for.
+    fn role(&self) -> super::broker::Role {
+        match self.role {
+            Role::Implementer => super::broker::Role::Implementer,
+            Role::Reviewer => super::broker::Role::Reviewer,
+        }
+    }
+
+    /// A reviewer's candidate: a second boundary with `registryRead`
+    /// alone, the same launch's directories with `candidate-` in their
+    /// names, the pinned shell, this program as the shim, and the tool
+    /// directory and `System32` on its `PATH`.
+    fn candidate(&self, launch: &Launch) -> Result<Option<CandidateSpec>> {
+        if self.role != Role::Reviewer {
+            return Ok(None);
+        }
+        let (paths, profile) = (self.paths(launch), format!("{}c", Self::profile(launch)));
+        let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned());
+        Ok(Some(CandidateSpec {
+            launch: self.boundary(launch, profile, "candidate-"),
+            source: paths.clone,
+            shell: self.tools.join(SHELL),
+            shim: self.tools.join(PROGRAM),
+            reviewer_temp: paths.temp,
+            path: vec![self.tools.clone(), Path::new(&root).join("System32")],
+        }))
+    }
+
+    /// Refuses the launch unless the tool directory holds what a launch
+    /// of this role and the launch's harness may run ([`admitted`]).
+    fn admit(&self, launch: &Launch) -> Result<()> {
+        let harness = launch.vendor.harness;
+        let admitted = admitted(&self.tools, self.role, harness, &self.program()?);
+        admitted
+            .map(|_| ())
+            .context("the launch is refused before it is prepared")
+    }
+
+    /// The role's settings and, for an implementer, its prefix script. A
+    /// reviewer's prefix is written by its runner with its candidate.
+    fn staged(&self, launch: &Launch) -> Result<Vec<(Staged, String)>> {
+        let mut files = vec![(Staged::RoleSettings, settings(self.role))];
+        if self.role == Role::Implementer {
+            let script = self.prefix_script(&self.paths(launch));
+            files.push((Staged::LaunchShell, script));
+        }
+        Ok(files)
+    }
+}
+
+#[cfg(test)]
+mod tests;
