@@ -871,8 +871,6 @@ mod harness {
         runner: Runner,
         /// The launch's id: its session.
         id: String,
-        /// The reviewer's package.
-        package: String,
         /// The planner's command, to be started as it is or changed first.
         command: Command,
         /// The launch's egress pipe, as a path.
@@ -925,7 +923,7 @@ mod harness {
         let admitted = Launch {
             id: id.clone(),
             spec,
-            package: package.clone(),
+            package,
         };
         let pipe = pipe_path(&admit(&served, &admitted).pipe).unwrap();
         let _serving = (fake, served);
@@ -934,7 +932,6 @@ mod harness {
             trees,
             runner,
             id,
-            package,
             command,
             pipe,
             counts,
