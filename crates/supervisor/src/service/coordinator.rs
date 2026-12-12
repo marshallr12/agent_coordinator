@@ -30,6 +30,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 mod access;
+pub mod candidates;
 pub mod launch_calls;
 pub use access::{Access, ProcessCli, ServiceApi};
 
