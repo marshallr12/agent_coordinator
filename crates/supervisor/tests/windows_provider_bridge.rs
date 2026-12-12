@@ -155,9 +155,10 @@ fn git_in_a_launch() -> String {
     // Git reads the attributes of every directory above its repository,
     // from the drive's root down, and fails at the first it may not read.
     // A launch may read none below `C:\Users` or `C:\ProgramData`, so the
-    // launch is made below a directory of the drive's root, on which its
-    // package is granted that one right.
-    let grant = format!("*{}:(RA)", launch.package);
+    // launch is made below a directory of the drive's root, on which every
+    // less-privileged package is granted that one right, as an installer
+    // can grant it before any launch exists.
+    let grant = "*S-1-15-2-2:(RA)".to_owned();
     let mut icacls = std::process::Command::new("icacls");
     let granted = icacls
         .arg(dir.path())
