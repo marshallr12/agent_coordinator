@@ -67,6 +67,25 @@ pub struct Part {
 /// `offset` with `limit`, of a regular, single-link file whose real path
 /// is inside the real `root`.
 pub fn validated_read(root: &Path, relative: &Path, offset: u64, limit: usize) -> Result<Part> {
+    read_part(&mut validated(root, relative)?, offset, limit)
+}
+
+/// Reads `relative` below `root` by handle, under the checks of
+/// [`validated_read`], as [`read_some`] does: at most `limit` bytes from
+/// `offset`, with no refusal for what follows them. For a file that is
+/// followed as it grows, which a caller reads on from where it stopped.
+pub fn validated_read_some(
+    root: &Path,
+    relative: &Path,
+    offset: u64,
+    limit: usize,
+) -> Result<Part> {
+    read_some(&mut validated(root, relative)?, offset, limit)
+}
+
+/// `relative` below `root`, opened by handle for reading: a regular,
+/// single-link file whose real path is inside the real `root`.
+fn validated(root: &Path, relative: &Path) -> Result<File> {
     let file = open_unresolved(&root.join(relative))?;
     refuse_links(&file, false)?;
     let directory = open_unresolved(root)?;
@@ -75,7 +94,7 @@ pub fn validated_read(root: &Path, relative: &Path, offset: u64, limit: usize) -
     if !final_path(&file)?.starts_with(&prefix) {
         return refuse("outside the launch root");
     }
-    read_part(&mut as_file(&file)?, offset, limit)
+    as_file(&file)
 }
 
 /// The validated `handle` as a [`File`]: a duplicate of it, so every read
@@ -108,6 +127,17 @@ pub fn read_part(source: &mut (impl Read + Seek), offset: u64, limit: usize) -> 
     if bytes.len() > limit {
         return refuse("larger than the read limit");
     }
+    Ok(Part { bytes, size })
+}
+
+/// Reads at most `limit` bytes of `source` from [`start`] of `offset`, and
+/// says how long the file is, so a caller knows whether more follows.
+pub fn read_some(source: &mut (impl Read + Seek), offset: u64, limit: usize) -> Result<Part> {
+    ensure!(limit < u32::MAX as usize, "the read limit is too large");
+    let size = source.seek(SeekFrom::End(0))?;
+    let mut bytes = Vec::new();
+    source.seek(SeekFrom::Start(start(size, offset)))?;
+    source.take(limit as u64).read_to_end(&mut bytes)?;
     Ok(Part { bytes, size })
 }
 

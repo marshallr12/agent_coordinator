@@ -30,9 +30,12 @@ use crate::run_loop::{Driver, Launch};
 use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
+use uuid::Uuid;
 
 /// Why a Windows supervisor without a stand-in claims nothing.
 pub const NO_HARNESS: &str = "no provider harness is supported on Windows; \
@@ -370,9 +373,9 @@ pub struct LoopDriver<H: HostRuntime, W: Work, P: Pace> {
     /// The admission refusal last recorded, so the ledger gets one line
     /// when the reason changes and not one per poll.
     refused: Option<String>,
-    /// The length of the running launch's output when it last grew, and
-    /// when that was seen; one launch runs at a time.
-    written: std::cell::Cell<(u64, i64)>,
+    /// The length of each held launch's output when it was last seen to
+    /// change, and when that was; forgotten with the launch.
+    written: RefCell<BTreeMap<Uuid, (u64, i64)>>,
 }
 
 impl<H: HostRuntime, W: Work, P: Pace> LoopDriver<H, W, P> {
@@ -389,7 +392,7 @@ impl<H: HostRuntime, W: Work, P: Pace> LoopDriver<H, W, P> {
             caps: Caps::default(),
             quiet_hours: QuietHours::default(),
             refused: None,
-            written: std::cell::Cell::new((0, 0)),
+            written: RefCell::default(),
         }
     }
 
@@ -456,6 +459,7 @@ impl<H: HostRuntime, W: Work, P: Pace> LoopDriver<H, W, P> {
     /// called for it.
     fn forget(&self, launch: &Launch) {
         let id = launch.session_id.to_string();
+        self.written.borrow_mut().remove(&launch.session_id);
         if let Some(authority) = &self.authority {
             authority.forget(&id);
         }
@@ -529,12 +533,12 @@ impl<H: HostRuntime, W: Work, P: Pace> Driver for LoopDriver<H, W, P> {
         let Some(size) = self.host.output_size(launch) else {
             return Some(now);
         };
-        let (seen, at) = self.written.get();
-        if size != seen || at == 0 {
-            self.written.set((size, now));
-            return Some(now);
+        let mut written = self.written.borrow_mut();
+        let seen = written.entry(launch.session_id).or_insert((size, now));
+        if seen.0 != size {
+            *seen = (size, now);
         }
-        Some(at)
+        Some(seen.1)
     }
 
     /// Renews, holding the attempt as the renewal describes it.
@@ -646,6 +650,9 @@ mod tests {
         cleaned: u32,
         /// The resource bounds every launch is said to have run into.
         exceeded: Vec<String>,
+        /// How long each launch's output is said to be; a launch that is
+        /// not named has none the host reads.
+        outputs: Rc<RefCell<BTreeMap<Uuid, u64>>>,
     }
 
     impl Scripted {
@@ -656,6 +663,7 @@ mod tests {
                 recovery: Recovery::Ended,
                 cleaned: 0,
                 exceeded: Vec::new(),
+                outputs: Rc::default(),
             }
         }
     }
@@ -701,6 +709,10 @@ mod tests {
         fn cleanup(&mut self, _launch: &Launch) -> Result<Removed> {
             self.cleaned += 1;
             Ok(Removed::Launch)
+        }
+
+        fn output_size(&self, launch: &Launch) -> Option<u64> {
+            self.outputs.borrow().get(&launch.session_id).copied()
         }
     }
 
@@ -1287,6 +1299,46 @@ mod tests {
         let released = events(dir.path(), "release");
         let summary = released[0]["summary"].as_str().unwrap();
         assert!(summary.contains("the budget is spent"), "{summary}");
+    }
+
+    #[test]
+    fn each_launch_is_idle_since_its_own_output_last_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, now) = (Scripted::new(Behaviour::Runs), Rc::new(Cell::new(1_000)));
+        let (outputs, signal) = (host.outputs.clone(), Arc::new(Signal::default()));
+        let pace = Virtual {
+            now: now.clone(),
+            stop_after: None,
+            waits: 0,
+            signal: signal.clone(),
+            stopping_waits: Rc::default(),
+        };
+        let work = StandIn::new(&dir.path().join("queue"), ledger(dir.path()));
+        let driver = LoopDriver::new(host, work, pace, signal);
+        let plan = |task: &str| {
+            let suggestion = crate::run_loop::Suggestion {
+                task: task.into(),
+                revision: 1,
+                title: String::new(),
+            };
+            Launch::plan(&Config::default(), "p", suggestion)
+        };
+        let (quiet, busy, fixture) = (plan("a"), plan("b"), plan("c"));
+        outputs.borrow_mut().insert(quiet.session_id, 10);
+        outputs.borrow_mut().insert(busy.session_id, 10);
+        assert_eq!(driver.last_event_ms(&quiet), Some(1_000), "first seen");
+        assert_eq!(driver.last_event_ms(&busy), Some(1_000));
+        now.set(5_000);
+        outputs.borrow_mut().insert(busy.session_id, 11);
+        assert_eq!(driver.last_event_ms(&busy), Some(5_000), "it wrote");
+        assert_eq!(driver.last_event_ms(&quiet), Some(1_000), "it did not");
+        assert_eq!(
+            driver.last_event_ms(&fixture),
+            Some(5_000),
+            "no output is read"
+        );
+        driver.forget(&quiet);
+        assert_eq!(driver.last_event_ms(&quiet), Some(5_000), "seen anew");
     }
 
     #[test]

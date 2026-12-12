@@ -26,6 +26,7 @@
 use super::Planner;
 use super::broker::{Role, checked_digests, credential_digest};
 use super::candidate::CandidateSpec;
+use super::followed::Followed;
 use super::launcher::Staged;
 use super::pipe_client::Client;
 use super::process::Command;
@@ -39,7 +40,6 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
 use std::time::Instant;
 use uuid::Uuid;
 
@@ -117,6 +117,9 @@ pub struct RemoteHost<P: Planner, L: Link> {
     /// The processor time each launch had used, by the runner's last
     /// answer that said; forgotten with the launch's cleanup.
     cpu_ms: BTreeMap<Uuid, u64>,
+    /// What has been read of each harness launch's output; a cell for the
+    /// same reason as `link`, and forgotten with the launch's cleanup.
+    outputs: RefCell<BTreeMap<Uuid, Followed>>,
 }
 
 impl<P: Planner, L: Link> RemoteHost<P, L> {
@@ -130,6 +133,7 @@ impl<P: Planner, L: Link> RemoteHost<P, L> {
             quiet: RefCell::new(Quiet::default()),
             exceeded: BTreeMap::new(),
             cpu_ms: BTreeMap::new(),
+            outputs: RefCell::default(),
         }
     }
 
@@ -183,18 +187,26 @@ impl<P: Planner, L: Link> RemoteHost<P, L> {
         Ok(())
     }
 
-    /// Asks the runner for `limit` bytes of a harness launch's output file
-    /// from `offset`; `None` for a launch that runs no harness, or when
-    /// the runner cannot be asked or refuses.
-    fn read_output(&self, launch: &Launch, offset: u64, limit: usize) -> Option<Value> {
+    /// Reads what a harness launch's output has gained since it was last
+    /// read, and says how long the file was when the runner last
+    /// answered: its last known length when the runner cannot be asked or
+    /// refuses now. `None` for a launch that runs no harness.
+    fn follow(&self, launch: &Launch) -> Option<u64> {
         if !self.planner.harness() {
             return None;
         }
         let (_, command) = self.planner.plan(launch).ok()?;
-        let (root, name) = (command.output.parent()?, command.output.file_name()?);
-        let request = json!({"op": "read", "root": root, "relative": Path::new(name),
-            "offset": offset, "limit": limit});
-        self.call(request).ok()
+        let mut outputs = self.outputs.borrow_mut();
+        let followed = outputs.entry(launch.session_id).or_default();
+        while let Some(request) = followed.request(&command.output) {
+            let more = self
+                .call(request)
+                .is_ok_and(|answer| followed.take(&answer));
+            if !more {
+                break;
+            }
+        }
+        Some(followed.size())
     }
 
     /// The request `op` about `launch`.
@@ -273,10 +285,6 @@ impl<P: Planner, L: Link> RemoteHost<P, L> {
     }
 }
 
-/// The most of a harness launch's output that is read at once: its end,
-/// which holds the result a driver looks for.
-const OUTPUT_LIMIT: usize = 4 * 1024 * 1024;
-
 impl<P: Planner, L: Link> HostRuntime for RemoteHost<P, L> {
     /// Has the runner create the launch's profile, directories and desktop,
     /// and says which package, job owner and executable identify it. The
@@ -336,18 +344,20 @@ impl<P: Planner, L: Link> HostRuntime for RemoteHost<P, L> {
         self.call(request).map(|_| ())
     }
 
-    /// The length of a harness launch's output file, asked of its runner.
+    /// The length of a harness launch's output file, as its runner last
+    /// said; reading it also takes in what the file has gained.
     fn output_size(&self, launch: &Launch) -> Option<u64> {
-        self.read_output(launch, 0, 0)?["size"].as_u64()
+        self.follow(launch)
     }
 
-    /// A harness launch's output: the last [`OUTPUT_LIMIT`] bytes of it
-    /// at most, read by its runner.
+    /// A harness launch's output from its first byte, as far as its runner
+    /// has let it be read and up to what is kept ([`Followed`]).
     fn output(&self, launch: &Launch) -> Option<Vec<u8>> {
-        let size = self.output_size(launch)?;
-        let limit = OUTPUT_LIMIT as u64;
-        let answer = self.read_output(launch, size.saturating_sub(limit), OUTPUT_LIMIT)?;
-        hex::decode(answer["hex"].as_str()?).ok()
+        self.follow(launch)?;
+        let outputs = self.outputs.borrow();
+        outputs
+            .get(&launch.session_id)
+            .map(|read| read.bytes().to_vec())
     }
 
     /// Asks the runner to start the planned command, once. The command is
@@ -465,6 +475,7 @@ impl<P: Planner, L: Link> HostRuntime for RemoteHost<P, L> {
         self.planned.remove(&launch.session_id);
         self.exceeded.remove(&launch.session_id);
         self.cpu_ms.remove(&launch.session_id);
+        self.outputs.borrow_mut().remove(&launch.session_id);
         let op = match self.standing(&id)? {
             Standing::Absent => return Ok(Removed::Nothing),
             Standing::Held { .. } => "cleanup",
@@ -549,8 +560,11 @@ mod tests {
                 "terminate" => json!({"ok": true, "quiescent": true}),
                 "recover" => json!({"ok": true, "launches": script.journal,
                                     "unreadable": script.unreadable}),
-                // A file of 11 bytes, whatever part is asked for.
-                "read" => json!({"ok": true, "size": 11, "hex": hex::encode("{\"a\":1}\nxyz")}),
+                // What follows the offset in a file of 11 bytes.
+                "read" => {
+                    let from = request["offset"].as_u64().unwrap_or(0) as usize;
+                    json!({"ok": true, "size": 11, "hex": hex::encode(&b"{\"a\":1}\nxyz"[from..])})
+                }
                 _ => json!({"ok": true}),
             })
         }
@@ -751,31 +765,42 @@ mod tests {
     }
 
     #[test]
-    fn a_harness_launchs_prompt_is_staged_and_its_output_read_by_its_runner() {
+    fn a_harness_launchs_prompt_is_staged_and_its_output_followed_by_its_runner() {
         let (fake, launch) = (Fake::default(), launch());
         let mut host = RemoteHost::new(Credentialed, fake.clone());
         host.stage_prompt(&launch, "do the task\n").unwrap();
         assert_eq!(host.output_size(&launch), Some(11));
         assert_eq!(host.output(&launch).unwrap(), b"{\"a\":1}\nxyz");
         let asked = fake.0.borrow().asked.clone();
-        assert_eq!(asked[0]["op"], "stage");
+        let staged = (&asked[0]["op"], &asked[0]["file"], &asked[0]["text"]);
         assert_eq!(
-            (&asked[0]["file"], &asked[0]["text"]),
-            (&json!("prompt"), &json!("do the task\n"))
+            staged,
+            (&json!("stage"), &json!("prompt"), &json!("do the task\n"))
         );
         let (_, command) = Fixed.plan(&launch).unwrap();
         let name = command.output.file_name().unwrap().to_str().unwrap();
-        assert_eq!(asked[1]["relative"], name);
         assert_eq!(
-            (&asked[1]["offset"], &asked[1]["limit"]),
-            (&json!(0), &json!(0))
+            (&asked[1]["relative"], &asked[1]["offset"]),
+            (&json!(name), &json!(0))
         );
-        assert_eq!(asked[3]["limit"], OUTPUT_LIMIT);
+        assert_eq!(asked[2]["offset"], 11, "the next read goes on from there");
         for request in &asked {
-            let read: super::super::runner::Request =
-                serde_json::from_value(request.clone()).unwrap();
-            assert!(!format!("{read:?}").is_empty());
+            let read: Result<super::super::runner::Request, _> =
+                serde_json::from_value(request.clone());
+            assert!(read.is_ok(), "the runner does not read {request}");
         }
+    }
+
+    #[test]
+    fn an_output_that_cannot_be_read_now_keeps_its_last_length_and_goes_with_the_cleanup() {
+        let (fake, launch) = (Fake::default(), launch());
+        let mut host = RemoteHost::new(Credentialed, fake.clone());
+        assert_eq!(host.output_size(&launch), Some(11));
+        fake.0.borrow_mut().broken = vec!["read"];
+        assert_eq!(host.output_size(&launch), Some(11), "the length last seen");
+        assert_eq!(host.output(&launch).unwrap().len(), 11);
+        host.cleanup(&launch).unwrap();
+        assert_eq!(host.output_size(&launch), Some(0), "nothing is held of it");
     }
 
     #[test]
@@ -1077,6 +1102,60 @@ mod tests {
         // Unknown to the runner: ended, gone, nothing to remove.
         let expected = (Recovery::Ended, Observation::Gone, Some(Removed::Nothing));
         assert_eq!(asker.join().unwrap(), expected);
+    }
+
+    /// A harness planner whose launch writes its output to a given file.
+    struct Logged(std::path::PathBuf);
+
+    impl Planner for Logged {
+        fn plan(&self, launch: &Launch) -> Result<(LaunchSpec, Command)> {
+            let (spec, mut command) = Fixed.plan(launch)?;
+            command.output = self.0.clone();
+            Ok((spec, command))
+        }
+
+        fn harness(&self) -> bool {
+            true
+        }
+    }
+
+    // The real link, pipe, runner and reader: a file longer than one read,
+    // which its writer still holds open and then adds to.
+    #[test]
+    fn a_real_runner_lets_the_runtime_follow_an_output_its_writer_still_holds() {
+        use super::super::followed::CHUNK;
+        use std::io::Write;
+        let me = super::super::token::current_user_sid().unwrap();
+        let name = format!("agentc-test-follow-{}", Uuid::new_v4().simple());
+        let mut pipe = Pipe::create(&name, &me, &me, None).unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let mut runner = Runner::new(state.path()).unwrap();
+        let log = state.path().join("output.log");
+        let mut writer = std::fs::File::create(&log).unwrap();
+        let line = b"{\"type\":\"assistant\"}\n".repeat(CHUNK / 16);
+        writer.write_all(&line).unwrap();
+        let (length, written) = (line.len(), line.clone());
+        let asker = std::thread::spawn(move || {
+            let launch = launch();
+            let host = RemoteHost::new(Logged(log), PipeLink::new(&name, &me));
+            let first = host.output(&launch).unwrap();
+            writer.write_all(b"{\"type\":\"result\"}\n").unwrap();
+            (
+                first,
+                host.output_size(&launch),
+                host.output(&launch).unwrap(),
+            )
+        });
+        serve_one(&mut pipe, &mut runner);
+        let (first, size, all) = asker.join().unwrap();
+        assert!(length > CHUNK, "the file takes more than one read");
+        assert!(
+            first == written,
+            "{} of {length} bytes were read",
+            first.len()
+        );
+        assert_eq!(size, Some(length as u64 + 18));
+        assert!(all.starts_with(&written) && all.ends_with(b"{\"type\":\"result\"}\n"));
     }
 
     #[test]

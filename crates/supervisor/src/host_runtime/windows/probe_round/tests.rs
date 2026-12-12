@@ -180,6 +180,7 @@ impl Runner {
             relative,
             offset,
             limit,
+            ..
         }) = parsed
         else {
             return json!({"ok": false, "error": "the request is not one the runner knows"});

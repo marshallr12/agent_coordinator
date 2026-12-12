@@ -17,7 +17,7 @@ use super::launch_coordinator_pipe::{self as coordinator_pipe, Caller, Route};
 use super::launcher::{LaunchSpec, Launcher, Prepared, Seen, Staged, job_owner};
 use super::process::Command;
 use super::provider_credential::Store;
-use super::reader::{Part, PathRefused, validated_read};
+use super::reader::{Part, PathRefused, validated_read, validated_read_some};
 use super::recovery;
 use super::text::wide;
 use super::wfp::guard::{Guard, PolicyNotInPlace};
@@ -191,6 +191,10 @@ pub enum Request {
         #[serde(default)]
         offset: u64,
         limit: usize,
+        /// Read at most `limit` bytes and refuse nothing for what follows
+        /// them: for a file its reader follows as it grows.
+        #[serde(default)]
+        partial: bool,
     },
     /// Whether the launch's candidate runner can run commands now: the
     /// readiness check of the capability record.
@@ -485,9 +489,14 @@ impl Runner {
                 relative,
                 offset,
                 limit,
+                partial,
             } => {
-                let part = validated_read(&root, &relative, offset, limit)?;
-                Ok(read_answer(&part))
+                let read = if partial {
+                    validated_read_some
+                } else {
+                    validated_read
+                };
+                Ok(read_answer(&read(&root, &relative, offset, limit)?))
             }
             Request::CandidateReady { launch } => Ok(ready_answer(&self.readiness(&launch))),
             Request::Recover => self.recover(),

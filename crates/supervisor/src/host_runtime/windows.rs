@@ -53,6 +53,7 @@ pub mod crt_streams;
 pub mod desktop;
 pub mod egress_admission;
 pub mod egress_broker;
+pub mod followed;
 pub mod harness;
 pub mod inspection;
 pub mod installer;
