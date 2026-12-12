@@ -23,6 +23,7 @@ pub mod caps;
 pub mod control;
 pub mod coordinator;
 pub mod drain;
+pub mod harness_settings;
 pub mod lifecycle;
 pub mod pipe_policy;
 pub mod probe;

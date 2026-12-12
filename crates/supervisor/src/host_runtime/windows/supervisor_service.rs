@@ -25,7 +25,9 @@
 //! service claims nothing, because no provider harness is supported on
 //! Windows; it still writes its heartbeat, and it never opens the runner's
 //! pipe.
+use super::Planner;
 use super::authority_pipe::AuthorityServer;
+use super::harness_launches::{self, Submissions};
 use super::job::Limits;
 use super::launch_calls_pipe::LaunchCallsServer;
 use super::launcher::LaunchSpec;
@@ -105,7 +107,9 @@ fn probe(settings: &SupervisorSettings) -> Result<()> {
 }
 
 /// The loop's configuration: this service's state directory and, while
-/// launches run a fixture, holds fitted to a launch that never submits.
+/// launches run a fixture, holds fitted to a launch that never submits. A
+/// coordinator's harness launches submit, so they keep the configured
+/// holds.
 /// The stand-in's queue offers each item once, so it needs no hold. A
 /// coordinator offers a released task again, so each task is held after
 /// one launch the loop released, however it ended short of a drain (`next`
@@ -120,7 +124,7 @@ fn loop_config(config: &Config, settings: &SupervisorSettings) -> Config {
     let run = &mut config.run;
     if settings.stand_in.enabled {
         (run.empty_exit_limit, run.empty_exit_total_limit) = (0, 0);
-    } else if settings.coordinator.enabled {
+    } else if settings.coordinator.enabled && !settings.harness.enabled {
         (run.empty_exit_limit, run.empty_exit_total_limit) = (1, 0);
         run.hold_every_release = true;
     }
@@ -145,32 +149,76 @@ fn with_stand_in(
 }
 
 /// Runs the loop with work from the coordinator project and launches at
-/// the runner. The authority pipe reads each attempt from the coordinator,
-/// and the launch-calls pipe answers each launch's own coordinator calls
-/// while the loop runs.
+/// the runner: the provider harness in a clone when
+/// `[windows_supervisor.harness]` is enabled, the fixture command
+/// otherwise.
 fn with_coordinator(
     config: &Config,
     settings: &SupervisorSettings,
     host: &Host,
     pace: ServicePace<'_>,
 ) -> Result<()> {
-    let coordinator = &settings.coordinator;
-    let access = Access::open(coordinator)?;
+    let access = Access::open(&settings.coordinator)?;
     let api = Arc::new(access.api()?);
-    let ledger = Ledger::at(&coordinator.ledger);
-    let link = PipeLink::new(&settings.runner_pipe, &settings.runner_sid);
-    let fixture = Fixture::coordinator(coordinator).holding(access.known_credentials());
-    let fixture = fixture.bounded(&settings.caps);
-    let recorded = Recorded::new(RemoteHost::new(fixture, link), ledger.clone());
-    let (project, cli) = (&coordinator.project_id, access.cli(coordinator));
-    let work = CoordinatorWork::new(project, api.clone(), cli, ledger);
-    let live = Arc::new(Live::default());
-    let judge = judge(&access, coordinator, api.clone(), live.clone())?;
-    let _calls = Serving::launch_calls(settings, Arc::new(judge))?;
-    let driver = LoopDriver::new(recorded, work, pace, host.shared_signal()).with_live(live);
-    let driver = driver.with_limits(settings);
-    let reader = Box::new(Reader::new(project, api));
-    run_with_authority(driver, settings, reader, config)
+    let held = access.known_credentials();
+    let run = Coordinated {
+        config,
+        settings,
+        host,
+        access,
+        api,
+    };
+    if !settings.harness.enabled {
+        let fixture = Fixture::coordinator(&settings.coordinator).holding(held);
+        return run.launching(fixture.bounded(&settings.caps), None, pace);
+    }
+    let remote = &config.windows_publication.remote;
+    let branch = harness_launches::target_branch(&*run.api, &settings.coordinator, remote)?;
+    let planner = harness_launches::planner(settings, &branch).holding(held);
+    let candidates = harness_launches::candidates(settings, remote);
+    run.launching(planner, Some(candidates), pace)
+}
+
+/// What a loop over a coordinator's work is made of, whatever its
+/// launches run.
+struct Coordinated<'a> {
+    config: &'a Config,
+    settings: &'a SupervisorSettings,
+    host: &'a Host,
+    access: Access,
+    api: Arc<ServiceApi>,
+}
+
+impl Coordinated<'_> {
+    /// Runs the loop with launches planned by `planner`. The authority
+    /// pipe reads each attempt from the coordinator, and the launch-calls
+    /// pipe answers each launch's own coordinator calls while the loop
+    /// runs; with `candidates`, it records submissions and the launches'
+    /// sessions are connected from the workstation they name.
+    fn launching<P: Planner>(
+        self,
+        planner: P,
+        candidates: Option<Submissions>,
+        pace: ServicePace<'_>,
+    ) -> Result<()> {
+        let (settings, coordinator) = (self.settings, &self.settings.coordinator);
+        let ledger = Ledger::at(&coordinator.ledger);
+        let link = PipeLink::new(&settings.runner_pipe, &settings.runner_sid);
+        let recorded = Recorded::new(RemoteHost::new(planner, link), ledger.clone());
+        let (project, cli) = (&coordinator.project_id, self.access.cli(coordinator));
+        let mut work = CoordinatorWork::new(project, self.api.clone(), cli, ledger);
+        let live = Arc::new(Live::default());
+        let mut judge = judge(&self.access, coordinator, self.api.clone(), live.clone())?;
+        if let Some((reader, workstation)) = candidates {
+            work = work.connecting_from(&workstation);
+            judge = judge.with_candidates(reader, &workstation);
+        }
+        let _calls = Serving::launch_calls(settings, Arc::new(judge))?;
+        let signal = self.host.shared_signal();
+        let driver = LoopDriver::new(recorded, work, pace, signal).with_live(live);
+        let reader = Box::new(Reader::new(project, self.api));
+        run_with_authority(driver.with_limits(settings), settings, reader, self.config)
+    }
 }
 
 /// The judge of the launches `live` holds, calling the coordinator with
@@ -302,7 +350,7 @@ pub struct Fixture {
 
 /// The bounds `caps` sets for one launch's job. A launch of the loop that
 /// runs into its process or a memory bound is stopped.
-fn limits_of(caps: &Caps) -> Limits {
+pub(super) fn limits_of(caps: &Caps) -> Limits {
     Limits {
         processes: caps.processes,
         process_memory_mb: caps.process_memory_mb,

@@ -696,12 +696,15 @@ fn run(cli: Cli) -> Result<ExitCode> {
         #[cfg(windows)]
         Commands::WindowsService { role } => {
             use agentc_supervisor::host_runtime::windows::{
-                broker_service, runner_service, supervisor_service,
+                broker_service, harness_launches, runner_service, supervisor_service,
             };
             match role {
-                ServiceRole::Runner => runner_service::run(config.windows_service.clone())?,
+                ServiceRole::Runner => {
+                    let clones = harness_launches::clone_settings(&config);
+                    runner_service::run(config.windows_service.clone(), clones)?
+                }
                 ServiceRole::RunnerReviewer => {
-                    runner_service::run(config.windows_reviewer_service.clone())?
+                    runner_service::run(config.windows_reviewer_service.clone(), None)?
                 }
                 ServiceRole::Supervisor => supervisor_service::run(config)?,
                 ServiceRole::Egress => broker_service::run_egress(config)?,

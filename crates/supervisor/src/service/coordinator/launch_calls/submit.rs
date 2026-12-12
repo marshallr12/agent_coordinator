@@ -18,15 +18,14 @@
 //! the way, is found by the attempt's state: once that is `submitted`,
 //! every later try is answered as recorded ([`Submitter::recorded`]).
 //!
-//! The project is looked for in the first page of the service's list of
-//! projects, which is all the CLI's `request` can read; the task and
-//! policy revisions sent are the current ones, as a Linux launch sends
-//! them, and the service refuses them when they are no longer the ones
-//! the claim pinned.
+//! The project, its workflow policy and the task are read with the
+//! role's credential. The task and policy revisions sent are the current
+//! ones, as a Linux launch sends them, and the service refuses them when
+//! they are no longer the ones the claim pinned.
 use super::super::{CliOutput, LOST_EXIT};
 use super::{Answer, LiveLaunch, Refusal, RoleAccess, data_of, refused_by_service};
 use crate::run_loop::renewal;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use serde_json::{Map, Value, json};
 
 /// Where the publication broker writes candidates: `<this>/<task>/<launch>`.
@@ -148,14 +147,6 @@ impl Submitter<'_> {
         }
     }
 
-    /// The `data` the service answers a read of `path` with.
-    fn get(&self, path: &str) -> Result<Value> {
-        let output = self.request("get", path, b"")?;
-        ensure!(output.succeeded(), "the read of {path} was refused");
-        let mut body: Value = serde_json::from_slice(&output.stdout)?;
-        Ok(body.get_mut("data").map(Value::take).unwrap_or(body))
-    }
-
     /// Posts `body` to `what` of the launch's attempt.
     fn post(&self, what: &str, body: &Value) -> Result<CliOutput> {
         let (project, attempt) = (self.project, &self.live.lease.attempt);
@@ -165,12 +156,12 @@ impl Submitter<'_> {
 
     /// Reads the project, its workflow policy and the task.
     fn facts(&self) -> Result<Facts> {
-        let project = project_in(&self.get("/api/v1/projects")?, self.project)?;
-        let path = format!("/api/v1/projects/{}/workflow-policy", self.project);
-        let (policy, task) = (
-            self.get(&path)?,
-            self.access.api.task(self.project, &self.live.task)?,
+        let api = &self.access.api;
+        let (project, policy) = (
+            api.project(self.project)?,
+            api.workflow_policy(self.project)?,
         );
+        let task = api.task(self.project, &self.live.task)?;
         Ok(Facts {
             repository: text(&project, "repository_url")?,
             remote: text(&policy, "canonical_repository_key")?,
@@ -218,16 +209,6 @@ fn body(
     });
     evidence.extend(own.as_object().cloned().unwrap_or_default());
     Value::Object(evidence)
-}
-
-/// The project `id` in the service's list of projects.
-fn project_in(listed: &Value, id: &str) -> Result<Value> {
-    let items = listed.get("items").unwrap_or(listed).as_array();
-    let found = items
-        .into_iter()
-        .flatten()
-        .find(|project| project["id"] == id);
-    found.cloned().context("the service lists no such project")
 }
 
 /// The text `field` of `value`, which must not be empty.

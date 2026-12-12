@@ -19,6 +19,7 @@ use super::authority::{ACTIVE, Authority, Held};
 use super::caps::{Caps, QuietHours};
 use super::coordinator::CoordinatorSettings;
 use super::coordinator::launch_calls::{self, Callers, Live, LiveLaunch};
+use super::harness_settings::HarnessSettings;
 use super::lifecycle::Signal;
 use super::pipe_policy::{checked_sid, pipe_path};
 use super::probe::ProbeSettings;
@@ -82,6 +83,9 @@ pub struct SupervisorSettings {
     /// Work from a coordinator project; off by default. Never on together
     /// with the stand-in.
     pub coordinator: CoordinatorSettings,
+    /// Whether a coordinator's launches run the provider harness, and
+    /// where its parts are; off by default. Only with a coordinator.
+    pub harness: HarnessSettings,
     /// The role probe of step 8b, run once instead of taking work; off by
     /// default. Never on together with the stand-in or a coordinator.
     pub probe: ProbeSettings,
@@ -107,6 +111,7 @@ impl Default for SupervisorSettings {
             launch_calls_pipe: launch_calls::DEFAULT_PIPE.into(),
             stand_in: StandInSettings::default(),
             coordinator: CoordinatorSettings::default(),
+            harness: HarnessSettings::default(),
             probe: ProbeSettings::default(),
             caps: Caps::default(),
             quiet_hours: QuietHours::default(),
@@ -182,9 +187,14 @@ impl SupervisorSettings {
             "windows_supervisor.stand_in and windows_supervisor.coordinator are both enabled; \
              a supervisor takes its work from one of them"
         );
+        ensure!(
+            !self.harness.enabled || self.coordinator.enabled,
+            "windows_supervisor.harness is enabled without windows_supervisor.coordinator;              only a coordinator's launches run the harness"
+        );
         self.validate_probe()?;
         self.stand_in.validate()?;
-        self.coordinator.validate()
+        self.harness.validate()?;
+        self.coordinator.validate(self.harness.enabled)
     }
 
     /// Refuses a probe that would share the service with another source of

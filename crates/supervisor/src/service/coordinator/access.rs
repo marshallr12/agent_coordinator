@@ -187,6 +187,29 @@ impl Api for ServiceApi {
         let call = crate::shadow::get_data(&self.client, &path, &[]);
         self.runtime.block_on(call)
     }
+
+    /// Looks through the pages of the service's projects for `project`.
+    fn project(&self, project: &str) -> Result<Value> {
+        let mut query = vec![("limit", "200".to_owned())];
+        loop {
+            let call = crate::shadow::get_data(&self.client, "/api/v1/projects", &query);
+            let page = self.runtime.block_on(call)?;
+            let listed = page["items"].as_array().into_iter().flatten();
+            if let Some(found) = listed.into_iter().find(|item| item["id"] == project) {
+                return Ok(found.clone());
+            }
+            let next = page["next_cursor"]
+                .as_str()
+                .context("the service lists no such project")?;
+            query = vec![("limit", "200".to_owned()), ("cursor", next.to_owned())];
+        }
+    }
+
+    fn workflow_policy(&self, project: &str) -> Result<Value> {
+        let path = format!("/api/v1/projects/{project}/workflow-policy");
+        let call = crate::shadow::get_data(&self.client, &path, &[]);
+        self.runtime.block_on(call)
+    }
 }
 
 /// The pinned coordinator CLI, run as a child of the supervisor. A clone

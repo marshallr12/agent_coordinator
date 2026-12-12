@@ -87,8 +87,9 @@ impl Default for CoordinatorSettings {
 
 impl CoordinatorSettings {
     /// Refuses an enabled coordinator with no project, an origin that is
-    /// not HTTPS, or nothing to run.
-    pub fn validate(&self) -> Result<()> {
+    /// not HTTPS, or nothing to run: no fixture command while its
+    /// launches do not run the `harness`.
+    pub fn validate(&self, harness: bool) -> Result<()> {
         if !self.enabled {
             return Ok(());
         }
@@ -98,7 +99,7 @@ impl CoordinatorSettings {
             "windows_supervisor.coordinator.service_url must be an https:// origin"
         );
         ensure!(
-            !self.fixture.is_empty(),
+            harness || !self.fixture.is_empty(),
             "windows_supervisor.coordinator is enabled but names no fixture command"
         );
         Ok(())
@@ -147,6 +148,16 @@ pub trait Api: Send + Sync {
     fn next(&self, project: &str, exclude: &[String]) -> Result<Value>;
     /// The detail of `task` in `project`.
     fn task(&self, project: &str, task: &str) -> Result<Value>;
+    /// `project` as the service lists it: its repository, target branch
+    /// and policy revision. A client that reads none says so.
+    fn project(&self, _project: &str) -> Result<Value> {
+        anyhow::bail!("this client reads no project")
+    }
+    /// The required-check policy of `project`: its revision and the
+    /// repository's canonical key. A client that reads none says so.
+    fn workflow_policy(&self, _project: &str) -> Result<Value> {
+        anyhow::bail!("this client reads no workflow policy")
+    }
 }
 
 /// One finished run of the coordinator CLI.
@@ -184,6 +195,9 @@ pub struct CoordinatorWork<A: Api, C: Cli> {
     api: Arc<A>,
     cli: C,
     ledger: Ledger,
+    /// The workstation each launch's session is connected from; `None`
+    /// leaves it to the CLI.
+    workstation: Option<String>,
 }
 
 impl<A: Api, C: Cli> CoordinatorWork<A, C> {
@@ -195,7 +209,15 @@ impl<A: Api, C: Cli> CoordinatorWork<A, C> {
             api,
             cli,
             ledger,
+            workstation: None,
         }
+    }
+
+    /// This work, connecting each launch's session from `workstation`:
+    /// the name its clone is then registered on.
+    pub fn connecting_from(mut self, workstation: &str) -> Self {
+        self.workstation = Some(workstation.to_owned());
+        self
     }
 
     /// Runs `args` in `launch`'s session and parses its JSON, failing with
@@ -273,7 +295,9 @@ impl<A: Api, C: Cli> Work for CoordinatorWork<A, C> {
     /// Connects `launch`'s session, then claims the suggested task at the
     /// suggested revision.
     fn claim(&mut self, launch: &Launch) -> Result<Lease> {
-        let connect = ["connect".to_owned(), format!("--harness={HARNESS}")];
+        let mut connect = vec!["connect".to_owned(), format!("--harness={HARNESS}")];
+        let workstation = self.workstation.as_ref();
+        connect.extend(workstation.map(|name| format!("--workstation={name}")));
         self.call(launch, &connect, b"")?;
         let lease = Lease::parse(&self.call(launch, &claim_args(launch), b"")?)?;
         self.record("claim", launch, &lease, json!({}))?;

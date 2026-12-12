@@ -54,19 +54,6 @@ fn judging(cli: FakeCli, remote: Option<Arc<Remote>>) -> (Judge, Runs) {
     (judge, runs)
 }
 
-/// What the service answers the two reads a submission makes: the
-/// projects, then the workflow policy.
-fn reads() -> [CliOutput; 2] {
-    let project = json!({"id": "p1", "repository_url": "https://example.test/r.git",
-                         "policy_revision": 2});
-    let other = json!({"id": "p0", "repository_url": "https://example.test/other.git"});
-    let policy = json!({"revision": 5, "canonical_repository_key": "example.test/r"});
-    [
-        output(0, json!({"data": {"items": [other, project]}}), ""),
-        output(0, json!({"data": policy}), ""),
-    ]
-}
-
 /// A submit request holding `submission`.
 fn submit(submission: Value) -> Request {
     let submission = submission.as_object().unwrap().clone();
@@ -102,14 +89,14 @@ fn a_submit_line_holds_the_launchs_account_and_nothing_else() {
 
 #[test]
 fn a_submission_is_recorded_in_the_launchs_session_with_the_hosts_own_facts() {
-    let (answer, runs) = submitted(queued(reads()));
+    let (answer, runs) = submitted(FakeCli::default());
     assert_eq!(
         answer,
         Answer::Data(json!({"saved": true})),
         "{}",
         wire(&answer)
     );
-    assert_eq!(runs.len(), 4, "{runs:?}");
+    assert_eq!(runs.len(), 2, "{runs:?}");
     assert!(
         runs.iter().all(|(session, _, _)| session == "s1"),
         "{runs:?}"
@@ -124,19 +111,15 @@ fn a_submission_is_recorded_in_the_launchs_session_with_the_hosts_own_facts() {
         ]
     };
     assert_eq!(
-        runs[0].1,
-        ["request", "--method=get", "--path=/api/v1/projects"]
-    );
-    assert_eq!(
-        (&runs[2].1, &runs[3].1),
+        (&runs[0].1, &runs[1].1),
         (&posted("checkout"), &posted("submissions"))
     );
-    let checkout: Value = serde_json::from_str(&runs[2].2).unwrap();
+    let checkout: Value = serde_json::from_str(&runs[0].2).unwrap();
     let wanted = json!({"generation": 3, "workstation_id": "host-1", "clean": true,
         "identity": "agentc-launch:l1", "path": "agentc-launch:l1/clone",
         "branch": "agentc/l1", "base_revision": BASE});
     assert_eq!(checkout, wanted);
-    let sent: Value = serde_json::from_str(&runs[3].2).unwrap();
+    let sent: Value = serde_json::from_str(&runs[1].2).unwrap();
     let mut wanted = evidence();
     let own = json!({"generation": 3, "task_revision": 4, "project_policy_revision": 2,
         "workflow_policy_revision": 5, "kind": "code", "base_revision": BASE,
@@ -153,7 +136,7 @@ fn a_submission_is_recorded_in_the_launchs_session_with_the_hosts_own_facts() {
 #[test]
 fn the_candidate_is_read_from_the_launchs_own_ref_on_its_clones_base() {
     let remote = Arc::new(Remote::default());
-    let (judge, _) = judging(queued(reads()), Some(remote.clone()));
+    let (judge, _) = judging(FakeCli::default(), Some(remote.clone()));
     judge.answer(&forward("l1", Role::Implementer, submit(evidence())));
     let asked = remote.asked.lock().unwrap().clone();
     assert_eq!(asked, [(REFERENCE.to_owned(), BASE.to_owned())]);
@@ -206,13 +189,7 @@ fn without_a_clone_a_reader_or_a_published_candidate_nothing_is_recorded() {
 fn a_second_try_finds_the_clone_registered_and_submits_again() {
     let registered = json!({"error": {"code": "checkout_registered", "message": "already"}});
     let refused = json!({"error": {"code": "invalid_evidence", "message": TOKEN}});
-    let [projects, policy] = reads();
-    let answers = [
-        projects,
-        policy,
-        output(5, registered, ""),
-        output(5, refused, TOKEN),
-    ];
+    let answers = [output(5, registered, ""), output(5, refused, TOKEN)];
     let (answer, runs) = submitted(queued(answers));
     assert_eq!(answer.refusal(), Some(Refusal::CoordinatorRefused));
     assert!(
@@ -222,7 +199,7 @@ fn a_second_try_finds_the_clone_registered_and_submits_again() {
     );
     assert_eq!(
         runs.len(),
-        4,
+        2,
         "the submission was sent after the registration"
     );
 }
@@ -236,8 +213,7 @@ fn a_try_the_service_refuses_is_answered_recorded_once_the_attempt_is_submitted(
         asked: Mutex::default(),
     });
     let expired = json!({"error": {"code": "lease_expired", "message": "over"}});
-    let [projects, policy] = reads();
-    let cli = queued([projects, policy, output(5, expired, "")]);
+    let cli = queued([output(5, expired, "")]);
     let remote: Arc<Remote> = Arc::default();
     let judge = Judge::new("p1", cloned())
         .with_role(Role::Implementer, RoleAccess::new(api, Box::new(cli)))
@@ -266,20 +242,18 @@ fn the_judge_reads_the_ref_the_publication_broker_writes() {
 #[test]
 fn a_registration_the_service_refuses_stops_the_submission() {
     let refused = json!({"error": {"code": "checkout_in_use", "message": "busy"}});
-    let [projects, policy] = reads();
-    let (answer, runs) = submitted(queued([projects, policy, output(5, refused, "")]));
+    let (answer, runs) = submitted(queued([output(5, refused, "")]));
     assert!(
         wire(&answer).contains("(checkout_in_use)"),
         "{}",
         wire(&answer)
     );
-    assert_eq!(runs.len(), 3, "{runs:?}");
+    assert_eq!(runs.len(), 1, "{runs:?}");
 }
 
 #[test]
 fn a_lost_response_is_asked_for_once_more_and_unreadable_facts_refuse() {
-    let [projects, policy] = reads();
-    let (answer, runs) = submitted(queued([projects, policy, lost(), lost()]));
+    let (answer, runs) = submitted(queued([lost(), lost()]));
     assert!(
         wire(&answer).contains("(transport_failure)"),
         "{}",
@@ -287,12 +261,22 @@ fn a_lost_response_is_asked_for_once_more_and_unreadable_facts_refuse() {
     );
     assert_eq!(
         runs.len(),
-        4,
+        2,
         "the registration ran twice and nothing after"
     );
-    assert_eq!(runs[2], runs[3]);
-    let unlisted = output(0, json!({"data": {"items": []}}), "");
-    let (answer, runs) = submitted(queued([unlisted]));
-    assert_eq!(answer.refusal(), Some(Refusal::CoordinatorUnavailable));
-    assert_eq!(runs.len(), 1, "{runs:?}");
+    assert_eq!(runs[0], runs[1]);
+    let api = Arc::new(FakeApi {
+        name: "implementer",
+        broken: true,
+        state: "active",
+        asked: Mutex::default(),
+    });
+    let cli = FakeCli::default();
+    let runs = cli.runs.clone();
+    let judge = Judge::new("p1", cloned())
+        .with_role(Role::Implementer, RoleAccess::new(api, Box::new(cli)))
+        .with_candidates(Arc::<Remote>::default(), "host-1");
+    let call = forward("l1", Role::Implementer, submit(evidence()));
+    assert_refused(&judge, &call, Refusal::CoordinatorUnavailable);
+    assert!(runs.lock().unwrap().is_empty(), "something was posted");
 }

@@ -82,6 +82,9 @@ pub struct Harnessed {
     /// The branch an implementer's clone is made at; `None` has the
     /// runner make no clone.
     branch: Option<String>,
+    /// The directory holding Git, on every launch's `PATH`; `None` when
+    /// the launches are given no Git.
+    git: Option<PathBuf>,
 }
 
 /// Where one launch's parts are.
@@ -107,7 +110,22 @@ impl Harnessed {
             held_credentials: Vec::new(),
             program: None,
             branch: None,
+            git: None,
         }
+    }
+
+    /// This planner, with the Git in `directory` on every launch's and
+    /// every candidate's `PATH`.
+    pub fn with_git(mut self, directory: &Path) -> Self {
+        self.git = Some(directory.to_owned());
+        self
+    }
+
+    /// The directories of a launch's `PATH`: Git's when there is one, the
+    /// tool directory and `System32` below `root`.
+    fn path(&self, root: &str) -> Vec<PathBuf> {
+        let fixed = [self.tools.clone(), Path::new(root).join("System32")];
+        self.git.iter().cloned().chain(fixed).collect()
     }
 
     /// This planner, having each implementer launch's runner clone its
@@ -209,7 +227,14 @@ impl Harnessed {
             paths.control.join(prefix_name(self.role)),
         );
         let mut pairs = vec![
-            ("PATH", format!(r"{};{root}\System32", text(&self.tools))),
+            (
+                "PATH",
+                self.path(&root)
+                    .iter()
+                    .map(|p| text(p))
+                    .collect::<Vec<_>>()
+                    .join(";"),
+            ),
             ("SystemRoot", root),
             ("CLAUDE_CONFIG_DIR", text(&paths.work.join("claude-config"))),
             ("CLAUDE_CODE_GIT_BASH_PATH", self.tool(BASH)),
@@ -411,7 +436,7 @@ impl super::Planner for Harnessed {
             shell: self.tools.join(SHELL),
             shim: self.tools.join(PROGRAM),
             reviewer_temp: paths.temp,
-            path: vec![self.tools.clone(), Path::new(&root).join("System32")],
+            path: self.path(&root),
         }))
     }
 

@@ -117,7 +117,7 @@ fn events(work: &CoordinatorWork<FakeApi, FakeCli>) -> Vec<String> {
 fn settings_are_off_by_default_and_an_enabled_coordinator_needs_https_a_project_and_a_fixture() {
     let defaults = CoordinatorSettings::default();
     assert!(!defaults.enabled);
-    defaults.validate().unwrap();
+    defaults.validate(false).unwrap();
     let good = CoordinatorSettings {
         enabled: true,
         service_url: "https://agents.example.com".into(),
@@ -125,22 +125,23 @@ fn settings_are_off_by_default_and_an_enabled_coordinator_needs_https_a_project_
         fixture: vec!["probe.exe".into()],
         ..defaults.clone()
     };
-    good.validate().unwrap();
+    good.validate(false).unwrap();
     let plain = CoordinatorSettings {
         service_url: "http://agents.example.com".into(),
         ..good.clone()
     };
-    assert!(plain.validate().is_err());
+    assert!(plain.validate(false).is_err());
     let no_project = CoordinatorSettings {
         project_id: String::new(),
         ..good.clone()
     };
-    assert!(no_project.validate().is_err());
+    assert!(no_project.validate(false).is_err());
     let no_fixture = CoordinatorSettings {
         fixture: Vec::new(),
         ..good
     };
-    assert!(no_fixture.validate().is_err());
+    assert!(no_fixture.validate(false).is_err());
+    no_fixture.validate(true).unwrap();
 }
 
 #[test]

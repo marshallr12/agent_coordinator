@@ -712,8 +712,9 @@ mod hand_in {
     /// The project the judge submits in.
     const PROJECT: &str = "p1";
 
-    /// A coordinator whose task has one active attempt.
-    struct Tasks;
+    /// A coordinator whose task has one active attempt, in a project
+    /// whose repository is the test's remote.
+    struct Tasks(String);
 
     impl Api for Tasks {
         fn next(&self, _project: &str, _exclude: &[String]) -> anyhow::Result<Value> {
@@ -724,16 +725,23 @@ mod hand_in {
             let attempts = json!([{"id": "a1", "state": "active"}]);
             Ok(json!({"id": task, "revision": 4, "attempts": attempts}))
         }
+
+        fn project(&self, project: &str) -> anyhow::Result<Value> {
+            Ok(json!({"id": project, "repository_url": self.0, "policy_revision": 2}))
+        }
+
+        fn workflow_policy(&self, _project: &str) -> anyhow::Result<Value> {
+            Ok(json!({"revision": 5, "canonical_repository_key": "example.test/r"}))
+        }
     }
 
     /// The runs of a CLI: each one's arguments and input.
     type Runs = Arc<Mutex<Vec<(Vec<String>, String)>>>;
 
-    /// A coordinator CLI that answers the two reads a submission makes and
-    /// takes every post, recording each run's arguments and input.
-    #[derive(Clone)]
+    /// A coordinator CLI that takes every post, recording each run's
+    /// arguments and input.
+    #[derive(Clone, Default)]
     struct Recording {
-        repository: String,
         runs: Runs,
     }
 
@@ -741,16 +749,7 @@ mod hand_in {
         fn run(&self, _session: &str, args: &[String], input: &[u8]) -> anyhow::Result<CliOutput> {
             let input = String::from_utf8_lossy(input).into_owned();
             self.runs.lock().unwrap().push((args.to_vec(), input));
-            let project = json!({"id": PROJECT, "repository_url": self.repository,
-                                 "policy_revision": 2});
-            let data = match args.last().map(String::as_str) {
-                Some("--path=/api/v1/projects") => json!({"items": [project]}),
-                Some(path) if path.ends_with("/workflow-policy") => {
-                    json!({"revision": 5, "canonical_repository_key": "example.test/r"})
-                }
-                _ => json!({"saved": true}),
-            };
-            let stdout = serde_json::to_vec(&json!({"data": data})).unwrap();
+            let stdout = serde_json::to_vec(&json!({"data": {"saved": true}})).unwrap();
             Ok(CliOutput {
                 code: Some(0),
                 stdout,
@@ -773,14 +772,11 @@ mod hand_in {
     fn judged(launch: &Launch, base: &str, remote: &Path, store: &Path) -> Judged {
         let me = token::current_user_sid().unwrap();
         let repository = remote.display().to_string();
-        let cli = Recording {
-            repository: repository.clone(),
-            runs: Arc::default(),
-        };
+        let cli = Recording::default();
         let runs = cli.runs.clone();
         let live = Arc::new(Live::default());
         live.hold(&launch.id, live_launch(base));
-        let access = RoleAccess::new(Arc::new(Tasks), Box::new(cli));
+        let access = RoleAccess::new(Arc::new(Tasks(repository.clone())), Box::new(cli));
         let reader = Arc::new(RemoteCandidates::new(&repository, store));
         let judge = Judge::new(PROJECT, live)
             .with_role(launch_calls::Role::Implementer, access)

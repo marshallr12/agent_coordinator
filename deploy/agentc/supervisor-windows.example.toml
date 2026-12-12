@@ -146,8 +146,9 @@
 # launch_root = 'C:\ProgramData\agentc\runner\stand-in-launches'
 
 # Work from one coordinator project, claimed with the supervisor's own
-# credential. Each launch still runs a fixture command: no provider harness
-# is supported on Windows yet. Use a project no other supervisor is bound to.
+# credential. Each launch runs the fixture command unless the harness table
+# below, [windows_supervisor.harness], is enabled. Use a project no other
+# supervisor is bound to.
 [windows_supervisor.coordinator]
 # enabled = false
 # The coordinator's https:// origin. No default; required when enabled.
@@ -163,12 +164,39 @@
 # its CLI's session state.
 # directory = 'C:\ProgramData\agentc\supervisor\coordinator'
 # The command every launch runs, as an argument vector. No default; required
-# when enabled.
+# when enabled, unless [windows_supervisor.harness] is enabled.
 # fixture = []
 # An existing directory the runner's account can create launch directories in.
 # launch_root = 'C:\ProgramData\agentc\runner\fixture-launches'
 # Every claim, renewal, checkpoint, release and launch event.
 # ledger = 'C:\ProgramData\agentc\supervisor\ledger.jsonl'
+
+# The provider harness (step 8d). When enabled, a coordinator's implementer
+# launches run the admitted Claude Code build in a clone of the project's
+# repository, which their runner makes, and hand their commit in through the
+# publication broker. The installer does not write this table; the supervisor
+# and both runners read it. The repository is [windows_publication] remote,
+# which must be the project's and readable without a credential.
+[windows_supervisor.harness]
+# enabled = false
+# The directory holding claude.exe, sh.exe, bash.exe and a copy of
+# agentc-supervisor.exe, which every launch may read and run.
+# tools_dir = 'C:\Program Files\agentc\tools'
+# Where the runners make launch directories: a directory of the drive's root
+# whose attributes less-privileged packages may read, because Git reads the
+# attributes of every directory above a repository and a launch may read
+# those of nothing below C:\ProgramData or C:\Users.
+# launch_root = 'C:\agentc-launches'
+# The directory holding git.exe and the libraries it loads. It is on every
+# launch's PATH, a runner clones with it and the supervisor reads candidates
+# with it. The Git is the owner's choice and is not pinned.
+# git_dir = 'C:\Program Files\agentc\tools\git\bin'
+# The workstation the launches' coordinator sessions are connected from.
+# Empty: this computer's name.
+# workstation = ""
+# The name and email an implementer launch's commits carry.
+# author_name = "agentc implementer"
+# author_email = "agentc-implementer@agentc.invalid"
 
 # The role probe of steps 8b and 8c: run once, instead of taking work,
 # through both runners. One implementer launch first runs the probe

@@ -44,6 +44,20 @@ impl Api for FakeApi {
         let attempts = json!([{"id": "a1", "state": self.state}]);
         Ok(json!({"id": task, "read_with": self.name, "revision": 4, "attempts": attempts}))
     }
+
+    fn project(&self, project: &str) -> Result<Value> {
+        if self.broken {
+            bail!("GET failed with token {TOKEN} from {PATH}");
+        }
+        Ok(
+            json!({"id": project, "repository_url": "https://example.test/r.git",
+                  "policy_revision": 2}),
+        )
+    }
+
+    fn workflow_policy(&self, _project: &str) -> Result<Value> {
+        Ok(json!({"revision": 5, "canonical_repository_key": "example.test/r"}))
+    }
 }
 
 /// The runs of a CLI (session, arguments, input), kept before the CLI

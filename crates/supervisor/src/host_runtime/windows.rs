@@ -56,6 +56,7 @@ pub mod egress_admission;
 pub mod egress_broker;
 pub mod followed;
 pub mod harness;
+pub mod harness_launches;
 pub mod inspection;
 pub mod installer;
 pub mod job;

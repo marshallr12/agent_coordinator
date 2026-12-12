@@ -19,6 +19,7 @@
 //! hold the thread longer than that either: a wait a client asks for is cut
 //! to [`MAX_WAIT_MS`] whatever the service is doing ([`admitted`]), and the
 //! client asks again.
+use super::clones::{CloneSettings, Clones};
 use super::egress_admission::{BrokerRoute, EgressRoute};
 use super::launch_coordinator_pipe::Route;
 use super::pipe::{Accepted, Line, Pipe, Session};
@@ -49,21 +50,24 @@ const START_HINT: Duration = Duration::from_secs(30);
 
 /// Runs the runner as the service `settings.name`. From a console this
 /// fails at once saying it must be started by the service manager.
-pub fn run(settings: ServiceSettings) -> Result<()> {
+pub fn run(settings: ServiceSettings, clones: Option<CloneSettings>) -> Result<()> {
     let name = settings.name.clone();
-    scm::dispatch(&name, move |host| serve(&settings, host))
+    scm::dispatch(&name, move |host| serve(&settings, clones.clone(), host))
 }
 
 /// The service's whole life; it returns whether it stopped with no launch
 /// left unconfirmed.
-fn serve(settings: &ServiceSettings, host: &Host) -> Result<bool> {
+fn serve(settings: &ServiceSettings, clones: Option<CloneSettings>, host: &Host) -> Result<bool> {
     host.starting(1, START_HINT)?;
     settings.validate()?;
     let runner_sid = token::current_user_sid()?;
     ensure_state_directory(&settings.state_dir, &runner_sid)?;
     let mut log = Log::open(&settings.state_dir);
     match open(settings, host, &runner_sid, &mut log) {
-        Ok((pipe, runner)) => Ok(Hub::new(settings, host, runner, log).work(pipe)),
+        Ok((pipe, runner)) => {
+            let runner = runner.with_clones(Clones::new(clones)?);
+            Ok(Hub::new(settings, host, runner, log).work(pipe))
+        }
         Err(error) => {
             log.line(&format!("the service could not start: {error:#}"));
             Err(error)
