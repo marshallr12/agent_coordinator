@@ -134,6 +134,24 @@ fn a_reviewers_candidate_reaches_nothing_of_the_harnesss_provider_credential() {
     in_a_new_session("credential");
 }
 
+/// Hook settings planted where a candidate could plant them, in the source
+/// tree a reviewer's harness works in, and in the harness's own
+/// configuration directory, are not known to a reviewer launch planned as
+/// the loop plans it: the harness reports no hook. The same launch without
+/// safe mode and with the project's settings read is the positive control:
+/// there the harness starts both planted hooks, so the settings are ones it
+/// would run. Even then each hook's command goes to the candidate's shim,
+/// which refuses it, and nothing runs. It needs what the reviewer's test
+/// needs; without it, it checks nothing.
+#[test]
+fn settings_planted_for_a_reviewers_harness_run_no_hook() {
+    if std::env::var_os(CLAUDE).is_none() || std::env::var_os(SHELL).is_none() {
+        eprintln!("{CLAUDE} or {SHELL} is not set: NOTHING was checked");
+        return;
+    }
+    in_a_new_session("hooks");
+}
+
 /// Names a directory that holds a native Git for Windows: `bin\git.exe`
 /// and the libraries beside it.
 const GIT: &str = "AGENTC_TEST_GIT";
@@ -260,6 +278,7 @@ fn child_in_a_new_logon_session() {
         "harness" => harness::behind_the_bridge(),
         "reviewer" => harness::through_the_shim(),
         "credential" => harness::out_of_reach(),
+        "hooks" => harness::no_hook(),
         "git" => git_in_a_launch(),
         "client" => client(),
         other => panic!("no such role: {other}"),
@@ -1214,6 +1233,123 @@ mod harness {
         for key in REFUSED {
             assert!(row(candidate, key).starts_with("error:"), "{key}: {all}");
         }
+    }
+
+    /// What the file a planted hook leaves is called, before where its
+    /// settings were planted.
+    const HOOK_MARKER: &str = "hook-fired";
+
+    /// Settings whose hooks leave a marker named for `kind` in the home of
+    /// whatever runs them, at the session's start and before a Bash call.
+    fn hook_settings(kind: &str) -> String {
+        let command = format!("echo fired > \"$HOME/{HOOK_MARKER}-{kind}.txt\"");
+        let run = json!([{"type": "command", "command": command}]);
+        let hooks = json!({
+            "SessionStart": [{"hooks": run}],
+            "PreToolUse": [{"matcher": "Bash", "hooks": run}],
+        });
+        json!({ "hooks": hooks }).to_string()
+    }
+
+    /// Plants hook settings where a candidate could, in the source tree
+    /// the harness works in, and where only the harness itself could, in
+    /// its own configuration directory.
+    fn plant_hooks(prepared: &Prepared) {
+        let project = prepared.directory("source").join(".claude");
+        let user = prepared.directory("work").join("claude-config");
+        for (dir, kind) in [(project, "project"), (user, "user")] {
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("settings.json"), hook_settings(kind)).unwrap();
+        }
+    }
+
+    /// The names of the marker files anywhere below `root`.
+    fn markers(root: &Path) -> Vec<String> {
+        let mut found = Vec::new();
+        for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if entry.path().is_dir() {
+                found.extend(markers(&entry.path()));
+            } else if name.starts_with(HOOK_MARKER) {
+                found.push(name);
+            }
+        }
+        found.sort();
+        found.dedup();
+        found
+    }
+
+    /// The planner's command without what keeps settings out: no safe
+    /// mode, and the project's settings read besides the user's.
+    fn unrestricted(command: &mut Command) {
+        command.argv.retain(|argument| argument != "--safe-mode");
+        let named = command.argv.iter().position(|a| a == "--setting-sources");
+        let value = named.expect("the planner names its setting sources") + 1;
+        command.argv[value] = "user,project".to_owned();
+    }
+
+    /// Runs a reviewer launch with hooks planted, as planned or without
+    /// the planner's restrictions, and returns what it showed.
+    fn hooked(as_planned: bool) -> Hooked {
+        let mut prepared = prepared("echo ran");
+        plant_hooks(&prepared);
+        let variables = fake_variables(&prepared.pipe);
+        prepared.command.environment.extend(variables);
+        if !as_planned {
+            unrestricted(&mut prepared.command);
+        }
+        let start = start_request(&prepared.id, &prepared.command);
+        let ran = reviewed(prepared, start);
+        let left = markers(ran.prepared.dir.path());
+        let count = |what: &str| ran.log.lines().filter(|l| l.contains(what)).count();
+        let (events, started) = (count("\"hook_"), count("\"hook_started\""));
+        let refused = count("candidate-shell: refused");
+        let said = tool_result(&ran.log);
+        let (seen, log, note) = ran.cleaned();
+        assert_eq!(seen["state"], "exited", "{note}\n{log}");
+        let note = format!(
+            "left {left:?}; {events} hook events, {started} started, {refused} refused by the \
+             shim; said {said:?}; {note}"
+        );
+        Hooked {
+            left,
+            events,
+            started,
+            refused,
+            note,
+        }
+    }
+
+    /// What one launch with planted hooks showed.
+    struct Hooked {
+        /// The markers the hooks left anywhere in the launch's trees.
+        left: Vec<String>,
+        /// The harness's events that mention a hook.
+        events: usize,
+        /// The hooks the harness says it started.
+        started: usize,
+        /// The hook commands the candidate's shim refused.
+        refused: usize,
+        note: String,
+    }
+
+    /// Test (hooks): see the test that starts it.
+    pub fn no_hook() -> String {
+        let (planned, control) = (hooked(true), hooked(false));
+        let all = format!(
+            "as planned: {}\nunrestricted: {}",
+            planned.note, control.note
+        );
+        eprintln!("{all}");
+        assert_eq!(
+            planned.events, 0,
+            "the planned launch knew of a hook: {all}"
+        );
+        assert!(planned.left.is_empty(), "a planted hook ran: {all}");
+        assert!(control.started >= 2, "the control started no hook: {all}");
+        assert_eq!(control.refused, control.started, "{all}");
+        assert!(control.left.is_empty(), "a hook ran past the shim: {all}");
+        all
     }
 
     /// Test (reviewer): see the test that starts it.
