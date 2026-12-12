@@ -68,6 +68,7 @@ pub mod probe_round;
 pub mod process;
 pub mod profile;
 pub mod provider_bridge;
+pub mod provider_credential;
 pub mod publication_broker;
 pub mod publication_credentials;
 pub mod reader;
@@ -144,6 +145,13 @@ pub trait Planner {
     /// None by default.
     fn staged(&self, _launch: &Launch) -> Result<Vec<(launcher::Staged, String)>> {
         Ok(Vec::new())
+    }
+
+    /// Whether this planner's launches get their role's provider
+    /// credential, which the runner holds and adds at the start
+    /// ([`provider_credential`]). Not by default: only a harness needs it.
+    fn provider_credential(&self) -> bool {
+        false
     }
 }
 

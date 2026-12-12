@@ -315,6 +315,11 @@ impl<P: Planner, L: Link> HostRuntime for RemoteHost<P, L> {
         request["directory"] = json!(command.directory);
         request["environment"] = json!(command.environment);
         request["output"] = json!(command.output);
+        if self.planner.provider_credential() {
+            // Only named when asked for, so an older runner still reads
+            // every other planner's start.
+            request["provider_credential"] = json!(true);
+        }
         let answer = match self.call(request) {
             Ok(answer) => answer,
             Err(error) => return Err(self.undo_start(launch, error)),
@@ -682,6 +687,32 @@ mod tests {
                 serde_json::from_value(request.clone()).unwrap();
             assert!(format!("{read:?}").starts_with("Stage"), "{read:?}");
         }
+    }
+
+    #[test]
+    fn only_a_planner_that_says_so_asks_for_the_provider_credential_at_the_start() {
+        struct Credentialed;
+        impl Planner for Credentialed {
+            fn plan(&self, launch: &Launch) -> Result<(LaunchSpec, Command)> {
+                Fixed.plan(launch)
+            }
+            fn provider_credential(&self) -> bool {
+                true
+            }
+        }
+        let (fake, launch) = (Fake::default(), launch());
+        let mut host = RemoteHost::new(Credentialed, fake.clone());
+        host.prepare(&launch).unwrap();
+        host.start(&launch).unwrap();
+        let start = fake.0.borrow().asked[1].clone();
+        assert_eq!(start["provider_credential"], true);
+        let named = start["environment"].as_object().unwrap();
+        assert!(!named.keys().any(|name| name.contains("TOKEN")), "{start}");
+        let ((mut plain, fake), launch) = (self::host(), self::launch());
+        plain.prepare(&launch).unwrap();
+        plain.start(&launch).unwrap();
+        let start = fake.0.borrow().asked[1].clone();
+        assert!(start.get("provider_credential").is_none(), "{start}");
     }
 
     #[test]

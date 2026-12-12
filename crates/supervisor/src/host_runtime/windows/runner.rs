@@ -16,6 +16,7 @@ use super::journal::{CandidateRecord, Entry, Journal, Stage};
 use super::launch_coordinator_pipe::{self as coordinator_pipe, Caller, Route};
 use super::launcher::{LaunchSpec, Launcher, Prepared, Seen, Staged, job_owner};
 use super::process::Command;
+use super::provider_credential::Store;
 use super::reader::{Part, PathRefused, validated_read};
 use super::recovery;
 use super::text::wide;
@@ -143,6 +144,11 @@ pub enum Request {
         output: PathBuf,
         #[serde(default)]
         listed: Vec<u64>,
+        /// Whether the process gets the role's provider credential from
+        /// this runner's state ([`provider_credential`]). The request
+        /// itself carries no token; one that leaves this out asks for none.
+        #[serde(default)]
+        provider_credential: bool,
     },
     /// Wait up to `wait_ms` for the launch's root process to end.
     Observe { launch: String, wait_ms: u64 },
@@ -298,6 +304,8 @@ pub struct Runner {
     /// The launch network policy that must be in the filter engine before
     /// a launch is prepared or started; a new runner asks for none.
     network: Guard,
+    /// Where this runner's role keeps its provider credential.
+    provider: Store,
 }
 
 /// A reviewer launch's candidate and the threads that serve its pipe.
@@ -336,6 +344,7 @@ impl Runner {
             coordinators: BTreeMap::new(),
             launch_calls: None,
             network: Guard::default(),
+            provider: Store::below(state),
         })
     }
 
@@ -426,6 +435,7 @@ impl Runner {
                 environment,
                 output,
                 listed,
+                provider_credential,
             } => {
                 let command = Command {
                     argv,
@@ -433,7 +443,8 @@ impl Runner {
                     environment,
                     output,
                 };
-                self.start(&launch, &command, &listed)
+                let provider = provider_credential.then_some(&self.provider).cloned();
+                self.start(&launch, &command, &listed, provider)
             }
             other => self.handle_running(other),
         }
@@ -762,8 +773,16 @@ impl Runner {
     /// credential ([`refuse_credentials`]) and its candidate runner and,
     /// when they are configured, the egress and publication brokers allow
     /// it. A launch with a coordinator pipe is told its path. A start that
-    /// fails gives up the brokers' admissions again.
-    fn start(&mut self, launch: &str, command: &Command, listed: &[u64]) -> Result<Value> {
+    /// fails gives up the brokers' admissions again. With `provider`, the
+    /// process also gets the role's provider credential from that store,
+    /// read last, so nothing but the start itself can fail after it.
+    fn start(
+        &mut self,
+        launch: &str,
+        command: &Command,
+        listed: &[u64],
+        provider: Option<Store>,
+    ) -> Result<Value> {
         let entry = self.entry(launch)?;
         self.network.check()?;
         refuse_credentials(launch, &command.environment, &entry.known_digests)?;
@@ -771,10 +790,12 @@ impl Runner {
         self.refuse_broken_candidate(launch)?;
         let command = self.with_coordinator_pipe(launch, command)?;
         let command = self.egress.admit(&entry, &command)?;
-        let started = self
-            .publication
-            .admit(&entry, &command)
-            .and_then(|command| self.start_admitted(entry, &command, listed));
+        let admitted = self.publication.admit(&entry, &command);
+        let credentialed = admitted.and_then(|command| match &provider {
+            Some(store) => store.given(launch, &command),
+            None => Ok(command),
+        });
+        let started = credentialed.and_then(|command| self.start_admitted(entry, &command, listed));
         if started.is_err() {
             self.give_up_admissions(launch);
         }
@@ -1182,6 +1203,33 @@ mod tests {
         let named = json!({"op": "put_probe_spec", "launch": "l1", "text": "", "name": "go"});
         let refused = serde_json::from_value::<Request>(named);
         assert!(refused.is_err(), "the file's name is not the caller's");
+    }
+
+    #[test]
+    fn a_start_asks_for_the_provider_credential_by_a_flag_and_carries_no_token() {
+        let start = |extra: Value| {
+            let mut request = json!({"op": "start", "launch": "l1", "argv": ["a.exe"],
+                "directory": "C:\\w", "environment": {}, "output": "C:\\c\\o.log"});
+            request
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            serde_json::from_value::<Request>(request)
+        };
+        let asks = |request: Request| match request {
+            Request::Start {
+                provider_credential,
+                ..
+            } => provider_credential,
+            other => panic!("not a start: {other:?}"),
+        };
+        assert!(
+            !asks(start(json!({})).unwrap()),
+            "an older request asks for none"
+        );
+        assert!(asks(start(json!({"provider_credential": true})).unwrap()));
+        let carried = start(json!({"provider_token": "x"}));
+        assert!(carried.is_err(), "no field carries a token");
     }
 
     #[test]

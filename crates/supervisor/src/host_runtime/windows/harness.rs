@@ -414,6 +414,11 @@ impl super::Planner for Harnessed {
             .context("the launch is refused before it is prepared")
     }
 
+    /// Every harness launch gets its role's provider credential.
+    fn provider_credential(&self) -> bool {
+        true
+    }
+
     /// The role's settings and, for an implementer, its prefix script. A
     /// reviewer's prefix is written by its runner with its candidate.
     fn staged(&self, launch: &Launch) -> Result<Vec<(Staged, String)>> {

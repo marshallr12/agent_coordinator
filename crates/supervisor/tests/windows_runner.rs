@@ -111,6 +111,7 @@ fn a_launch_runs_contained_is_journaled_and_ends_with_its_job() {
     assert_eq!(stage(&state), "prepared");
     exits_and_environment(&mut runner, &case);
     assert_eq!(stage(&state), "ended");
+    provider_credential(&mut runner, &case, &state);
     write_confinement(&mut runner, &case);
     termination(&mut runner, &case, &state);
     let again = ask(&mut runner, case.prepare(&profile));
@@ -121,6 +122,55 @@ fn a_launch_runs_contained_is_journaled_and_ends_with_its_job() {
     let cleaned = ok(&mut runner, json!({"op": "cleanup", "launch": "case"}));
     assert_eq!(cleaned["profile_deleted"], true, "{cleaned}");
     assert!(!state.join("case.json").exists());
+}
+
+/// A provider credential that is none.
+const SYNTHETIC: &str = "synthetic-provider-token-8d";
+
+/// A start that asks for the role's provider credential gets the token
+/// enrolled in the runner's state in the process's environment, and only
+/// there: the request carries none and the journal records none. With no
+/// token enrolled, or with a provider variable named by the request
+/// itself, nothing starts. A start that does not ask gets no token.
+fn provider_credential(runner: &mut Runner, case: &Case, state: &Path) {
+    let script = "echo [%CLAUDE_CODE_OAUTH_TOKEN%]";
+    let asking = |name: &str| {
+        let mut request = case.start(script, name);
+        request["provider_credential"] = json!(true);
+        request
+    };
+    let missing = ask(runner, asking("none.txt"));
+    let why = missing["error"].as_str().unwrap_or_default();
+    assert!(
+        why.contains("no provider credential is enrolled"),
+        "{missing}"
+    );
+    assert!(!case.logs.join("none.txt").exists(), "nothing started");
+    let store = state.join("provider");
+    std::fs::create_dir(&store).unwrap();
+    std::fs::write(store.join("claude-token"), format!("{SYNTHETIC}\r\n")).unwrap();
+    let mut named = asking("named.txt");
+    named["environment"]["ANTHROPIC_API_KEY"] = json!("from-the-pipe");
+    let refused = ask(runner, named);
+    assert_eq!(refused["ok"], false, "{refused}");
+    assert!(!refused.to_string().contains("from-the-pipe"), "{refused}");
+    ok(runner, asking("given.txt"));
+    let seen = ok(
+        runner,
+        json!({"op": "observe", "launch": "case", "wait_ms": 30_000}),
+    );
+    assert_eq!(seen["state"], "exited", "{seen}");
+    ok(runner, json!({"op": "terminate", "launch": "case"}));
+    let given = std::fs::read_to_string(case.logs.join("given.txt")).unwrap();
+    assert_eq!(given.trim(), format!("[{SYNTHETIC}]"));
+    let journal = std::fs::read_to_string(state.join("case.json")).unwrap();
+    assert!(!journal.contains(SYNTHETIC), "the journal holds the token");
+    let (_, plain) = case.run(runner, script, "plain.txt");
+    assert_eq!(
+        plain.trim(),
+        "[%CLAUDE_CODE_OAUTH_TOKEN%]",
+        "a start that did not ask"
+    );
 }
 
 /// A station this runner did not make: nothing is prepared or journaled.
