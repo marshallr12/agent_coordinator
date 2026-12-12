@@ -114,6 +114,119 @@ fn the_recorded_harness_reviews_through_the_shim_into_its_candidate() {
     in_a_new_session("reviewer");
 }
 
+/// Names a directory that holds a native Git for Windows: `bin\git.exe`
+/// and the libraries beside it.
+const GIT: &str = "AGENTC_TEST_GIT";
+
+/// What the pinned shell runs in a launch to show Git at work there: a
+/// repository, a commit, and a bundle of it.
+const GIT_PROBE: &str = "git --version; echo version=$?; git init -q repo; echo init=$?; \
+    cd repo; echo hi > a.txt; git add a.txt; echo add=$?; \
+    git -c user.name=t -c user.email=t@example.invalid commit -q -m first; echo commit=$?; \
+    git rev-parse --verify -q HEAD >/dev/null; echo head=$?; \
+    git bundle create -q ../b.bundle HEAD; echo bundle=$?; \
+    git -c core.hooksPath=/dev/null status --short; echo status=$?";
+
+/// Copies `git.exe` and the libraries beside it from the tree [`GIT`]
+/// names into `tools\git\bin`, and returns that directory.
+fn git_tools(tools: &Path) -> PathBuf {
+    let from = PathBuf::from(std::env::var_os(GIT).unwrap()).join("bin");
+    let to = tools.join("git").join("bin");
+    std::fs::create_dir_all(&to).unwrap();
+    for entry in std::fs::read_dir(&from).unwrap().flatten() {
+        let name = entry.file_name().to_string_lossy().to_lowercase();
+        if name == "git.exe" || name.ends_with(".dll") {
+            std::fs::copy(entry.path(), to.join(entry.file_name())).unwrap();
+        }
+    }
+    to
+}
+
+/// Test (git): runs [`GIT_PROBE`] with the pinned shell in a launch whose
+/// tool directory holds Git, and returns what it printed.
+fn git_in_a_launch() -> String {
+    use agentc_supervisor::host_runtime::windows::process::Command;
+    let dir = tempfile::Builder::new()
+        .prefix("agentc-git-")
+        .tempdir_in("C:\\")
+        .unwrap();
+    let (trees, mut launcher) = (Trees::new(&dir), Launcher::new().unwrap());
+    let launch = prepare(&mut launcher, &trees, "git");
+    // Git reads the attributes of every directory above its repository,
+    // from the drive's root down, and fails at the first it may not read.
+    // A launch may read none below `C:\Users` or `C:\ProgramData`, so the
+    // launch is made below a directory of the drive's root, on which its
+    // package is granted that one right.
+    let grant = format!("*{}:(RA)", launch.package);
+    let mut icacls = std::process::Command::new("icacls");
+    let granted = icacls
+        .arg(dir.path())
+        .args(["/grant", &grant])
+        .output()
+        .unwrap();
+    assert!(granted.status.success(), "{granted:?}");
+    let tools = client_tools(&trees, &[&launch.package]);
+    std::fs::copy(std::env::var_os(SHELL).unwrap(), tools.join("sh.exe")).unwrap();
+    let (git, work) = (git_tools(&tools), launch.spec.work.clone());
+    let root = std::env::var("SystemRoot").unwrap();
+    let path = format!("{};{};{root}\\System32", git.display(), tools.display());
+    let home = work.display().to_string();
+    let pairs = [
+        ("PATH", path),
+        ("SystemRoot", root),
+        ("LOCALAPPDATA", home.clone()),
+        ("HOME", home.clone()),
+        ("USERPROFILE", home),
+        // An elevated test session's files belong to Administrators.
+        ("GIT_CONFIG_COUNT", "1".into()),
+        ("GIT_CONFIG_KEY_0", "safe.directory".into()),
+        ("GIT_CONFIG_VALUE_0", "*".into()),
+    ];
+    let command = Command {
+        argv: vec![
+            tools.join("sh.exe").display().to_string(),
+            "-c".into(),
+            GIT_PROBE.into(),
+        ],
+        environment: pairs.into_iter().map(|(k, v)| (k.to_owned(), v)).collect(),
+        directory: work,
+        output: trees.at("git.log"),
+    };
+    launcher.start(&launch.id, &command, &[]).unwrap();
+    let seen = launcher
+        .observe(&launch.id, Duration::from_secs(60))
+        .unwrap();
+    let said = std::fs::read_to_string(&command.output).unwrap_or_default();
+    launcher.cleanup(&launch.id).unwrap();
+    for step in [
+        "version", "init", "add", "commit", "head", "bundle", "status",
+    ] {
+        assert!(
+            said.contains(&format!("{step}=0")),
+            "{step} failed ({seen:?}): {said}"
+        );
+    }
+    said.replace('\n', " | ")
+}
+
+/// A native Git, with no shell of its own, runs in a launch with
+/// `registryRead` alone: it makes a repository, commits and bundles the
+/// commit, which is what an implementer needs to hand a candidate to the
+/// publication broker. It does so only where the launch may read the
+/// attributes of every directory above the repository: seen 2026-12-12,
+/// below a temporary directory in the user's profile `git init` failed
+/// with "unable to create directory" and every other command with
+/// "failed to stat" the first such directory. It needs the Git tree named by [`GIT`] and the
+/// pinned shell named by [`SHELL`]; without them it checks nothing.
+#[test]
+fn a_native_git_commits_and_bundles_in_a_launch() {
+    if std::env::var_os(GIT).is_none() || std::env::var_os(SHELL).is_none() {
+        eprintln!("{GIT} or {SHELL} is not set: NOTHING was checked");
+        return;
+    }
+    in_a_new_session("git");
+}
+
 /// The child's side. Ignored so that it runs only when a test above starts
 /// it, with its role, in a new logon session or inside a launch.
 #[test]
@@ -125,6 +238,7 @@ fn child_in_a_new_logon_session() {
         "lost" => lost(),
         "harness" => harness::behind_the_bridge(),
         "reviewer" => harness::through_the_shim(),
+        "git" => git_in_a_launch(),
         "client" => client(),
         other => panic!("no such role: {other}"),
     });
