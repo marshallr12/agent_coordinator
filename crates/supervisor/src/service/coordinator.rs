@@ -32,6 +32,7 @@ use std::sync::Arc;
 mod access;
 pub mod candidates;
 pub mod launch_calls;
+pub mod reviews;
 pub use access::{Access, ProcessCli, ServiceApi};
 
 /// The CLI's exit code for an HTTP 409: the attempt is no longer active.

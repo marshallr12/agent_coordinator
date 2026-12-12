@@ -170,7 +170,16 @@ fn an_implementer_is_staged_its_settings_and_its_prefix_and_a_reviewer_its_setti
         script.contains(&format!(r"--clone '{}\clone'", work.display())),
         "{script}"
     );
-    let reviewers = planner(Role::Reviewer).staged(&launch).unwrap();
+    let unnamed = planner(Role::Reviewer).staged(&launch).unwrap_err();
+    assert!(unnamed.to_string().contains("no candidate"), "{unnamed:#}");
+    let reviewed = Reviewed::default();
+    let candidate = super::super::launch_clone::At::Candidate {
+        reference: "r".into(),
+        revision: "c".into(),
+    };
+    reviewed.name(launch.session_id, candidate);
+    let reviewer = planner(Role::Reviewer).reviewing(reviewed);
+    let reviewers = reviewer.staged(&launch).unwrap();
     assert_eq!(reviewers.len(), 1);
     assert_eq!(reviewers[0].0, Staged::RoleSettings);
 }

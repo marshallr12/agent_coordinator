@@ -18,8 +18,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
-/// Where the publication broker writes candidates.
-const CANDIDATE_REF_PREFIX: &str = "refs/agent-coordinator/candidates/";
+use crate::service::coordinator::launch_calls::submit::CANDIDATE_REFS;
 
 /// The name of an implementer launch's clone in its working directory.
 pub const CLONE_DIR: &str = "clone";
@@ -67,14 +66,17 @@ pub fn run(wanted: &Wanted) -> Result<String> {
 
 /// Whether `reference` is a candidate ref of plain path characters.
 fn plain_candidate(reference: &str) -> bool {
-    let rest = reference.strip_prefix(CANDIDATE_REF_PREFIX);
+    let rest = reference.strip_prefix(CANDIDATE_REFS);
+    let rest = rest.and_then(|rest| rest.strip_prefix('/'));
     rest.is_some_and(|rest| plain_branch(rest) && !rest.contains(".."))
 }
 
 /// Checks out the candidate at `reference`, which must be the commit
 /// `revision`, in `dest`: a reviewer's source tree, which exists and is
 /// empty. Only that ref's history is fetched, and nothing is configured:
-/// the tree is read, never committed in.
+/// the tree is read, never committed in. What is checked out is not yet
+/// judged, so no filter, hook or setting of the host's Git is applied to
+/// it ([`check_out`]).
 pub fn candidate(origin: &Origin, (reference, revision): (&str, &str), dest: &Path) -> Result<()> {
     ensure!(
         plain_candidate(reference),
@@ -91,7 +93,26 @@ pub fn candidate(origin: &Origin, (reference, revision): (&str, &str), dest: &Pa
         fetched == revision,
         "the candidate ref moved from {revision} to {fetched}"
     );
-    clone::git_output(dest, &["checkout", "--quiet", "--detach", revision]).map(|_| ())
+    check_out(dest, revision)
+}
+
+/// Checks `revision` out in `tree` with the repository's own settings
+/// only: the system's and the account's Git settings are not read, so a
+/// filter the candidate's attributes name (Git LFS, which the system's
+/// settings define and which would go to a server the candidate chose)
+/// does not exist, and no hook runs.
+fn check_out(tree: &Path, revision: &str) -> Result<()> {
+    let mut git = std::process::Command::new("git");
+    let quiet = ["-c", "core.hooksPath=", "-c", "core.fsmonitor=false"];
+    git.current_dir(tree).args(quiet);
+    git.args(["checkout", "--quiet", "--detach", revision]);
+    git.env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "NUL");
+    let run = git.env("GIT_TERMINAL_PROMPT", "0").output();
+    let output = run.context("run git")?;
+    let said = String::from_utf8_lossy(&output.stderr);
+    ensure!(output.status.success(), "git checkout: {}", said.trim());
+    Ok(())
 }
 
 /// The repository a runner clones from and the identity its launches
@@ -194,7 +215,7 @@ mod tests {
         git(&work, &["add", "change.txt"]);
         git(&work, &["commit", "--quiet", "-m", "change"]);
         let url = root.join("remote.git").display().to_string();
-        let pushed = format!("HEAD:{CANDIDATE_REF_PREFIX}t1/l1");
+        let pushed = format!("HEAD:{CANDIDATE_REFS}/t1/l1");
         git(&work, &["push", "--quiet", &url, &pushed]);
         let origin = Origin {
             url,
@@ -208,7 +229,7 @@ mod tests {
     fn a_reviewers_tree_is_the_candidate_only_while_its_ref_names_that_commit() {
         let dir = tempfile::tempdir().unwrap();
         let (origin, revision) = published(dir.path());
-        let reference = format!("{CANDIDATE_REF_PREFIX}t1/l1");
+        let reference = format!("{CANDIDATE_REFS}/t1/l1");
         let tree = dir.path().join("source");
         std::fs::create_dir(&tree).unwrap();
         let at = At::Candidate {
@@ -232,7 +253,7 @@ mod tests {
         for bad in [
             "refs/heads/main",
             "--upload-pack=x",
-            &format!("{CANDIDATE_REF_PREFIX}a/../b"),
+            &format!("{CANDIDATE_REFS}/a/../b"),
         ] {
             let refused = candidate(&origin, (bad, &revision), &dir.path().join("bad"));
             assert!(refused.is_err(), "{bad} was fetched");

@@ -1,0 +1,402 @@
+//! A review driven through a fake coordinator, CLI and host.
+use super::*;
+use crate::host_runtime::{LaunchIdentity, Recovery, Removed, StartIntent};
+use crate::run_loop::RunConfig;
+use crate::run_loop::record::LaunchRecord;
+use crate::run_loop::review::ReviewOutcome;
+use std::sync::Mutex;
+
+/// The candidate ref of the offered submission.
+const REFERENCE: &str = "refs/agent-coordinator/candidates/t1/l1";
+
+/// What the fakes saw, in order.
+type Seen = Arc<Mutex<Vec<String>>>;
+
+/// The commit of the offered submission's candidate.
+fn revision() -> String {
+    "c".repeat(40)
+}
+
+/// A coordinator that offers one review of a submission naming
+/// `reference` as its candidate.
+struct Offers {
+    reference: Value,
+}
+
+impl ReviewApi for Offers {
+    fn next_review(&self, _project: &str, exclude: &[String]) -> Result<Value> {
+        if exclude.contains(&"s1".to_owned()) {
+            return Ok(json!({"action": null}));
+        }
+        let body = json!({"expected_submission_id": "s1",
+            "expected_project_policy_revision": 3, "expected_workflow_policy_revision": 5});
+        Ok(
+            json!({"action": {"kind": "claim_review", "activity_id": "a1",
+            "subject_task_id": "t1", "title": "A task", "call": {"body": body}}}),
+        )
+    }
+
+    fn read(&self, _project: &str, path: &str) -> Result<Value> {
+        match path {
+            "tasks/t1/workflow" => Ok(json!({"submission": {"id": "s1",
+                "candidate_ref": self.reference, "candidate_revision": revision(),
+                "base_revision": "b".repeat(40)}})),
+            "tasks/t1" => Ok(json!({"acceptance_criteria": ["It works"]})),
+            "workflow-activities/a1" => {
+                Ok(json!({"activity": {"current_attempt": {"id": "at9", "generation": 4}}}))
+            }
+            other => bail!("unexpected read of {other}"),
+        }
+    }
+}
+
+/// A CLI that records each run and answers a claim with `claim`.
+struct Recording {
+    seen: Seen,
+    claim: Value,
+}
+
+impl Cli for Recording {
+    fn run(&self, session: &str, args: &[String], input: &[u8]) -> Result<CliOutput> {
+        let input = String::from_utf8_lossy(input);
+        let line = format!("cli {} | {input} | {session}", args.join(" "));
+        self.seen.lock().unwrap().push(line);
+        let claiming = args[..2] == ["reviews", "claim"];
+        let answer = if claiming {
+            self.claim.clone()
+        } else {
+            json!({"data": {}})
+        };
+        let stdout = serde_json::to_vec(&answer)?;
+        Ok(CliOutput {
+            code: Some(0),
+            stdout,
+            stderr: Vec::new(),
+        })
+    }
+}
+
+/// A host whose launch ends after `looks` looks and wrote `output`.
+struct Scripted {
+    seen: Seen,
+    looks: u32,
+    output: String,
+}
+
+impl Scripted {
+    /// Records `what` about `launch`.
+    fn note(&self, what: &str, launch: &Launch) {
+        let line = format!("host {what} {}", launch.session_id);
+        self.seen.lock().unwrap().push(line);
+    }
+}
+
+impl HostRuntime for Scripted {
+    fn prepare(&mut self, launch: &Launch) -> Result<StartIntent> {
+        self.note("prepare", launch);
+        Ok(StartIntent::default())
+    }
+
+    fn start(&mut self, launch: &Launch) -> Result<LaunchIdentity> {
+        self.note("start", launch);
+        Ok(LaunchIdentity {
+            pid: 1,
+            started: None,
+        })
+    }
+
+    fn observe(&mut self, _launch: &Launch) -> Observation {
+        if self.looks == 0 {
+            return Observation::Exited { code: 0 };
+        }
+        self.looks -= 1;
+        Observation::Running
+    }
+
+    fn request_stop(&mut self, _launch: &Launch) {}
+
+    fn terminate(&mut self, launch: &Launch) {
+        self.note("terminate", launch);
+    }
+
+    fn recover(&self, _record: &LaunchRecord, _now_ms: i64) -> Recovery {
+        Recovery::Ended
+    }
+
+    fn cleanup(&mut self, launch: &Launch) -> Result<Removed> {
+        self.note("cleanup", launch);
+        Ok(Removed::Launch)
+    }
+
+    fn stage_prompt(&mut self, _launch: &Launch, prompt: &str) -> Result<()> {
+        let titled = prompt.contains("<task-title>A task</task-title>");
+        let line = format!(
+            "host prompt titled={titled} data={}",
+            prompt.contains("\"s1\"")
+        );
+        self.seen.lock().unwrap().push(line);
+        Ok(())
+    }
+
+    fn output(&self, _launch: &Launch) -> Option<Vec<u8>> {
+        Some(self.output.clone().into_bytes())
+    }
+}
+
+/// Clean clones that are a directory with one file.
+struct Made(Seen);
+
+impl Checkouts for Made {
+    fn make(&self, dest: &Path) -> Result<()> {
+        std::fs::create_dir_all(dest)?;
+        std::fs::write(dest.join("file"), "x")?;
+        self.0.lock().unwrap().push("checkout made".to_owned());
+        Ok(())
+    }
+}
+
+/// An event stream ending in an approval of the one criterion.
+fn approval() -> String {
+    let verdict = json!({"decision": "approve", "summary": "Checked.", "findings": [],
+        "criteria_evidence": [{"criterion": "It works", "evidence": "ran it"}],
+        "amendment_decision": null});
+    let result = json!({"type": "result", "structured_output": verdict});
+    format!("{}\n{result}\n", json!({"type": "system"}))
+}
+
+/// What a test varies.
+struct Case {
+    reference: Value,
+    claim: Value,
+    looks: u32,
+    output: String,
+    go_on: bool,
+}
+
+impl Default for Case {
+    fn default() -> Self {
+        let claim = json!({"data": {"attempt": {"id": "at1", "generation": 2}}});
+        let (reference, output) = (json!(REFERENCE), approval());
+        Self {
+            reference,
+            claim,
+            looks: 2,
+            output,
+            go_on: true,
+        }
+    }
+}
+
+/// The reviewer of `case`, what its fakes saw, and where its clean clones
+/// are made.
+fn reviewer(case: Case) -> (HostReviewer<Scripted, Recording>, Seen, tempfile::TempDir) {
+    let (seen, work) = (Seen::default(), tempfile::tempdir().unwrap());
+    let named = seen.clone();
+    let name: Naming = Box::new(move |_session, candidate| {
+        named.lock().unwrap().push(format!("named {candidate:?}"));
+    });
+    let go_on = case.go_on;
+    let parts = Parts {
+        project: "p1".into(),
+        api: Arc::new(Offers {
+            reference: case.reference,
+        }),
+        checkouts: Box::new(Made(seen.clone())),
+        work: work.path().to_owned(),
+        workstation: "ws".into(),
+        name,
+        tick: Box::new(move || go_on),
+        config: Config::default(),
+    };
+    let host = Scripted {
+        seen: seen.clone(),
+        looks: case.looks,
+        output: case.output,
+    };
+    let cli = Recording {
+        seen: seen.clone(),
+        claim: case.claim,
+    };
+    (HostReviewer::new(host, cli, parts), seen, work)
+}
+
+/// What the fakes saw, each line cut before the session id.
+fn lines(seen: &Seen) -> Vec<String> {
+    let seen = seen.lock().unwrap();
+    let cut = |line: &String| match line.strip_prefix("host ") {
+        Some(rest) if !rest.starts_with("prompt") => {
+            format!("host {}", rest.split(' ').next().unwrap_or_default())
+        }
+        _ => line
+            .rsplit_once(" | ")
+            .map_or(line.clone(), |(kept, _)| kept.to_owned()),
+    };
+    seen.iter().map(cut).collect()
+}
+
+#[test]
+fn a_review_is_claimed_in_a_clean_clone_run_at_the_host_and_decided() {
+    let (mut reviewer, seen, work) = reviewer(Case::default());
+    let outcome = review::review(&mut reviewer, &RunConfig::default());
+    let decided = ReviewOutcome::Decided {
+        activity: "a1".into(),
+        decision: "approved".into(),
+    };
+    assert_eq!(outcome, decided);
+    let lines = lines(&seen);
+    assert_eq!(lines[0], "checkout made");
+    assert_eq!(
+        lines[1],
+        format!("cli connect --harness={HARNESS} --workstation=ws | ")
+    );
+    let claim = &lines[2];
+    assert!(
+        claim.starts_with("cli reviews claim --activity=a1 --submission=s1"),
+        "{claim}"
+    );
+    assert!(claim.contains("--project-policy-revision=3 --workflow-policy-revision=5"));
+    assert!(
+        claim.contains("--review-independence=distinct_launch"),
+        "{claim}"
+    );
+    let named = format!("named Some((\"{REFERENCE}\", \"{}\"))", revision());
+    let run = [
+        &named,
+        "host prepare",
+        "host prompt titled=true data=true",
+        "host start",
+    ];
+    assert_eq!(lines[3..7], run);
+    assert_eq!(lines[7..9], ["host cleanup", "named None"]);
+    let decide = &lines[9];
+    let authority = "cli reviews decide --activity=a1 --attempt=at1 --generation=2";
+    assert!(decide.starts_with(authority), "{decide}");
+    assert!(decide.contains("--submission=s1 --input=- | {"), "{decide}");
+    assert!(decide.contains("\"decision\":\"approved\""), "{decide}");
+    assert!(
+        !decide.contains("submission_id"),
+        "the CLI adds the submission: {decide}"
+    );
+    assert_eq!(
+        std::fs::read_dir(work.path()).unwrap().count(),
+        0,
+        "a clone was left"
+    );
+}
+
+#[test]
+fn one_session_claims_runs_and_decides_and_it_is_the_launchs() {
+    let (mut reviewer, seen, _work) = reviewer(Case::default());
+    review::review(&mut reviewer, &RunConfig::default());
+    let seen = seen.lock().unwrap();
+    let session = seen[1].rsplit(' ').next().unwrap();
+    assert!(Uuid::parse_str(session).is_ok(), "{session}");
+    let of_session = |line: &&String| line.ends_with(session);
+    let with_session = seen.iter().filter(of_session).count();
+    assert_eq!(
+        with_session, 6,
+        "connect, claim, prepare, start, cleanup, decide: {seen:?}"
+    );
+}
+
+#[test]
+fn a_submission_without_a_candidate_of_this_host_is_refused_before_any_claim() {
+    for reference in [
+        json!("refs/heads/main"),
+        json!(null),
+        json!(format!("{CANDIDATE_REFS}x/t")),
+    ] {
+        let case = Case {
+            reference,
+            ..Case::default()
+        };
+        let (mut reviewer, seen, _work) = reviewer(case);
+        let settings = RunConfig::default();
+        let outcome = review::review(&mut reviewer, &settings);
+        assert!(matches!(outcome, ReviewOutcome::Failed(_)), "{outcome:?}");
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "something was claimed or run"
+        );
+        let held = review::review(&mut reviewer, &settings);
+        assert_eq!(held, ReviewOutcome::Idle, "the submission is passed over");
+    }
+}
+
+#[test]
+fn a_launch_without_a_verdict_releases_the_review() {
+    let case = Case {
+        output: "{\"type\":\"system\"}\n".into(),
+        ..Case::default()
+    };
+    let (mut reviewer, seen, _work) = reviewer(case);
+    let outcome = review::review(&mut reviewer, &RunConfig::default());
+    assert!(
+        matches!(outcome, ReviewOutcome::Requeued { .. }),
+        "{outcome:?}"
+    );
+    let lines = lines(&seen);
+    let last = lines.last().unwrap();
+    let release = "cli reviews release --activity=a1 --attempt=at1 --generation=2 --input=- | ";
+    assert!(last.starts_with(release), "{last}");
+    assert!(lines.contains(&"host cleanup".to_owned()), "{lines:?}");
+}
+
+#[test]
+fn a_stopping_host_ends_the_launch_and_releases_the_review() {
+    let case = Case {
+        go_on: false,
+        looks: 5,
+        ..Case::default()
+    };
+    let (mut reviewer, seen, _work) = reviewer(case);
+    let outcome = review::review(&mut reviewer, &RunConfig::default());
+    assert!(
+        matches!(outcome, ReviewOutcome::Requeued { .. }),
+        "{outcome:?}"
+    );
+    let lines = lines(&seen);
+    let ended = lines
+        .iter()
+        .position(|line| line == "host terminate")
+        .unwrap();
+    assert_eq!(lines[ended + 1..ended + 3], ["host cleanup", "named None"]);
+    assert!(
+        lines.last().unwrap().starts_with("cli reviews release"),
+        "{lines:?}"
+    );
+}
+
+#[test]
+fn a_launch_past_its_limit_is_ended() {
+    let case = Case {
+        looks: u32::MAX,
+        ..Case::default()
+    };
+    let (reviewer, seen, _work) = reviewer(case);
+    let mut reviewer = reviewer.within(Duration::ZERO);
+    let outcome = review::review(&mut reviewer, &RunConfig::default());
+    assert!(
+        matches!(outcome, ReviewOutcome::Requeued { .. }),
+        "{outcome:?}"
+    );
+    assert!(lines(&seen).contains(&"host terminate".to_owned()));
+}
+
+#[test]
+fn a_claim_reply_that_names_no_attempt_releases_what_the_activity_holds() {
+    let case = Case {
+        claim: json!({"data": {}}),
+        ..Case::default()
+    };
+    let (mut reviewer, seen, _work) = reviewer(case);
+    let outcome = review::review(&mut reviewer, &RunConfig::default());
+    assert!(matches!(outcome, ReviewOutcome::Failed(_)), "{outcome:?}");
+    let lines = lines(&seen);
+    let release = "cli reviews release --activity=a1 --attempt=at9 --generation=4 --input=- | ";
+    assert!(lines.last().unwrap().starts_with(release), "{lines:?}");
+    assert!(
+        !lines.iter().any(|line| line.starts_with("host")),
+        "a launch ran: {lines:?}"
+    );
+}

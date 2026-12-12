@@ -84,6 +84,7 @@ impl Credential {
             origin: self.origin.clone(),
             token: self.token.clone(),
             gate: self.gate.clone(),
+            git: None,
         }
     }
 }
@@ -212,6 +213,20 @@ impl Api for ServiceApi {
     }
 }
 
+impl super::reviews::ReviewApi for ServiceApi {
+    fn next_review(&self, project: &str, exclude: &[String]) -> Result<Value> {
+        let held = ("exclude_submissions", exclude);
+        let call = crate::shadow::fetch_next(&self.client, project, "reviewer", held);
+        self.runtime.block_on(call)
+    }
+
+    fn read(&self, project: &str, path: &str) -> Result<Value> {
+        let path = format!("/api/v1/projects/{project}/{path}");
+        let call = crate::shadow::get_data(&self.client, &path, &[]);
+        self.runtime.block_on(call)
+    }
+}
+
 /// The pinned coordinator CLI, run as a child of the supervisor. A clone
 /// shares the original's gate.
 #[derive(Debug, Clone)]
@@ -222,9 +237,26 @@ pub struct ProcessCli {
     origin: String,
     token: Secret,
     gate: Arc<Mutex<()>>,
+    /// The directory holding Git, put first on the CLI's `PATH`; `None`
+    /// leaves the service's own `PATH`.
+    git: Option<PathBuf>,
 }
 
 impl ProcessCli {
+    /// This CLI, finding Git in `directory` first: `reviews claim` runs
+    /// Git to verify a candidate, and a service's `PATH` names none.
+    pub fn with_git(mut self, directory: &Path) -> Self {
+        self.git = Some(directory.to_owned());
+        self
+    }
+
+    /// The `PATH` with the Git directory first, when one is named.
+    fn path(&self) -> Option<std::ffi::OsString> {
+        let rest = std::env::var_os("PATH").unwrap_or_default();
+        let first = std::iter::once(self.git.clone()?);
+        std::env::join_paths(first.chain(std::env::split_paths(&rest))).ok()
+    }
+
     /// The arguments every call starts with: JSON output, the launch's
     /// session, the protected state and the written binding.
     fn global(&self, session: &str) -> Vec<String> {
@@ -242,6 +274,9 @@ impl ProcessCli {
         let kept = KEPT.iter().filter_map(|k| Some((*k, std::env::var_os(k)?)));
         command.envs(kept);
         command.env(TOKEN, &self.token.0).env(ORIGIN, &self.origin);
+        if let Some(path) = self.path() {
+            command.env("PATH", path);
+        }
         command.stdin(Stdio::piped()).stdout(Stdio::piped());
         command.stderr(Stdio::piped());
         no_window(&mut command);

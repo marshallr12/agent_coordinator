@@ -21,6 +21,20 @@ use anyhow::{Context, Result, bail, ensure};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// Clean clones of one repository at `branch`, for the CLI's check of a
+/// candidate before a review is claimed.
+#[derive(Debug, Clone)]
+pub struct CleanClones {
+    pub reader: RemoteCandidates,
+    pub branch: String,
+}
+
+impl super::reviews::Checkouts for CleanClones {
+    fn make(&self, dest: &Path) -> Result<()> {
+        self.reader.clean_clone(&self.branch, dest)
+    }
+}
+
 /// The ref a candidate is fetched to in the host's repository.
 const FETCHED: &str = "refs/agentc/fetched";
 /// How long a transfer may stall before Git gives up on it.
@@ -83,6 +97,35 @@ impl RemoteCandidates {
             );
         }
         Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    }
+
+    /// Clones `branch`'s newest commit, and nothing older, into `dest`:
+    /// the clean clone the coordinator CLI verifies a candidate in before
+    /// a review is claimed. No filter of the host's Git runs on what is
+    /// checked out.
+    fn clean_clone(&self, branch: &str, dest: &Path) -> Result<()> {
+        self.prepare()?;
+        let dest = dest.to_str().context("the clone's path is not text")?;
+        let plain = [
+            "-c",
+            "filter.lfs.smudge=",
+            "-c",
+            "filter.lfs.process=",
+            "-c",
+            "filter.lfs.required=false",
+        ];
+        let clone = [
+            "clone",
+            "--quiet",
+            "--no-tags",
+            "--depth=1",
+            "--branch",
+            branch,
+            "--",
+            &self.url,
+            dest,
+        ];
+        self.git(&[&plain[..], &clone[..]].concat()).map(drop)
     }
 
     /// Makes the bare repository unless it is there.

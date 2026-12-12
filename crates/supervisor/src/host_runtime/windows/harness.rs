@@ -509,8 +509,12 @@ impl super::Planner for Harnessed {
     }
 
     /// The role's settings and, for an implementer, its prefix script. A
-    /// reviewer's prefix is written by its runner with its candidate.
+    /// reviewer's prefix is written by its runner with its candidate. A
+    /// reviewer launch nothing named a candidate for is refused here,
+    /// while it is being prepared: it would judge an empty tree.
     fn staged(&self, launch: &Launch) -> Result<Vec<(Staged, String)>> {
+        let named = self.role != Role::Reviewer || self.clone_at(launch).is_some();
+        ensure!(named, "no candidate was named for this reviewer launch");
         let mut files = vec![(Staged::RoleSettings, settings(self.role))];
         if self.role == Role::Implementer {
             let script = self.prefix_script(&self.paths(launch));
