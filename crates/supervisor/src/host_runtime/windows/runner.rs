@@ -1068,14 +1068,33 @@ fn remove_directories(entry: &Entry) -> Result<()> {
         .flat_map(|c| [&c.control, &c.work, &c.source]);
     let own = [&entry.control, &entry.work].into_iter().flatten();
     for directory in own.chain(candidate) {
-        match std::fs::remove_dir_all(directory) {
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                Err(error).with_context(|| format!("remove {}", directory.display()))?;
-            }
-            _ => {}
-        }
+        remove_tree(directory, std::thread::sleep)
+            .with_context(|| format!("remove {}", directory.display()))?;
     }
     Ok(())
+}
+
+/// A sharing violation can outlast an empty job. Allow up to 630 ms of
+/// backoff per tree, then return the last error so the journal stays intact.
+fn remove_tree(path: &Path, mut wait: impl FnMut(Duration)) -> std::io::Result<()> {
+    use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
+
+    let mut delays = [10, 20, 40, 80, 160, 320].into_iter();
+    loop {
+        let Err(error) = std::fs::remove_dir_all(path) else {
+            return Ok(());
+        };
+        if error.kind() == std::io::ErrorKind::NotFound {
+            return Ok(());
+        }
+        if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32)
+            && let Some(ms) = delays.next()
+        {
+            wait(Duration::from_millis(ms));
+            continue;
+        }
+        return Err(error);
+    }
 }
 
 impl Ledger for Runner {
@@ -1547,6 +1566,58 @@ mod tests {
         let entry = purpose.entry(launch, "agentc.test".into(), &prepared);
         runner.journal.save(&entry).unwrap();
         runner.mine.insert(launch.to_owned());
+    }
+
+    /// Hold a directory open without sharing delete access.
+    fn lock_directory(path: &Path) -> std::fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        };
+
+        std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+            .unwrap()
+    }
+
+    #[test]
+    fn removal_retries_after_a_sharing_violation() {
+        let tree = tempfile::tempdir().unwrap();
+        let mut lock = Some(lock_directory(tree.path()));
+        remove_tree(tree.path(), |_| drop(lock.take().unwrap())).unwrap();
+        assert!(lock.is_none());
+        assert!(!tree.path().try_exists().unwrap());
+    }
+
+    #[test]
+    fn cleanup_reports_a_persistent_lock_and_keeps_the_entry_for_retry() {
+        let state = tempfile::tempdir().unwrap();
+        let mut runner = Runner::new(state.path()).unwrap();
+        let launch = unique("locked");
+        held(&mut runner, &launch, &[]);
+        let work = tempfile::tempdir().unwrap();
+        let mut entry = runner.entry(&launch).unwrap();
+        entry.work = Some(work.path().to_owned());
+        runner.journal.save(&entry).unwrap();
+
+        let lock = lock_directory(work.path());
+        let failed = answer(runner.cleanup(&launch, true));
+        assert_eq!(failed["ok"], false, "{failed}");
+        assert!(
+            failed["error"]
+                .as_str()
+                .unwrap()
+                .contains(&work.path().display().to_string())
+        );
+        assert_eq!(runner.entry(&launch).unwrap(), entry);
+        drop(lock);
+        let cleaned = runner.cleanup(&launch, true).unwrap();
+        assert_eq!(cleaned["directories_removed"], true);
+        assert!(!work.path().try_exists().unwrap());
+        assert!(runner.journal.load(&launch).is_none());
     }
 
     /// A `start` request for `launch` with `environment`.
