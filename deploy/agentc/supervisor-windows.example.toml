@@ -179,8 +179,10 @@
 # which must be the project's and readable without a credential.
 [windows_supervisor.harness]
 # enabled = false
-# The directory holding claude.exe, sh.exe, bash.exe and a copy of
-# agentc-supervisor.exe, which every launch may read and run.
+# The pinned tools: claude.exe, sh.exe, bash.exe, Git and a copy of
+# agentc-supervisor.exe, which every launch may read and run. `windows-host
+# pin-tools` fills it and writes tool-pins.json beside it; no launch is made
+# while the two differ or anyone but an administrator may change either.
 # tools_dir = 'C:\Program Files\agentc\tools'
 # Where the runners make launch directories: a directory of the drive's root
 # whose attributes less-privileged packages may read, because Git reads the
@@ -189,8 +191,11 @@
 # launch_root = 'C:\agentc-launches'
 # The directory holding git.exe and the libraries it loads. It is on every
 # launch's PATH, a runner clones with it and the supervisor reads candidates
-# with it. The Git is the owner's choice and is not pinned.
+# with it. It must be below tools_dir, whose pins cover it.
 # git_dir = 'C:\Program Files\agentc\tools\git\bin'
+# The mirror of the repository: the supervisor takes each launch's commit
+# into it, and the runners make their clones from it and from nowhere else.
+# mirror = 'C:\ProgramData\agentc\mirror.git'
 # The workstation the launches' coordinator sessions are connected from.
 # Empty: this computer's name.
 # workstation = ""
@@ -239,6 +244,36 @@
 # udp = {}
 # dns_name = ""
 # control = false
+
+# The tool round of step 8g: run once, instead of taking work. One
+# implementer launch and, when a candidate is named, one reviewer launch are
+# made as a harness launch is, from the pinned tools, the mirror and the
+# [windows_supervisor.harness] directories, with the probe fixture's
+# `workspace` mode in place of the harness. The judged rows are written to
+# `evidence`. Never enabled together with the stand-in, a coordinator or the
+# role probe.
+[windows_supervisor.tool_probe]
+# enabled = false
+# The fixture's file name in tools_dir.
+# fixture = "fixture.exe"
+# The round's evidence. While this file exists the round is not run again.
+# evidence = 'C:\ProgramData\agentc\supervisor\tool-probe-evidence.json'
+# The branch of [windows_publication] remote the implementer's clone is at.
+# branch = "main"
+# A published candidate's ref and its commit, for the reviewer launch, which
+# needs reviewer_runner_sid. Empty: no reviewer launch.
+# candidate_ref = ""
+# candidate_revision = ""
+# Text every launch's refusal must hold, for a round whose launches must be
+# refused. Empty: every launch must run and pass.
+# expect_refusal = ""
+# How long each prepared launch is held before its start, or until the file
+# beside the evidence ending in `.<role>.go` exists. 0 holds none.
+# hold_seconds = 0
+# How long a launch has to report its rows.
+# result_seconds = 240
+# More files no launch may change, by the name in their rows.
+# targets = {}
 
 # The bounds of every launch and how many launches run at once. Windows
 # holds the bounds through the launch's Job Object: a process past the count

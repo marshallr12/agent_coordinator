@@ -82,6 +82,7 @@ no credentials, which only a local remote accepts.
 | `--no-coordinator` | Turns the coordinator off again, and with it the reviewer credential. The credentials, the CLI and the CLI's state stay on disk, with their access lists, until `uninstall` removes them | |
 | `--implementer-provider-token-source PATH` | A file holding the implementer role's long-lived Claude token, the one `claude setup-token` prints. It is copied, never moved, shown or logged, to `runner-implementer\provider\claude-token`, which only the implementer runner's account can read. On its own: with or without a coordinator, on the first run or a later one | No implementer token |
 | `--reviewer-provider-token-source PATH` | The same for the reviewer role, copied to `runner-reviewer\provider\claude-token`, which only the reviewer runner's account can read. A host may enroll one role only | No reviewer token |
+| `--harness-directories` | Makes the mirror's directory and the launch root without a provider token, for an acceptance round of the pinned tools | Made with a provider token |
 | `--program-dir PATH` | Where the binary and the configuration go | `C:\Program Files\agentc` |
 | `--state-dir PATH` | The root of the services' state | `C:\ProgramData\agentc` |
 
@@ -216,13 +217,15 @@ have full control of all of them.
 | Directory | Who else | Holds |
 | --- | --- | --- |
 | `C:\Program Files\agentc` | `BUILTIN\Users`: read and execute | `agentc-supervisor.exe`, `supervisor.toml`, `agent-coordinator.exe` (only with a coordinator), and `releases\<sha256>\` with each kept release's binary and configuration |
+| `C:\Program Files\agentc\tools` | `BUILTIN\Users` and every less-privileged package: read and execute | The [pinned tools](#the-pinned-native-tools), which `pin-tools` puts there; `tool-pins.json` beside it records them |
 | `C:\ProgramData\agentc` | Nobody | The state tree |
 | `...\installer` | Nobody | `manifest.json`, `journal.jsonl`, `releases.json`, and `update.json` while an update is open |
 | `...\runner-implementer`, `...\runner-implementer\stand-in-launches`, `...\runner-implementer\probe-launches` | The implementer runner: modify | Its launch journal, `service.log`, stand-in and probe launch directories |
 | `...\runner-reviewer`, `...\runner-reviewer\probe-launches` | The reviewer runner: modify | Its launch journal, `service.log`, probe launch directories |
 | `...\runner-implementer\provider` | The implementer runner: read and execute | `claude-token`, the implementer's provider token (the implementer runner: read only). Only with an implementer provider token |
 | `...\runner-reviewer\provider` | The reviewer runner: read and execute | `claude-token`, the reviewer's provider token (the reviewer runner: read only). Only with a reviewer provider token |
-| `C:\agentc-launches` | Both runners: modify. Every less-privileged package: read the attributes of this directory alone, which Git in a launch needs | The provider harness's launch directories. Outside the state tree, at the root of its drive, named `<prefix>-launches`. Only with a provider token. A host with another prefix or state drive must name it as `launch_root` in `[windows_supervisor.harness]` |
+| `C:\agentc-launches` | Both runners: modify. Every less-privileged package: read the attributes of this directory alone, which Git in a launch needs | The provider harness's launch directories. Outside the state tree, at the root of its drive, named `<prefix>-launches`. Only with a provider token or `--harness-directories`. A host with another prefix or state drive must name it as `launch_root` in `[windows_supervisor.harness]` |
+| `...\mirror.git` | The supervisor: modify. Both runners: read and execute | The mirror every harness launch's clone is made from. Only with a provider token or `--harness-directories` |
 | `...\supervisor` | The supervisor: modify | Launch records, `heartbeat.json`, `service.log`, `unsubmitted.json`, and the coordinator loop's `ledger.jsonl` |
 | `...\supervisor\coordinator` | The supervisor: modify | `credentials.toml`, the implementer's credential (the supervisor: read only), the `binding.toml` the supervisor writes for the CLI, and `state\`, the CLI's session state and mutation journals, which the CLI restricts to the supervisor's account. Only with a coordinator |
 | `...\supervisor\coordinator\reviewer` | The supervisor: modify | `credentials.toml`, the reviewer's credential (the supervisor: read only). A `state\` the CLI makes here is restricted to the supervisor's account, and `uninstall` takes it back as it does the coordinator's. Only with a reviewer credential |
@@ -239,8 +242,9 @@ that it cannot open it and refuses to run if it can. The file you gave
 once the host works. The key stays registered with the App until you remove
 it there.
 
-A launch is meant to read nothing below `C:\Program Files\agentc`: it runs
-in an AppContainer, which a grant to Users does not reach. In the
+A launch is meant to read nothing below `C:\Program Files\agentc` but the
+pinned tools: it runs in an AppContainer, which a grant to Users does not
+reach. In the
 [step 7c run](windows-host-design.md#step-7c-owner-attended-installer-acceptance-on-miniair-2026-11-24)
 the installed runner's launch was refused the program directory and
 `supervisor.toml` with error 5; it tried only to list the one and read the
@@ -248,9 +252,9 @@ other.
 
 ## The pinned native tools
 
-The installer installs one program, `agentc-supervisor.exe`, and nothing
-else. The other native tools a host uses are the owner's to put on the
-machine, and the supervisor admits them by content, not by name:
+`install` installs one program, `agentc-supervisor.exe`, and nothing else.
+The other native tools a host uses are the owner's to bring, and they are
+admitted by content, not by name:
 
 | Tool | Used for | What is recorded |
 | --- | --- | --- |
@@ -258,11 +262,45 @@ machine, and the supervisor admits them by content, not by name:
 | busybox-w32 `sh` | The POSIX shell of a reviewer's candidate commands; Git Bash does not start in an AppContainer | BusyBox 1.39.0, release FRP-6354-g5f09fb446, SHA-256 `36b266923fc5765b42f5f981319f39568498fba60b53ccf26e8fc1e575e2a9a9` |
 | Claude Code | A reviewer harness | 2.1.326, SHA-256 `44e85ac6d3e36b924a0d631d3f69c13a6907491115d71e97c8eb6160c82b2aed`, kept outside the self-updating installation |
 
-The shell and the harness are admitted only when their SHA-256 matches the
-recorded one; another build is refused. No Windows driver starts a provider
-harness yet, so an installed host uses neither of them today. The design
-records how each was
+| Git for a launch | The supervisor's mirror, a runner's clones and Git inside a launch | 2.56.1.windows.2, the `git.exe` of Git for Windows' `ucrt64\bin`, SHA-256 `e7a4965b06aa75ac8f1ed6799e19567c30a268e4f12412e748d162c04414d0f0` |
+
+Another build of the shell, the harness or a launch's Git is refused. The
+design records how the shell and the harness were
 [evaluated](windows-host-design.md#a-posix-shell-that-starts-in-an-appcontainer-2026-11-16).
+
+A host whose supervisor makes harness launches, or the acceptance round of
+the tools, takes all of them from one pinned directory. Assemble it
+anywhere, with these names:
+
+```text
+owner-tools\sh.exe                                        the recorded busybox-w32
+owner-tools\bash.exe                                      the same file again
+owner-tools\claude.exe                                    the recorded Claude Code
+owner-tools\git\bin\git.exe                               ucrt64\bin\git.exe of Git for Windows
+owner-tools\git\bin\*.dll                                 the libraries beside it
+owner-tools\git\libexec\git-core\git-remote-https.exe    ucrt64\libexec\git-core, for an https:// remote
+```
+
+Then, with the supervisor and both runners stopped, in an elevated session:
+
+```text
+agentc-supervisor.exe windows-host pin-tools --source C:\path\to\owner-tools
+agentc-supervisor.exe windows-host check-tools
+```
+
+`pin-tools` copies the directory to `C:\Program Files\agentc\tools` with the
+supervisor program it is run from, gives it to the administrators and writes
+`C:\Program Files\agentc\tool-pins.json`, the SHA-256 of every file there.
+Everything in the directory is copied and pinned, so put nothing else in it.
+From then on no launch is made while a file differs from its pin, is missing
+or is extra, or while anyone but the system or an administrator may change a
+file, the directory or a directory above it. Run `pin-tools` again after you
+change a tool, and after every `update`, since the tools hold a copy of the
+supervisor program. `check-tools` exits 0 only when the tools are as pinned.
+
+`install --harness-directories` makes the mirror's directory and the launch
+root on a host without a provider token, which an acceptance round of the
+tools needs.
 
 ## The generated configuration and its defaults
 
@@ -579,7 +617,9 @@ These are not supported, and the installer does not make them so:
   Codex implementer and reviewer are all unsupported on a Windows host, as
   are browser, MCP and auxiliary tools. The design's
   [support matrix](windows-host-design.md#target-and-support-matrix) records
-  why.
+  why. A browser is refused: with a `[verification.<project>]` table for the
+  coordinator's project the supervisor stops at its start and says so in its
+  log. Have UI criteria reviewed on a Linux host.
 - WSL as a host, or as a fallback for a Windows host.
 - API billing in place of the owner's provider enrollment.
 - Editing `supervisor.toml`'s managed entries, or replacing the installed

@@ -75,11 +75,12 @@ covered by this prototype. A different build needs the same acceptance gates.
 | --- | --- | --- |
 | Python | Native CPython 3.14, stdlib ctypes probe driver | Experiment driver only |
 | Rust/Cargo | Rust 1.99.1, MSVC tools 14.51.36231 and Windows SDK 10.0.26100.0; offline, locked, isolated caches | **Demonstrated** in the prototype: the fixture crate builds and its tests pass inside both candidate boundaries. No worker profile is admitted and the workspace itself is untested |
-| Git | Native pinned Git, no hooks, disabled direct push | Unpinned. Since [step 8d](#step-8d-the-provider-harness-driver-2026-12-12) an owner-supplied native Git (2.56.1 in the tests) commits and bundles inside a launch whose directories are below a drive-root directory it may read the attributes of, and the runner clones with it. Pinning, a mirror and the hardened clone are step 8g |
+| Git | Native pinned Git, no hooks, disabled direct push | Unpinned. Since [step 8d](#step-8d-the-provider-harness-driver-2026-12-12) an owner-supplied native Git (2.56.1 in the tests) commits and bundles inside a launch whose directories are below a drive-root directory it may read the attributes of, and the runner clones with it. Since [step 8g](#step-8g-pinned-tools-clones-from-a-mirror-protected-state-2026-12-16) it is pinned by hash with the rest of the tool tree, and a clone is made from a mirror with hooks and direct push off |
 | Claude reviewer | Native pinned release with all command paths examined | Unsupported for a host; **one contained run passed**. Phase 5 [observed the command paths](#native-claude-code-command-paths-2026-11-14) of 2.1.325 uncontained. Its Bash tool runs Git Bash, which [does not start in an AppContainer](#git-bash-does-not-start-in-an-appcontainer-2026-11-14); a pinned busybox-w32 shell [does](#a-posix-shell-that-starts-in-an-appcontainer-2026-11-16). On 2026-11-17 build 2.1.326 ran [inside a less-privileged reviewer launch](#native-claude-code-in-a-contained-reviewer-launch-2026-11-17), and its one Bash command went through the prefix and the shim into the candidate. The capability record admits only 2.1.326 by SHA-256, with only routed tools and a ready candidate runner, but no Windows driver calls it, so no product launch uses it. Provider network, credentials and the harness's own hash check are not product paths yet. [Step 8d](#step-8d-the-provider-harness-driver-2026-12-12) built the driver: natively, with a fake provider and a synthetic token, a reviewer launch a real runner prepared completed a conversation through the bridge and its candidate reached nothing of the credential the harness held. Off by default; no installed run and no real credential |
 | Claude implementer | Native pinned release with all command paths examined | Unsupported. Its Bash tool needs the same shell. Since [step 8d](#step-8d-the-provider-harness-driver-2026-12-12) build 2.1.326 has run natively as a planned implementer behind the bridge against a fake provider, in `bypassPermissions` with the role's deny rules. Off by default; no installed run and no real credential |
 | Codex implementer/reviewer | Native pinned release with all command paths examined | Unsupported; no Windows interception evidence |
-| Browser, MCP and auxiliary tools | Individually pinned and brokered | Unsupported until alternate execution paths are tested |
+| Browser | Pinned, in a bounded context of its own | **Unsupported, and refused**: the supervisor service stops at its start when the coordinator's project has a `[verification.<project>]` table ([step 8g](#step-8g-pinned-tools-clones-from-a-mirror-protected-state-2026-12-16)). UI criteria are reviewed on Linux |
+| MCP and auxiliary tools | Individually pinned and brokered | Unsupported until alternate execution paths are tested |
 
 Record full executable paths, SHA-256, reported versions, OS revision and source
 commit/tree in each acceptance report. An available executable or a generic
@@ -3053,7 +3054,8 @@ writes, so an installed host behaves as before.
    such a run.
 3. *Git*: minimal and unpinned. The owner supplies a native Git in the tool
    directory; pinning, an immutable mirror and the hardened clone of
-   `check_git` stay with step 8g.
+   `check_git` stay with step 8g (since built:
+   [step 8g](#step-8g-pinned-tools-clones-from-a-mirror-protected-state-2026-12-16)).
 4. *An implementer's permission mode* is `bypassPermissions` with the
    role's deny rules; a reviewer's stays `dontAsk`. This differs from
    Linux, for the reason given under the planner.
@@ -3240,9 +3242,9 @@ project's repository. Not shown on installed services.
 **Differences from a Linux launch**, each open:
 
 - The implementer's permission mode (decision 4).
-- Git is the owner's, checked by hash at admission and not pinned by the
-  repository; no mirror; private repositories are unsupported, since the
-  host fetches anonymously.
+- Private repositories are unsupported, since the host fetches anonymously.
+  (Git was unpinned and there was no mirror until
+  [step 8g](#step-8g-pinned-tools-clones-from-a-mirror-protected-state-2026-12-16).)
 - The provider token's digest is not among a launch's known digests, so the
   publication broker's secret scan would not refuse a candidate that
   commits it. No installer argument clears an enrolled token.
@@ -3266,6 +3268,122 @@ project's repository. Not shown on installed services.
 An installed run needs the owner's go-ahead and a real provider token, and
 is the owner's to make or attend. A run that was skipped, a Linux result
 and an owner's run are not counted here as passes of anything above.
+
+#### Step 8g: pinned tools, clones from a mirror, protected state (2026-12-16)
+
+Task `96a8b81b-9c2b-4a7e-aaa1-0ba2b63539c3`, on MiniAir. The choices below
+are the implementing agent's proposal; the owner has decided none of them.
+
+**What Linux has.** Root-owned pinned binaries, each launch's clone made
+from a root-owned mirror with hooks off and a dead push address, role state
+and seed files a launch cannot replace, and a headless browser for a
+reviewer of UI work. Windows had none of it: Git came from the owner
+unpinned, a runner cloned from the network, and a reviewer launch was not
+told that its browser was missing.
+
+**Pinned tools.** The owner assembles one directory: the recorded shell as
+`sh.exe` and `bash.exe`, the recorded Claude Code build as `claude.exe`
+when a harness is to run, and Git below `git`, with `git\bin\git.exe`.
+`windows-host pin-tools --source DIR` refuses it when one of those four is
+not a build the repository records (`candidate::capability`, which now
+records Git 2.56.1.windows.2 as well), copies it to
+`C:\Program Files\agentc\tools` with the running supervisor program, gives
+every entry to the administrators with an access list of its own (system
+and administrators in full; users and less-privileged packages read and
+execute), and writes `tool-pins.json` beside the tree: every file's
+SHA-256. Files the repository does not record, such as Git's libraries, are
+the owner's choice and are pinned as they were given. It needs an elevated
+session and the supervisor and both runners stopped, removes the old pins
+first and writes the new ones last, so that an interrupted run leaves a
+tree no launch is admitted with. `windows-host check-tools` repeats the
+check and changes nothing.
+
+Before a launch is prepared the supervisor holds the tree to its pins
+(`tool_pins`), and refuses the launch when:
+
+- a pinned file is missing or has another hash, or a file is not pinned;
+- an entry is a link;
+- an entry of the tree, or the pins, belongs to anyone but the system, the
+  administrators or Windows' installer, or anyone else may change it;
+- anyone else may delete, rename or replace an entry of a directory above
+  the tree, up to the drive's root.
+
+A runner's clone process makes the same check before it runs Git.
+`git_dir` must lie below `tools_dir`, so no configuration takes Git from
+outside the pins.
+
+**A clone from a mirror.** The supervisor keeps
+`C:\ProgramData\agentc\mirror.git`, which its account alone may write and
+both runners may read. Before it prepares a launch it fetches the branch or
+the candidate and keeps the commit under a ref named for it,
+`refs/agentc/commits/<commit>`; nothing rewrites or collects what is there.
+The `prepare` request names that commit. The runner fetches that one ref
+from the mirror into a new repository, with neither the system's nor the
+account's Git settings and no template, and sets the hardening of a Linux
+clone: `core.hooksPath=/dev/null`, `core.fsmonitor=false` and a push
+address with no transport. "Immutable" is therefore meant of each commit
+and of every account but the supervisor's: the mirror itself grows.
+
+**Looked at again before the start.** When a clone is done its runner
+records every Git file outside the object store by hash
+(`tree_state`). The start is refused when one of them changed, appeared or
+went away, or when the repository has a `hooks` directory, a
+`config.worktree`, an `info\attributes`, an `objects\info\alternates` or a
+link. Only the system, the administrators and the runner can write there
+before the start, so this is a second line and not a boundary.
+
+**Role state and seeds.** Windows has no seed files. What Linux copies from
+`/etc/agentc` into a launch is here text the supervisor program holds,
+written into each launch's control directory, which the launch may only
+read. What such a seed could be replaced through is therefore the program,
+its pinned copy, `supervisor.toml`, the pins and the staged file. Cargo's
+Linux seed sets one value, `git-fetch-with-cli = false`, which is Cargo's
+default, so a launch's empty Cargo home already has it. Role state is each
+service's own directory ([step 8b](#step-8b-a-runner-account-per-role-decided-2026-11-28)).
+
+**The browser** is refused. A browser brings processes, a sandbox and a
+network of its own, and no bounded context for one has been built or tested
+on Windows. A `[verification.<project>]` table for the coordinator's
+project makes the supervisor service stop at its start, before it claims or
+launches anything, and say why. It does so whatever the table's `browser`
+says, because a Windows launch is given neither the environment nor a
+session to it. UI criteria are reviewed on Linux.
+
+**The tool round.** `[windows_supervisor.tool_probe]` has the installed
+supervisor make one implementer launch and, when a candidate is named, one
+reviewer launch, and then take no work. The launches go the way a harness
+launch goes: the production planner, the pins, the mirror and the runner's
+clone. Only the command differs: the probe fixture, a file of the pinned
+tree, runs its `workspace` mode in place of the bridge and the harness, so
+no provider credential is needed. Each launch reports:
+
+| Rows | What must hold |
+|---|---|
+| `git.*` | `HEAD` is the commit the clone was made at, the refs are the expected ones and no others, the tree is clean, the three hardening values and the origin are set, no objects are borrowed |
+| `hook.*` | An implementer plants a `post-commit` hook in its own clone and commits: it does not run. The control commits again with Git told to look in that directory: it runs. A reviewer may not write its tree at all |
+| `push.*` | A push to the origin finds no transport; one to the repository's own address and one into the mirror are refused |
+| `write.<file>.*` | For each protected file: opening it for writing, moving it, moving a file of the launch's own over it, making a file beside it and opening its directory for deletion each fail with error 5 |
+| `target.<file>` | The host finds that file, so that a refusal is not of something that is not there |
+| `own.*` | The same five attempts on a file of the launch's own succeed |
+
+The protected files are the shell, Git, the supervisor program in the tools
+and as installed, the pins, `supervisor.toml`, the settings staged for the
+launch, the mirror's `HEAD`, and the log in each state directory. With
+`expect_refusal` a round passes only when every launch was refused before
+it started and the refusal holds that text; with `hold_seconds` the round
+holds each prepared launch, so that an administrator can plant something in
+its clone.
+
+**Native test (MiniAir, elevated).** `tests/windows_tool_round.rs` runs the
+round's own driver against tools `pin-tools` really pinned, a real mirror
+and real less-privileged launches of a real runner, in one account. The
+clean round passes; a changed shell, a shell and a Git directory every user
+may write, a planted hook and a planted `core.fsmonitor` are each refused
+before the launch. It needs the fixture, the shell, the Claude build and a
+Git tree named by variables the gate does not set: it is a development
+check and not gate evidence.
+
+**Installed run.** Not made yet.
 
 ## Local broker contracts
 
