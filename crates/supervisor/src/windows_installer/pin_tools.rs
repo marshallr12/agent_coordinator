@@ -107,6 +107,31 @@ pub fn pin_tools(
     layout: &Layout,
     (source, program): (&str, &str),
 ) -> Result<PinReport> {
+    ready(host, services, layout)?;
+    builds(&*host, source)?;
+    let tools = layout.tools();
+    host.remove(&layout.tool_pins())?;
+    let left = host.remove_tree(&tools)?;
+    nothing_left(&left, "the old tools are still there")?;
+    copy_tree(host, source, &tools)?;
+    host.copy(program, &format!(r"{tools}\{PROGRAM}"))?;
+    let left = host.secure_tree(&tools, &tools_access())?;
+    nothing_left(&left, "the tools could not be secured")?;
+    let pins = tool_pins::record(&*host, &tools, &Trusted::administrators())?;
+    host.write(&layout.tool_pins(), &pins.text()?)?;
+    report(&*host, layout, &pins)
+}
+
+/// Fails with `what` and the entries in `left` unless there are none.
+fn nothing_left(left: &[String], what: &str) -> Result<()> {
+    ensure!(left.is_empty(), "{what}: {}", left.join("; "));
+    Ok(())
+}
+
+/// Fails unless the tools of the host laid out as `layout` can be pinned
+/// now: this session is elevated, the host is installed, and the services
+/// that use the tools are stopped.
+fn ready(host: &dyn Machine, services: &mut dyn Services, layout: &Layout) -> Result<()> {
     layout.validate()?;
     ensure!(
         host.elevated()?,
@@ -118,27 +143,7 @@ pub fn pin_tools(
         "{} is not an installed host's program directory; run windows-host install first",
         layout.program_dir
     );
-    stopped(services, layout)?;
-    builds(&*host, source)?;
-    let tools = layout.tools();
-    host.remove(&layout.tool_pins())?;
-    let left = host.remove_tree(&tools)?;
-    ensure!(
-        left.is_empty(),
-        "the old tools are still there: {}",
-        left.join("; ")
-    );
-    copy_tree(host, source, &tools)?;
-    host.copy(program, &format!(r"{tools}\{PROGRAM}"))?;
-    let left = host.secure_tree(&tools, &tools_access())?;
-    ensure!(
-        left.is_empty(),
-        "the tools could not be secured: {}",
-        left.join("; ")
-    );
-    let pins = tool_pins::record(&*host, &tools, &Trusted::administrators())?;
-    host.write(&layout.tool_pins(), &pins.text()?)?;
-    report(&*host, layout, &pins)
+    stopped(services, layout)
 }
 
 /// Holds the installed tools to their pins and to the recorded builds.

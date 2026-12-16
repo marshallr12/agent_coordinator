@@ -311,8 +311,28 @@ impl<'a> ToolRound<'a> {
         )
     }
 
-    /// The launch's evidence. A launch that had to be refused has no rows;
-    /// one that had to run needs every row.
+    /// What must hold of `subject`'s rows when its clone was made at `base`:
+    /// every check for a launch that had to run, none for one that had to be
+    /// refused.
+    fn checks<L: Link>(&self, subject: &Subject<L>, base: &str) -> Vec<Check> {
+        if !self.probe().expect_refusal.is_empty() {
+            return Vec::new();
+        }
+        let labels: Vec<String> = subject.targets.keys().cloned().collect();
+        let refs = match subject.side {
+            Side::Implementer => format!("{BASE_REF} refs/remotes/origin/{}", self.probe().branch),
+            Side::Reviewer => super::launch_clone::CANDIDATE_REF.to_owned(),
+        };
+        tool_probe::checks(&Expected {
+            side: subject.side,
+            base,
+            refs: &refs,
+            origin: self.remote,
+            targets: &labels,
+        })
+    }
+
+    /// The launch's evidence.
     fn judged<L: Link>(
         &self,
         subject: &Subject<L>,
@@ -320,24 +340,8 @@ impl<'a> ToolRound<'a> {
         (base, output): (&str, &str),
         cleaned: bool,
     ) -> Value {
-        let labels: Vec<String> = subject.targets.keys().cloned().collect();
-        let refs = match subject.side {
-            Side::Implementer => format!("{BASE_REF} refs/remotes/origin/{}", self.probe().branch),
-            Side::Reviewer => super::launch_clone::CANDIDATE_REF.to_owned(),
-        };
-        let expected = Expected {
-            side: subject.side,
-            base,
-            refs: &refs,
-            origin: self.remote,
-            targets: &labels,
-        };
+        let rows = judged_rows(&self.checks(subject, base), output);
         let refusal = &self.probe().expect_refusal;
-        let checks = match refusal.is_empty() {
-            true => tool_probe::checks(&expected),
-            false => Vec::new(),
-        };
-        let rows = judged_rows(&checks, output);
         let passed = outcome.wanted(refusal) && cleaned && expect::passed(&rows);
         json!({"role": subject.side.name(), "launch": subject.launch.session_id.to_string(),
                "result": outcome, "base": base, "clone": subject.clone,

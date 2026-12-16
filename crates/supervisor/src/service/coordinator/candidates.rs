@@ -104,27 +104,21 @@ impl RemoteCandidates {
         self
     }
 
-    /// Runs Git in the store, unable to prompt, run a hook or ask a
-    /// credential helper, and returns its trimmed output.
-    pub(super) fn git(&self, arguments: &[&str]) -> Result<String> {
-        let quiet = [
+    /// The Git command every call starts from: in the store, unable to
+    /// prompt, run a hook or ask a credential helper, and giving up on a
+    /// transfer that stalls.
+    fn command(&self) -> Command {
+        let settings = [
             "credential.helper=",
             "core.hooksPath=",
             "core.fsmonitor=false",
-        ];
-        let stall = [
-            "http.lowSpeedLimit=1000".to_owned(),
-            format!("http.lowSpeedTime={STALL_SECONDS}"),
+            "http.lowSpeedLimit=1000",
+            &format!("http.lowSpeedTime={STALL_SECONDS}"),
         ];
         let mut command = Command::new(&self.git);
-        let settings = quiet
-            .iter()
-            .copied()
-            .chain(stall.iter().map(String::as_str));
         command
             .current_dir(&self.store)
-            .args(settings.flat_map(|setting| ["-c", setting]));
-        command
+            .args(settings.iter().flat_map(|setting| ["-c", setting]))
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GCM_INTERACTIVE", "never");
         if let Some(path) = path_with(&self.path) {
@@ -133,7 +127,13 @@ impl RemoteCandidates {
         if self.any_owner {
             command.env("GIT_DIR", &self.store);
         }
-        let output = command.args(arguments).output().context("run git")?;
+        command
+    }
+
+    /// Runs Git in the store and returns its trimmed output.
+    pub(super) fn git(&self, arguments: &[&str]) -> Result<String> {
+        let output = self.command().args(arguments).output();
+        let output = output.context("run git")?;
         if !output.status.success() {
             bail!(
                 "git {}: {}",
