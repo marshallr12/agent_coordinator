@@ -33,10 +33,12 @@ pub struct Mirror {
 
 impl Mirror {
     /// The mirror at `path` of the repository at `url`, made when first
-    /// needed.
+    /// needed. On an installed host the directory is the installer's and
+    /// its owner is not the supervisor's account; its access list, not its
+    /// owner, says who may write it.
     pub fn new(url: &str, path: &Path) -> Self {
         Self {
-            store: RemoteCandidates::new(url, path),
+            store: RemoteCandidates::new(url, path).of_any_owner(),
         }
     }
 

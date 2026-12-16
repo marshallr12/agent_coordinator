@@ -145,6 +145,7 @@ impl Bench {
             ..Layout::default()
         };
         let [remote, reference, revision] = named(root.path());
+        installed_mirror(&root.path().join("mirror.git"));
         let settings = settings(root.path(), &layout, (reference, revision));
         Self {
             _programs: programs,
@@ -231,6 +232,16 @@ impl Bench {
         }
         self.settings.tool_probe.hold_seconds = 0;
     }
+}
+
+/// Makes the mirror's directory as the installer does: it belongs to
+/// another account than the one that keeps the repository in it.
+fn installed_mirror(path: &Path) {
+    std::fs::create_dir(path).unwrap();
+    let mut icacls = Command::new("icacls");
+    let given = icacls.arg(path).args(["/setowner", "*S-1-5-19"]);
+    let given = given.output().unwrap();
+    assert!(given.status.success(), "{given:?}");
 }
 
 /// The rounds' repository, candidate ref and candidate commit: those

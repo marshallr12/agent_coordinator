@@ -51,6 +51,8 @@ pub struct RemoteCandidates {
     /// Directories Git finds its own helpers' libraries and a shell in,
     /// before the `PATH` of this process.
     path: Vec<PathBuf>,
+    /// Whether the store may belong to another account.
+    any_owner: bool,
 }
 
 /// What a fetch from a directory runs at the other end: Git itself, since
@@ -72,6 +74,7 @@ impl RemoteCandidates {
             store: store.to_owned(),
             git: PathBuf::from("git"),
             path: Vec::new(),
+            any_owner: false,
         }
     }
 
@@ -90,6 +93,14 @@ impl RemoteCandidates {
     /// shell a fetch from a directory needs.
     pub fn with_tools(mut self, directory: &Path) -> Self {
         self.path.push(directory.to_owned());
+        self
+    }
+
+    /// This reader, whose store may belong to another account. Git works in
+    /// no such repository that it finds for itself, so it is told which one
+    /// it works in and looks for none.
+    pub(super) fn of_any_owner(mut self) -> Self {
+        self.any_owner = true;
         self
     }
 
@@ -118,6 +129,9 @@ impl RemoteCandidates {
             .env("GCM_INTERACTIVE", "never");
         if let Some(path) = path_with(&self.path) {
             command.env("PATH", path);
+        }
+        if self.any_owner {
+            command.env("GIT_DIR", &self.store);
         }
         let output = command.args(arguments).output().context("run git")?;
         if !output.status.success() {
