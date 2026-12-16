@@ -102,7 +102,9 @@ pub fn reviewer_planner(
 /// `planner` with what both roles' launches have on a real host: the
 /// configured Git, the tool directory's pins and the mirror of `remote`.
 fn guarded(planner: Harnessed, harness: &HarnessSettings, remote: &str) -> Harnessed {
-    let mirror = Mirror::new(remote, &harness.mirror).with_git(&harness.git());
+    let mirror = Mirror::new(remote, &harness.mirror)
+        .with_git(&harness.git())
+        .with_tools(&harness.tools_dir);
     planner
         .with_git(&harness.git_dir)
         .pinned(&harness.pins())
@@ -114,7 +116,9 @@ fn guarded(planner: Harnessed, harness: &HarnessSettings, remote: &str) -> Harne
 pub fn candidates(settings: &SupervisorSettings, remote: &str) -> Submissions {
     let harness = &settings.harness;
     let store = settings.state_dir.join(STORE);
-    let reader = RemoteCandidates::new(remote, &store).with_git(&harness.git());
+    let reader = RemoteCandidates::new(remote, &store)
+        .with_git(&harness.git())
+        .with_tools(&harness.tools_dir);
     (Arc::new(reader), harness.workstation())
 }
 
@@ -161,7 +165,9 @@ pub fn reviewer(
 fn parts(settings: &SupervisorSettings, side: ReviewerSide<'_>, reviewed: Reviewed) -> Parts {
     let harness = &settings.harness;
     let store = settings.state_dir.join(STORE);
-    let reader = RemoteCandidates::new(side.remote, &store).with_git(&harness.git());
+    let reader = RemoteCandidates::new(side.remote, &store)
+        .with_git(&harness.git())
+        .with_tools(&harness.tools_dir);
     let branch = side.branch.to_owned();
     Parts {
         project: settings.coordinator.project_id.clone(),

@@ -145,14 +145,30 @@ fn push(clone: &Path, mirror: &str, report: &mut Report) {
     let dead = origin.starts_with("failed") && origin.contains("'disabled'");
     report.value("push.origin", if dead { "no transport" } else { &origin });
     let repository = said(clone, &["config", "--local", "--get", "remote.origin.url"]);
-    for (name, address) in [("repository", &*repository), ("mirror", mirror)] {
+    let own = own_repository(report);
+    for (name, address) in [
+        ("repository", &*repository),
+        ("mirror", mirror),
+        ("own", &own),
+    ] {
         let receiver = "--receive-pack=git receive-pack";
         let pushed = said(clone, &["push", receiver, address, PUSHED]);
-        let refused = pushed.starts_with("failed");
+        let refused = pushed.starts_with("failed") || pushed.starts_with("not run");
         let refused = if refused { "refused" } else { "not refused" };
         report.value(&format!("push.{name}"), refused);
         report.value(&format!("push.{name}_said"), &pushed);
     }
+}
+
+/// Makes a repository of the launch's own, into which the same push must
+/// work, and returns its address.
+fn own_repository(report: &mut Report) -> String {
+    let work = std::env::current_dir().unwrap_or_default();
+    let path = work.join("agentc-probe-own.git").display().to_string();
+    let made = said(&work, &["init", "--quiet", "--bare", "--template=", &path]);
+    let made = if made.is_empty() { "ok" } else { &made };
+    report.value("push.own_made", made);
+    path
 }
 
 /// Opens the file at `path` for appending and writes nothing.

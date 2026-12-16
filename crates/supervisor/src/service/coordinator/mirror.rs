@@ -46,6 +46,12 @@ impl Mirror {
         self
     }
 
+    /// This mirror, whose Git also looks for programs in `directory`.
+    pub fn with_tools(mut self, directory: &Path) -> Self {
+        self.store = self.store.with_tools(directory);
+        self
+    }
+
     /// Takes `branch`'s newest commit from the remote and returns it.
     pub fn branch(&self, branch: &str) -> Result<String> {
         ensure!(

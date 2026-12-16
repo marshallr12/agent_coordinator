@@ -13,9 +13,9 @@
 //! one commit of the host's mirror.
 use super::launch_clone::{At, Origin, is_commit_id};
 use super::pinned::Pinned;
+use crate::service::coordinator::candidates::path_with;
 use anyhow::{Context, Result, bail, ensure};
 use std::collections::BTreeMap;
-use std::ffi::OsString;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -141,7 +141,7 @@ fn command(program: &Path, settings: &CloneSettings, at: &At, dest: &Path) -> Co
     }
     command.args(["--revision", at.revision()]);
     command.arg("--dest").arg(dest);
-    if let Some(path) = settings.git_dir.as_deref().and_then(path_with) {
+    if let Some(path) = path_with(&search(settings)) {
         command.env("PATH", path);
     }
     // Every Git call of the clone reads the repository's settings alone.
@@ -156,11 +156,12 @@ fn command(program: &Path, settings: &CloneSettings, at: &At, dest: &Path) -> Co
     command
 }
 
-/// This process's `PATH` with `first` before everything else.
-fn path_with(first: &Path) -> Option<OsString> {
-    let rest = std::env::var_os("PATH").unwrap_or_default();
-    let all = std::iter::once(first.to_owned()).chain(std::env::split_paths(&rest));
-    std::env::join_paths(all).ok()
+/// Where the clone looks for programs first: Git's directory, and the tools'
+/// for the shell Git fetches from a directory through. A service's `PATH`
+/// names neither.
+fn search(settings: &CloneSettings) -> Vec<PathBuf> {
+    let tools = settings.tools.as_ref().map(|pinned| pinned.tools.clone());
+    settings.git_dir.iter().cloned().chain(tools).collect()
 }
 
 #[cfg(test)]

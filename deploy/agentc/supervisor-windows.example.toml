@@ -248,7 +248,7 @@
 # The tool round of step 8g: run once, instead of taking work. One
 # implementer launch and, when a candidate is named, one reviewer launch are
 # made as a harness launch is, from the pinned tools, the mirror and the
-# [windows_supervisor.harness] directories, with the probe fixture's
+# directories of the harness table above, with the probe fixture's
 # `workspace` mode in place of the harness. The judged rows are written to
 # `evidence`. Never enabled together with the stand-in, a coordinator or the
 # role probe.

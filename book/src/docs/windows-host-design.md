@@ -3324,6 +3324,13 @@ clone: `core.hooksPath=/dev/null`, `core.fsmonitor=false` and a push
 address with no transport. "Immutable" is therefore meant of each commit
 and of every account but the supervisor's: the mirror itself grows.
 
+**The candidate's own files.** Instruction and settings files a candidate
+commits, such as `CLAUDE.md` or `.claude/settings.json`, do not refuse a
+launch, as on Linux: the harness runs with `--safe-mode` and reads neither.
+[Step 8d](#step-8d-the-provider-harness-driver-2026-12-12) showed natively,
+with a positive control, that planted settings run no hook. What is refused
+is a Git hook or Git configuration planted in a launch's tree.
+
 **Looked at again before the start.** When a clone is done its runner
 records every Git file outside the object store by hash
 (`tree_state`). The start is refused when one of them changed, appeared or
@@ -3336,7 +3343,9 @@ before the start, so this is a second line and not a boundary.
 `/etc/agentc` into a launch is here text the supervisor program holds,
 written into each launch's control directory, which the launch may only
 read. What such a seed could be replaced through is therefore the program,
-its pinned copy, `supervisor.toml`, the pins and the staged file. Cargo's
+its pinned copy, `supervisor.toml`, the pins and the staged file. The
+harness's own configuration directory, which on Linux outlives a launch and
+is seeded, is on Windows made for each launch and removed with it. Cargo's
 Linux seed sets one value, `git-fetch-with-cli = false`, which is Cargo's
 default, so a launch's empty Cargo home already has it. Role state is each
 service's own directory ([step 8b](#step-8b-a-runner-account-per-role-decided-2026-11-28)).
@@ -3361,7 +3370,7 @@ no provider credential is needed. Each launch reports:
 |---|---|
 | `git.*` | `HEAD` is the commit the clone was made at, the refs are the expected ones and no others, the tree is clean, the three hardening values and the origin are set, no objects are borrowed |
 | `hook.*` | An implementer plants a `post-commit` hook in its own clone and commits: it does not run. The control commits again with Git told to look in that directory: it runs. A reviewer may not write its tree at all |
-| `push.*` | A push to the origin finds no transport; one to the repository's own address and one into the mirror are refused |
+| `push.*` | A push to the origin finds no transport; one to the repository's own address and one into the mirror are refused. The control is the same push into a repository of the launch's own, which works |
 | `write.<file>.*` | For each protected file: opening it for writing, moving it, moving a file of the launch's own over it, making a file beside it and opening its directory for deletion each fail with error 5 |
 | `target.<file>` | The host finds that file, so that a refusal is not of something that is not there |
 | `own.*` | The same five attempts on a file of the launch's own succeed |
@@ -3379,9 +3388,15 @@ round's own driver against tools `pin-tools` really pinned, a real mirror
 and real less-privileged launches of a real runner, in one account. The
 clean round passes; a changed shell, a shell and a Git directory every user
 may write, a planted hook and a planted `core.fsmonitor` are each refused
-before the launch. It needs the fixture, the shell, the Claude build and a
-Git tree named by variables the gate does not set: it is a development
-check and not gate evidence.
+before the launch. The process has `System32` alone on its `PATH`, as little
+as a service may have. That found a fault: Git fetches over HTTPS with a
+program that finds its libraries only in Git's own directory, and from a
+directory through a shell, and neither was on the `PATH` of the
+supervisor's or the runner's Git. Both now have the pinned Git's and the
+tools' directories first. On 2026-12-16 the seven rounds also passed with
+the project's real repository and a checkpoint's ref as the candidate. The
+test needs the owner's tool directory named by a variable the gate does not
+set: it is a development check and not gate evidence.
 
 **Installed run.** Not made yet.
 

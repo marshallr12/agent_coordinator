@@ -180,6 +180,11 @@ impl<P: Planner, L: Link> RemoteHost<P, L> {
                 let base = answer["base"]
                     .as_str()
                     .context("the runner named no commit")?;
+                ensure!(
+                    base == at.revision(),
+                    "the clone is at {base}, not at {}",
+                    at.revision()
+                );
                 return Ok(base.to_owned());
             }
             ensure!(asked.elapsed() < CLONE_PATIENCE, "the clone took too long");

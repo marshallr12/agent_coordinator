@@ -18,6 +18,7 @@
 use super::launch_calls::submit::CANDIDATE_REFS;
 use super::launch_calls::{Candidates, Published};
 use anyhow::{Context, Result, bail, ensure};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -47,6 +48,20 @@ pub struct RemoteCandidates {
     url: String,
     store: PathBuf,
     git: PathBuf,
+    /// Directories Git finds its own helpers' libraries and a shell in,
+    /// before the `PATH` of this process.
+    path: Vec<PathBuf>,
+}
+
+/// What a fetch from a directory runs at the other end: Git itself, since
+/// the host's tools have no program of that side's own name.
+pub(crate) const SENDER: &str = "--upload-pack=git upload-pack";
+
+/// This process's `PATH` with `first` before everything else.
+pub(crate) fn path_with(first: &[PathBuf]) -> Option<OsString> {
+    let rest = std::env::var_os("PATH").unwrap_or_default();
+    let all = first.iter().cloned().chain(std::env::split_paths(&rest));
+    std::env::join_paths(all).ok()
 }
 
 impl RemoteCandidates {
@@ -56,12 +71,25 @@ impl RemoteCandidates {
             url: url.to_owned(),
             store: store.to_owned(),
             git: PathBuf::from("git"),
+            path: Vec::new(),
         }
     }
 
-    /// This reader, running the Git program `git`.
+    /// This reader, running the Git program `git` with its directory first
+    /// on its `PATH`: the program that fetches over HTTPS is in another
+    /// directory and finds its libraries only there. A service's own `PATH`
+    /// names neither.
     pub fn with_git(mut self, git: &Path) -> Self {
         self.git = git.to_owned();
+        let directory = git.parent().filter(|d| !d.as_os_str().is_empty());
+        self.path = directory.into_iter().map(Path::to_owned).collect();
+        self
+    }
+
+    /// This reader, whose Git also looks for programs in `directory`: the
+    /// shell a fetch from a directory needs.
+    pub fn with_tools(mut self, directory: &Path) -> Self {
+        self.path.push(directory.to_owned());
         self
     }
 
@@ -88,6 +116,9 @@ impl RemoteCandidates {
         command
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GCM_INTERACTIVE", "never");
+        if let Some(path) = path_with(&self.path) {
+            command.env("PATH", path);
+        }
         let output = command.args(arguments).output().context("run git")?;
         if !output.status.success() {
             bail!(
@@ -141,14 +172,13 @@ impl RemoteCandidates {
     /// nothing else.
     pub(super) fn fetch(&self, reference: &str, to: &str) -> Result<()> {
         let fetch = format!("+{reference}:{to}");
-        let quiet = [
-            "fetch",
-            "--no-tags",
-            "--no-write-fetch-head",
-            "--quiet",
-            "--",
-        ];
-        let all = [&quiet[..], &[&self.url, &fetch]].concat();
+        let quiet = ["fetch", "--no-tags", "--no-write-fetch-head", "--quiet"];
+        // A server chooses its own sending side; a directory has none.
+        let sender: &[&str] = match self.url.contains("://") {
+            true => &[],
+            false => &[SENDER],
+        };
+        let all = [&quiet[..], sender, &["--", &self.url, &fetch]].concat();
         self.git(&all).map(drop)
     }
 

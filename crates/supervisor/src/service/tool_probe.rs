@@ -163,9 +163,15 @@ pub fn checks(expected: &Expected<'_>) -> Vec<Check> {
     let mut checks = clone_checks(expected);
     checks.extend(hook_checks(expected.side));
     checks.push(exact("push.origin", "push", "value:no transport"));
-    for address in ["repository", "mirror"] {
+    checks.push(exact("push.own_made", "push", "value:ok"));
+    // The launch's own repository is the control: the same push works there.
+    for (address, wanted) in [
+        ("repository", "value:refused"),
+        ("mirror", "value:refused"),
+        ("own", "value:not refused"),
+    ] {
         let key = format!("push.{address}");
-        checks.push(exact(&key, "push", "value:refused"));
+        checks.push(exact(&key, "push", wanted));
         checks.push(shown(&format!("{key}_said"), "push"));
     }
     for label in expected.targets {

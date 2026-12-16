@@ -12,9 +12,11 @@
 //! One account plays every role here, and the remote is a bare repository
 //! in the test's directory, so nothing leaves the host. What a launch may
 //! not change is refused to its package; that the other role's account is
-//! refused too is shown only on the installed host. It needs an elevated
-//! session, since only administrators can pin tools, and the four files the
-//! variables name; without them it says so and checks nothing.
+//! refused too is shown only on the installed host. Once the repository is
+//! made, the process has the `PATH` a service has at the least, so that
+//! nothing works only because a developer's tools are there. It needs an
+//! elevated session, since only administrators can pin tools, and the
+//! directory [`SOURCE`] names; without them it says so and checks nothing.
 #![cfg(windows)]
 
 mod support;
@@ -34,7 +36,7 @@ use agentc_supervisor::windows_installer::model::{BINARY, CONFIG, Layout};
 use agentc_supervisor::windows_installer::pin_tools::{pin_tools, tools_access};
 use serde_json::Value;
 use std::cell::RefCell;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use std::rc::Rc;
 use std::time::Duration;
@@ -46,12 +48,12 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
-/// The probe fixture, the pinned shell, the recorded Claude Code build and
-/// a directory with `bin\git.exe` and its libraries.
-const FIXTURE: &str = "AGENTC_TEST_PROBE_FIXTURE";
-const SHELL: &str = "AGENTC_TEST_POSIX_SHELL";
-const CLAUDE: &str = "AGENTC_TEST_CLAUDE";
-const GIT: &str = "AGENTC_TEST_GIT";
+/// The owner's directory of tools, as `pin-tools --source` takes it, with
+/// the probe fixture as `fixture.exe`.
+const SOURCE: &str = "AGENTC_TEST_TOOL_SOURCE";
+/// When set, the repository of the rounds in place of one made here: its
+/// address, a candidate's ref and that candidate's commit, blanks between.
+const REMOTE: &str = "AGENTC_TEST_TOOL_REMOTE";
 /// Where the clean round's evidence is copied, when set.
 const EVIDENCE: &str = "AGENTC_TEST_TOOL_EVIDENCE";
 /// The published candidate the reviewer launch judges.
@@ -59,11 +61,8 @@ const CANDIDATE: &str = "refs/agent-coordinator/candidates/task-1/launch-1";
 
 #[test]
 fn a_real_round_passes_clean_and_refuses_each_damage_before_the_launch() {
-    let unset = [FIXTURE, SHELL, CLAUDE, GIT]
-        .into_iter()
-        .find(|name| std::env::var_os(name).is_none());
-    if let Some(name) = unset {
-        eprintln!("{name} is not set: NOTHING was checked");
+    if std::env::var_os(SOURCE).is_none() {
+        eprintln!("{SOURCE} is not set: NOTHING was checked");
         return;
     }
     if !elevated().unwrap() {
@@ -96,11 +95,6 @@ impl Link for Shared {
     }
 }
 
-/// The file the variable `name` names.
-fn given(name: &str) -> PathBuf {
-    PathBuf::from(std::env::var_os(name).unwrap())
-}
-
 /// Runs Git in `directory` and returns what it printed.
 fn git(directory: &Path, arguments: &[&str]) -> String {
     let mut git = Command::new("git");
@@ -123,7 +117,7 @@ struct Bench {
     _programs: tempfile::TempDir,
     root: tempfile::TempDir,
     layout: Layout,
-    remote: PathBuf,
+    remote: String,
     settings: SupervisorSettings,
 }
 
@@ -150,10 +144,8 @@ impl Bench {
             program_dir,
             ..Layout::default()
         };
-        let remote = root.path().join("remote.git");
-        let candidate = repository(root.path(), &remote);
-        let settings = settings(root.path(), &layout, candidate);
-        owners_tools(&root.path().join("owner"));
+        let [remote, reference, revision] = named(root.path());
+        let settings = settings(root.path(), &layout, (reference, revision));
         Self {
             _programs: programs,
             root,
@@ -167,7 +159,7 @@ impl Bench {
     /// undoes an earlier damage.
     fn pin(&self) {
         let mut host = WindowsHost::new().unwrap();
-        let source = self.root.path().join("owner").display().to_string();
+        let source = std::env::var(SOURCE).unwrap();
         let program = env!("CARGO_BIN_EXE_agentc-supervisor").replace('/', "\\");
         let from = (&*source, &*program);
         pin_tools(&mut host, &mut WindowsServices, &self.layout, from).unwrap();
@@ -178,7 +170,7 @@ impl Bench {
         let harness = &self.settings.harness;
         let settings = CloneSettings {
             origin: Origin {
-                url: self.remote.display().to_string(),
+                url: self.remote.clone(),
                 name: harness.author_name.clone(),
                 email: harness.author_email.clone(),
             },
@@ -200,8 +192,7 @@ impl Bench {
     fn round(&mut self, refusal: &str) -> Value {
         self.settings.tool_probe.expect_refusal = refusal.to_owned();
         let shared = self.runner();
-        let remote = self.remote.display().to_string();
-        let round = ToolRound::new(&self.settings, &remote)
+        let round = ToolRound::new(&self.settings, &self.remote)
             .as_program(Path::new(env!("CARGO_BIN_EXE_agentc-supervisor")));
         round.run(|_| Ok(shared.clone()))
     }
@@ -242,6 +233,18 @@ impl Bench {
     }
 }
 
+/// The rounds' repository, candidate ref and candidate commit: those
+/// [`REMOTE`] names, or of a repository made below `root`.
+fn named(root: &Path) -> [String; 3] {
+    if let Ok(given) = std::env::var(REMOTE) {
+        let words: Vec<String> = given.split_whitespace().map(str::to_owned).collect();
+        return words.try_into().expect("an address, a ref and a commit");
+    }
+    let remote = root.join("remote.git");
+    let candidate = repository(root, &remote);
+    [remote.display().to_string(), CANDIDATE.into(), candidate]
+}
+
 /// Makes the bare repository `remote` with `main` and one published
 /// candidate, whose commit it returns.
 fn repository(root: &Path, remote: &Path) -> String {
@@ -269,28 +272,8 @@ fn repository(root: &Path, remote: &Path) -> String {
     candidate
 }
 
-/// The owner's directory of tools: the recorded builds and the fixture.
-fn owners_tools(to: &Path) {
-    let bin = to.join("git").join("bin");
-    std::fs::create_dir_all(&bin).unwrap();
-    for entry in std::fs::read_dir(given(GIT).join("bin")).unwrap().flatten() {
-        let name = entry.file_name().to_string_lossy().to_lowercase();
-        if name == "git.exe" || name.ends_with(".dll") {
-            std::fs::copy(entry.path(), bin.join(entry.file_name())).unwrap();
-        }
-    }
-    for (variable, name) in [
-        (SHELL, "sh.exe"),
-        (SHELL, "bash.exe"),
-        (CLAUDE, "claude.exe"),
-        (FIXTURE, "fixture.exe"),
-    ] {
-        std::fs::copy(given(variable), to.join(name)).unwrap();
-    }
-}
-
 /// The supervisor's settings on the test's host, each service's log there.
-fn settings(root: &Path, layout: &Layout, candidate: String) -> SupervisorSettings {
+fn settings(root: &Path, layout: &Layout, candidate: (String, String)) -> SupervisorSettings {
     let mut settings = SupervisorSettings {
         state_dir: root.join("supervisor"),
         runner_sid: token::current_user_sid().unwrap(),
@@ -313,8 +296,7 @@ fn settings(root: &Path, layout: &Layout, candidate: String) -> SupervisorSettin
     let probe = &mut settings.tool_probe;
     probe.enabled = true;
     probe.evidence = root.join("evidence.json");
-    probe.candidate_ref = CANDIDATE.into();
-    probe.candidate_revision = candidate;
+    (probe.candidate_ref, probe.candidate_revision) = candidate;
     settings.validate().unwrap();
     settings
 }
@@ -357,6 +339,9 @@ fn own_what_i_make() {
 fn rounds() -> String {
     own_what_i_make();
     let mut bench = Bench::new();
+    let system = format!(r"{}\System32", std::env::var("SystemRoot").unwrap());
+    // SAFETY: this process runs this one test, on one thread so far.
+    unsafe { std::env::set_var("PATH", system) };
     bench.pin();
     let clean = bench.round("");
     if let Some(path) = std::env::var_os(EVIDENCE) {

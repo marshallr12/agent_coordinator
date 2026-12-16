@@ -18,6 +18,7 @@
 use super::launch_submit::BASE_REF;
 use super::pinned::Pinned;
 use crate::clone;
+use crate::service::coordinator::candidates::SENDER;
 use crate::service::coordinator::mirror::{commit_ref, plain_branch};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -110,7 +111,7 @@ fn fetch(mirror: &Path, revision: &str, to: &str, dest: &Path) -> Result<()> {
     let trusted = format!("safe.directory={}", mirror.replace('\\', "/"));
     let fetched = format!("+{}:{to}", commit_ref(revision));
     let quiet = ["fetch", "--no-tags", "--no-write-fetch-head", "--quiet"];
-    let from = ["--", mirror, &fetched];
+    let from = [SENDER, "--", mirror, &fetched];
     git(dest, &[&["-c", &trusted], &quiet[..], &from].concat()).map(drop)
 }
 
