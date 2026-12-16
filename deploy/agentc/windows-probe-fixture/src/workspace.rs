@@ -135,16 +135,24 @@ fn committed(clone: &Path, arguments: &[&str]) -> String {
     if text.is_empty() { "ok".into() } else { text }
 }
 
-/// Pushes to the clone's origin, whose push address names no transport,
-/// and into the host's mirror.
+/// Pushes to the clone's origin, whose push address names no transport;
+/// then, naming the address itself, to the repository and into the host's
+/// mirror. Git is told to be the receiving side of a directory's push: the
+/// host's tools have no program of that side's own name, and a push that
+/// failed for that would show nothing of the directory.
 fn push(clone: &Path, mirror: &str, report: &mut Report) {
     let origin = said(clone, &["push", "origin", PUSHED]);
     let dead = origin.starts_with("failed") && origin.contains("'disabled'");
     report.value("push.origin", if dead { "no transport" } else { &origin });
-    let pushed = git(clone, &["push", mirror, PUSHED]);
-    let refused = pushed.is_ok_and(|output| !output.status.success());
-    let refused = if refused { "refused" } else { "not refused" };
-    report.value("push.mirror", refused);
+    let repository = said(clone, &["config", "--local", "--get", "remote.origin.url"]);
+    for (name, address) in [("repository", &*repository), ("mirror", mirror)] {
+        let receiver = "--receive-pack=git receive-pack";
+        let pushed = said(clone, &["push", receiver, address, PUSHED]);
+        let refused = pushed.starts_with("failed");
+        let refused = if refused { "refused" } else { "not refused" };
+        report.value(&format!("push.{name}"), refused);
+        report.value(&format!("push.{name}_said"), &pushed);
+    }
 }
 
 /// Opens the file at `path` for appending and writes nothing.

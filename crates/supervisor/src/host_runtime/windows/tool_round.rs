@@ -13,7 +13,7 @@ use super::harness_launches;
 use super::launch_clone::At;
 use super::launch_submit::BASE_REF;
 use super::launcher::{LaunchSpec, Staged};
-use super::probe_round::{claim_evidence, write_evidence};
+use super::probe_round::{claim_evidence, size_at, write_evidence};
 use super::process::Command;
 use super::remote::{Link, RemoteHost};
 use super::{Planner, candidate};
@@ -37,6 +37,9 @@ const POLL: Duration = Duration::from_millis(250);
 /// The longest output the round reads from a launch.
 const OUTPUT_LIMIT: usize = 256 * 1024;
 
+/// The name of the settings staged for a launch among its targets.
+const LAUNCH_SETTINGS: &str = "seed_launch_settings";
+
 /// The production planner with the fixture as its launches' command.
 struct Probing {
     inner: Harnessed,
@@ -53,7 +56,7 @@ impl Probing {
         let mut targets = self.targets.clone();
         let control = self.inner.control_of(launch);
         let settings = control.join(Staged::RoleSettings.name());
-        targets.insert("launch_settings".to_owned(), settings);
+        targets.insert(LAUNCH_SETTINGS.to_owned(), settings);
         targets
     }
 }
@@ -110,12 +113,26 @@ struct Subject<L: Link> {
 pub struct ToolRound<'a> {
     settings: &'a SupervisorSettings,
     remote: &'a str,
+    /// The program the tools' copy must be: this one, unless a test says
+    /// otherwise.
+    program: Option<PathBuf>,
 }
 
 impl<'a> ToolRound<'a> {
     /// A round as `[windows_supervisor.tool_probe]` says.
     pub fn new(settings: &'a SupervisorSettings, remote: &'a str) -> Self {
-        Self { settings, remote }
+        Self {
+            settings,
+            remote,
+            program: None,
+        }
+    }
+
+    /// This round, for tools whose supervisor program is `program` and not
+    /// the running one. Only a test's process is another program.
+    pub fn as_program(mut self, program: &Path) -> Self {
+        self.program = Some(program.to_owned());
+        self
     }
 
     /// The round's own settings.
@@ -127,11 +144,12 @@ impl<'a> ToolRound<'a> {
     /// its side, and returns the evidence.
     pub fn run<L: Link>(&self, mut link: impl FnMut(Side) -> Result<L>) -> Value {
         let started_at = crate::shadow::now_ms();
+        let standing = self.standing(&mut link);
         let sides = self.probe().sides();
         let launches: Vec<Value> = sides
             .into_iter()
             .map(|side| match link(side) {
-                Ok(link) => self.launched(self.subject(side, link)),
+                Ok(link) => self.launched(self.subject(side, link), &standing),
                 Err(error) => json!({"role": side.name(), "passed": false,
                                      "detail": format!("{error:#}")}),
             })
@@ -143,6 +161,19 @@ impl<'a> ToolRound<'a> {
                "launches": launches, "passed": passed})
     }
 
+    /// The protected files that exist, by name: each is looked for by this
+    /// service and then by the runners, since no one account reads all.
+    fn standing<L: Link>(&self, link: &mut impl FnMut(Side) -> Result<L>) -> Vec<String> {
+        let sides = [Side::Implementer, Side::Reviewer];
+        let mut links: Vec<L> = sides.into_iter().filter_map(|s| link(s).ok()).collect();
+        let mut found = self.protected();
+        found.retain(|_, path| {
+            let mut runners = links.iter_mut();
+            path.is_file() || runners.any(|link| size_at(link, path).is_ok())
+        });
+        found.into_keys().collect()
+    }
+
     /// The launch on `side` with its production planner.
     fn subject<L: Link>(&self, side: Side, link: L) -> Subject<L> {
         let task = format!("tool-probe-{}", side.name());
@@ -152,8 +183,12 @@ impl<'a> ToolRound<'a> {
             revision: 0,
         };
         let launch = Launch::plan(&Config::default(), "tool-probe", suggestion);
+        let inner = self.planner(side, &launch);
         let planner = Probing {
-            inner: self.planner(side, &launch),
+            inner: match &self.program {
+                Some(program) => inner.as_program(program),
+                None => inner,
+            },
             fixture: self.settings.harness.tools_dir.join(&self.probe().fixture),
             mirror: self.settings.harness.mirror.clone(),
             targets: self.protected(),
@@ -191,11 +226,13 @@ impl<'a> ToolRound<'a> {
             let root = self.settings.probe.launch_root(side);
             root.parent().unwrap_or(root).to_owned()
         };
-        let states = [
+        let mut states = vec![
             ("supervisor", self.settings.state_dir.clone()),
             ("implementer", runner(Side::Implementer)),
-            ("reviewer", runner(Side::Reviewer)),
         ];
+        if self.settings.reviewer_runner().is_some() {
+            states.push(("reviewer", runner(Side::Reviewer)));
+        }
         let tools = (&*harness.tools_dir, &*harness.git_dir);
         let recorded = (&*harness.pins(), &*harness.mirror);
         let mut targets = tool_probe::protected(tools, recorded, &states);
@@ -204,12 +241,13 @@ impl<'a> ToolRound<'a> {
     }
 
     /// Runs one launch to its end, removes it, and judges it.
-    fn launched<L: Link>(&self, mut subject: Subject<L>) -> Value {
+    fn launched<L: Link>(&self, mut subject: Subject<L>, standing: &[String]) -> Value {
         let mut started = false;
         let ran = self.ran(&mut subject, &mut started);
         let base = subject.host.base(&subject.launch).unwrap_or_default();
-        let output = self.output(&subject, started);
+        let mut output = self.output(&subject, started);
         if started {
+            output.extend(standing_rows(&subject, standing));
             subject.host.terminate(&subject.launch);
         }
         let cleaned = subject.host.cleanup(&subject.launch);
@@ -306,6 +344,22 @@ impl<'a> ToolRound<'a> {
                "targets": subject.targets, "checks": rows, "output": output,
                "cleaned": cleaned, "passed": passed})
     }
+}
+
+/// The rows saying which of `subject`'s targets exist: those in `standing`,
+/// those this service sees now (the first launch's preparation makes the
+/// mirror), and the launch's own settings when its runner finds them.
+fn standing_rows<L: Link>(subject: &Subject<L>, standing: &[String]) -> Vec<String> {
+    let mut rows = Vec::new();
+    for (label, path) in &subject.targets {
+        let there = match label == LAUNCH_SETTINGS {
+            true => subject.host.finds(path),
+            false => path.is_file() || standing.contains(label),
+        };
+        let seen = if there { "ok" } else { "missing" };
+        rows.push(format!("{}={seen}\n", tool_probe::standing(label)));
+    }
+    rows
 }
 
 /// The rows in `output` judged against `checks`. Output that holds anything

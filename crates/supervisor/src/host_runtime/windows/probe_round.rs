@@ -812,7 +812,7 @@ pub(super) fn read_at<L: Link>(
 
 /// The length in bytes of the file at `path`, as the runner behind `link`
 /// answers a read of none of it.
-fn size_at<L: Link>(link: &mut L, path: &Path) -> Result<u64> {
+pub(super) fn size_at<L: Link>(link: &mut L, path: &Path) -> Result<u64> {
     let answer = call(link, read_request(path, 0, 0)?)?;
     answer["size"]
         .as_u64()

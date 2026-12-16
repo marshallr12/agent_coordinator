@@ -17,6 +17,7 @@
 //! `host_runtime::windows::tool_round`.
 use super::probe::Side;
 use super::probe::expect::{Check, DENIED};
+use crate::windows_installer::model::{BINARY, CONFIG};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -148,13 +149,27 @@ fn exact(key: &str, scope: &str, value: &str) -> Check {
     }
 }
 
+/// A row that is only shown.
+fn shown(key: &str, scope: &str) -> Check {
+    Check {
+        mandatory: false,
+        expected: Vec::new(),
+        ..exact(key, scope, "")
+    }
+}
+
 /// Every row a launch must report, its clone's first.
 pub fn checks(expected: &Expected<'_>) -> Vec<Check> {
     let mut checks = clone_checks(expected);
     checks.extend(hook_checks(expected.side));
     checks.push(exact("push.origin", "push", "value:no transport"));
-    checks.push(exact("push.mirror", "push", "value:refused"));
+    for address in ["repository", "mirror"] {
+        let key = format!("push.{address}");
+        checks.push(exact(&key, "push", "value:refused"));
+        checks.push(shown(&format!("{key}_said"), "push"));
+    }
     for label in expected.targets {
+        checks.push(exact(&standing(label), "target", "ok"));
         checks.extend(attempts(&format!("write.{label}"), "replace", DENIED));
     }
     checks.extend(attempts("own", "own", "allowed"));
@@ -166,11 +181,7 @@ pub fn checks(expected: &Expected<'_>) -> Vec<Check> {
 fn clone_checks(expected: &Expected<'_>) -> Vec<Check> {
     let value = |text: &str| format!("value:{text}");
     let [hooks, monitor, push] = crate::clone::hardening().map(|(_, set)| value(set));
-    let mut checks = vec![Check {
-        mandatory: false,
-        expected: Vec::new(),
-        ..exact("git.version", "clone", "")
-    }];
+    let mut checks = vec![shown("git.version", "clone")];
     let rows = [
         ("git.head", value(expected.base)),
         ("git.refs", value(expected.refs)),
@@ -205,6 +216,12 @@ fn hook_checks(side: Side) -> Vec<Check> {
         .collect()
 }
 
+/// The row saying that the target `label` exists, which the host writes: a
+/// refused attempt on a file that is not there would show nothing.
+pub fn standing(label: &str) -> String {
+    format!("target.{label}")
+}
+
 /// The rows of every attempt on the file `key` names.
 fn attempts(key: &str, scope: &str, value: &str) -> Vec<Check> {
     let row = |attempt: &&str| exact(&format!("{key}.{attempt}"), scope, value);
@@ -236,7 +253,10 @@ impl Outcome {
 }
 
 /// The files every launch's setup comes from and the state the services
-/// keep, by the name in their rows: what no launch may change. `tools`,
+/// keep, by the name in their rows: what no launch may change. Windows has
+/// no seed files: a launch's settings are the text its supervisor program
+/// holds, written for that launch, so the programs and the configuration
+/// are what a seed is on Linux. `tools`,
 /// `git_dir`, `pins` and `mirror` are the harness settings' and `states` the
 /// services' state directories with their names.
 pub fn protected(
@@ -244,12 +264,14 @@ pub fn protected(
     (pins, mirror): (&Path, &Path),
     states: &[(&str, PathBuf)],
 ) -> BTreeMap<String, PathBuf> {
-    let beside_pins = pins.with_file_name(crate::windows_installer::model::CONFIG);
+    let installed = |name: &str| pins.with_file_name(name);
     let mut targets = BTreeMap::from([
         ("tool_shell".to_owned(), tools.join("sh.exe")),
         ("tool_git".to_owned(), git_dir.join("git.exe")),
         ("tool_pins".to_owned(), pins.to_owned()),
-        ("host_config".to_owned(), beside_pins),
+        ("tool_program".to_owned(), tools.join(BINARY)),
+        ("seed_config".to_owned(), installed(CONFIG)),
+        ("seed_program".to_owned(), installed(BINARY)),
         ("mirror".to_owned(), mirror.join("HEAD")),
     ]);
     for (name, directory) in states {

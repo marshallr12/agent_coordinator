@@ -195,6 +195,12 @@ impl<P: Planner, L: Link> RemoteHost<P, L> {
         super::probe_round::read_at(&mut *link, &command.output, 0, limit)
     }
 
+    /// Whether the runner finds a file at `path`.
+    pub(super) fn finds(&self, path: &std::path::Path) -> bool {
+        let mut link = self.link.borrow_mut();
+        super::probe_round::size_at(&mut *link, path).is_ok()
+    }
+
     /// Logs `text` under `key`, unless it only repeats the last line there.
     fn log(&self, key: &str, text: &str) {
         let lines = self.quiet.borrow_mut().lines(key, text, Instant::now());
