@@ -3271,8 +3271,11 @@ and an owner's run are not counted here as passes of anything above.
 
 #### Step 8g: pinned tools, clones from a mirror, protected state (2026-12-16)
 
-Task `96a8b81b-9c2b-4a7e-aaa1-0ba2b63539c3`, on MiniAir. The choices below
-are the implementing agent's proposal; the owner has decided none of them.
+Task `96a8b81b-9c2b-4a7e-aaa1-0ba2b63539c3`, on MiniAir. On 2026-12-16 the
+owner decided two things: a Windows host refuses at the service's start a
+project that needs a browser, and "seeds" means here what a launch's
+settings are made from. The other choices below are the implementing
+agent's proposal.
 
 **What Linux has.** Root-owned pinned binaries, each launch's clone made
 from a root-owned mirror with hooks off and a dead push address, role state
@@ -3393,12 +3396,78 @@ as a service may have. That found a fault: Git fetches over HTTPS with a
 program that finds its libraries only in Git's own directory, and from a
 directory through a shell, and neither was on the `PATH` of the
 supervisor's or the runner's Git. Both now have the pinned Git's and the
-tools' directories first. On 2026-12-16 the seven rounds also passed with
-the project's real repository and a checkpoint's ref as the candidate. The
-test needs the owner's tool directory named by a variable the gate does not
+tools' directories first. The mirror's directory belongs to another
+account, as an installed one does: the first installed run, below, failed
+where the test until then did not. On 2026-12-16 the seven rounds also
+passed with the project's real repository and a checkpoint's ref as the
+candidate. The test needs the owner's tool directory named by a variable the gate does not
 set: it is a development check and not gate evidence.
 
-**Installed run.** Not made yet.
+**Installed runs (MiniAir, 2026-12-16).** Each run installed the host from a
+release build on a machine without one (`install --harness-directories`,
+then `pin-tools`), made its rounds with the five services, uninstalled, and
+compared the machine with how it had found it. The owner approved each run
+or the repeats in advance. There was no restart, firewall change, credential
+or push. The candidate was a checkpoint's commit of this task, read from the
+project's real repository.
+
+1. Build `5ca95d0`, 1:03 pm EST (18:03 UTC): stopped at the clean round,
+   with no launch made. The installer makes `mirror.git`, so its owner is not
+   the supervisor's account, and Git works in no repository of another owner
+   that it finds for itself. Since `f6bdf5e` the supervisor names the
+   repository to Git. The mirror's access list is what protects it.
+2. Build `f6bdf5e`, 1:49 pm EST (18:49 UTC): eight rounds passed. The
+   `browser` round stopped on a fault of the kit, after the supervisor had
+   refused.
+3. Build `f6bdf5e`, 1:55 pm EST (18:55 UTC): all nine rounds passed, with no
+   finding, and the machine was then as before in every recorded field.
+
+The third run is the one reported:
+
+| Round | What was done first | Result |
+| --- | --- | --- |
+| `clean` | Nothing | Both launches ran, each under its own runner's account. Implementer: 90 rows passed and 4 recorded, at the newest commit of `main`; reviewer: 86 and 4, at the candidate's commit. None failed |
+| `version` | Another program put in place of `sh.exe` | Both launches refused before they were prepared: "is not the pinned build", with both hashes |
+| `binary` | Every user may write `sh.exe` | The same: "can be changed by S-1-5-32-545" |
+| `directory` | Every user may write `git\bin` | The same, naming that directory |
+| `parent` | Every user may write `C:\Program Files\agentc` | The same, naming that directory |
+| `extra` | A file added to `git\bin` | The same: "is not pinned" |
+| `hook` | An administrator planted a `post-commit` hook in each prepared clone | Both launches refused at their start: the clone holds a `hooks` directory |
+| `setting` | An administrator planted `core.fsmonitor` in each prepared clone's `config` | Both launches refused at their start: the clone's Git files changed |
+| `browser` | A `[verification.<project>]` table for the coordinator's project | The supervisor service said that a browser is unsupported on a Windows host and stopped; no launch was made |
+
+In the rounds `version` to `setting` the kit looked for the fixture's
+process throughout, and in `browser` once after the service had stopped. It
+saw none.
+
+| Criterion | State | What is shown, and what is not |
+| --- | --- | --- |
+| 1. Wrong version, writable binary or parent, candidate configuration or hooks refused before launch | Demonstrated for the tools, and for a hook or setting in a launch's tree | Rounds `version` to `setting`. Not refused: harness files a candidate commits, such as `.claude/settings.json`. They are not loaded, which step 8d showed natively and no installed run has |
+| 2. The clone holds exactly the base from an immutable mirror; a planted hook does not run; a raw push fails | Demonstrated | The `git.*`, `hook.*` and `push.*` rows of `clean`, with their controls. The launch's push to the repository's address fails because the launch has no network, not because the remote refused it |
+| 3. A launch cannot replace role state or seeds | Demonstrated, with seeds read as the owner decided | The `write.*` rows of `clean`: five attempts on each of eleven files, every one error 5, and the same five allowed on the launch's own file |
+| 4. The browser passes, or is refused and listed as unsupported | Demonstrated: refused | Round `browser`, and the [support matrix](#target-and-support-matrix) |
+| 5. The gates on the exact candidate | In the task's submission | Not repeated here |
+
+**Not shown.** No provider harness ran in an installed launch: the probe
+fixture runs in its place, with a harness launch's planner, tools and clone.
+Of the pinned tools only `sh.exe` was replaced. An installed `update` over
+pinned tools was not tried. Step **8h** has the whole host's acceptance.
+
+**The step 7d rows that named 8g.** `check_profiles` and `check_git` are no
+longer "not built" or unpinned, and what is shown of them is above. For
+`check_writes` and `check_seeds` the write and replace attempts on role
+state and seeds are made; the probes of other launches' directories stay
+with 8h. `check_browser_install`, `check_pinned_shell` and `check_browser`
+are closed by the refusal and not by a pass.
+
+**Evidence.** The kit and all three runs' evidence are coordinator artifact
+`da64f29a-0435-4782-9a87-9e3628360b73`, pinned, one zip of 354 936 bytes (452
+files) with SHA-256
+`ef4b2dd60138e4c843cababbc6c4697752df21e9dd28d24ecd77573188ef7ed4`, packed by
+registered job `fe9ca06b-5b24-4f7c-8499-59f1e71e1e98`, then downloaded again
+and its hash checked. `RESULT.txt` summarises the runs, and
+`build-digests.txt` gives the SHA-256 of the program and the tools, which are
+not in the archive.
 
 ## Local broker contracts
 
