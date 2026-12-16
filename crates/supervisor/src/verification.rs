@@ -11,6 +11,7 @@
 //! and projects without an entry get nothing.
 use crate::config::Config;
 use crate::profile::{LaunchSpec, Role, run_files};
+use anyhow::{Result, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::ffi::OsString;
@@ -39,6 +40,20 @@ pub fn for_launch<'a>(spec: &LaunchSpec, config: &'a Config) -> Option<&'a Verif
         return None;
     }
     config.verification.get(spec.project.as_deref()?)
+}
+
+/// Refuses a Windows host that takes `project`'s work while the project has
+/// an entry here. A browser has no boundary of its own on Windows, and a
+/// launch there is given neither the environment nor a session to it, so a
+/// reviewer would judge UI criteria it cannot check. The host says so
+/// before it claims or launches anything.
+pub fn refuse_on_windows(config: &Config, project: &str) -> Result<()> {
+    ensure!(
+        !config.verification.contains_key(project),
+        "[verification.{project}] names a verification environment, and a browser is \
+         unsupported on a Windows host: remove the entry, and have UI criteria reviewed on Linux"
+    );
+    Ok(())
 }
 
 /// Where the host owner installs `project`'s test login (reviewer-only, 0600).
@@ -116,6 +131,16 @@ mod tests {
             ..spec(Role::Reviewer)
         };
         assert!(environment(&other, &config).is_empty());
+    }
+
+    #[test]
+    fn a_windows_host_refuses_a_project_with_an_entry_whatever_it_says_of_the_browser() {
+        let mut config = config();
+        let refused = refuse_on_windows(&config, "p1").unwrap_err().to_string();
+        assert!(refused.contains("a browser is unsupported"), "{refused}");
+        config.verification.get_mut("p1").unwrap().browser = false;
+        assert!(refuse_on_windows(&config, "p1").is_err());
+        refuse_on_windows(&config, "p2").unwrap();
     }
 
     #[cfg(unix)]

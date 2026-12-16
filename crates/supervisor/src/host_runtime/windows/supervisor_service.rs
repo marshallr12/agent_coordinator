@@ -157,13 +157,14 @@ fn with_stand_in(
 /// Runs the loop with work from the coordinator project and launches at
 /// the runner: the provider harness in a clone when
 /// `[windows_supervisor.harness]` is enabled, the fixture command
-/// otherwise.
+/// otherwise. A project whose reviews need a browser is refused first.
 fn with_coordinator(
     config: &Config,
     settings: &SupervisorSettings,
     host: &Host,
     pace: ServicePace<'_>,
 ) -> Result<()> {
+    crate::verification::refuse_on_windows(config, &settings.coordinator.project_id)?;
     let access = Access::open(&settings.coordinator)?;
     let api = Arc::new(access.api()?);
     let held = access.known_credentials();
