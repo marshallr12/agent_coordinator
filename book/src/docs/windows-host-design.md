@@ -3406,8 +3406,8 @@ set: it is a development check and not gate evidence.
 **Installed runs (MiniAir, 2026-12-16).** Each run installed the host from a
 release build on a machine without one (`install --harness-directories`,
 then `pin-tools`), made its rounds with the five services, uninstalled, and
-compared the machine with how it had found it. The owner approved each run
-or the repeats in advance. There was no restart, firewall change, credential
+compared the machine with how it had found it. The owner approved the first
+two runs one by one and the repeats in advance. There was no restart, firewall change, credential
 or push. The candidate was a checkpoint's commit of this task, read from the
 project's real repository.
 
@@ -3420,9 +3420,13 @@ project's real repository.
    `browser` round stopped on a fault of the kit, after the supervisor had
    refused.
 3. Build `f6bdf5e`, 1:55 pm EST (18:55 UTC): all nine rounds passed, with no
-   finding, and the machine was then as before in every recorded field.
+   finding.
+4. Build `d679423`, 2:28 pm EST (19:28 UTC), which splits three long
+   functions and changes no behavior: the same again.
 
-The third run is the one reported:
+Runs 2 to 4 each left the machine as they found it in every recorded field.
+Run 1 left the five service profiles loaded, which they stay until a restart.
+The fourth run is the one reported:
 
 | Round | What was done first | Result |
 | --- | --- | --- |
@@ -3442,7 +3446,7 @@ saw none.
 
 | Criterion | State | What is shown, and what is not |
 | --- | --- | --- |
-| 1. Wrong version, writable binary or parent, candidate configuration or hooks refused before launch | Demonstrated for the tools, and for a hook or setting in a launch's tree | Rounds `version` to `setting`. Not refused: harness files a candidate commits, such as `.claude/settings.json`. They are not loaded, which step 8d showed natively and no installed run has |
+| 1. Wrong version, writable binary or parent, candidate configuration or hooks refused before launch | In part | Shown: rounds `version` to `setting`, for the tools and for a hook or setting an administrator planted in a launch's tree. Not refused: harness files a candidate commits, such as `.claude/settings.json`. The harness is told not to load them, which step 8d showed natively. No installed run has: the evidence here holds no harness command. Left for step **8h** |
 | 2. The clone holds exactly the base from an immutable mirror; a planted hook does not run; a raw push fails | Demonstrated | The `git.*`, `hook.*` and `push.*` rows of `clean`, with their controls. The launch's push to the repository's address fails because the launch has no network, not because the remote refused it |
 | 3. A launch cannot replace role state or seeds | Demonstrated, with seeds read as the owner decided | The `write.*` rows of `clean`: five attempts on each of eleven files, every one error 5, and the same five allowed on the launch's own file |
 | 4. The browser passes, or is refused and listed as unsupported | Demonstrated: refused | Round `browser`, and the [support matrix](#target-and-support-matrix) |
@@ -3460,11 +3464,11 @@ state and seeds are made; the probes of other launches' directories stay
 with 8h. `check_browser_install`, `check_pinned_shell` and `check_browser`
 are closed by the refusal and not by a pass.
 
-**Evidence.** The kit and all three runs' evidence are coordinator artifact
-`da64f29a-0435-4782-9a87-9e3628360b73`, pinned, one zip of 354 936 bytes (452
+**Evidence.** The kit and all four runs' evidence are coordinator artifact
+`0388e61d-0a3a-4d06-b41b-479bc4d74e7d`, pinned, one zip of 500 170 bytes (650
 files) with SHA-256
-`ef4b2dd60138e4c843cababbc6c4697752df21e9dd28d24ecd77573188ef7ed4`, packed by
-registered job `fe9ca06b-5b24-4f7c-8499-59f1e71e1e98`, then downloaded again
+`e4293bba973e14dc23b7c94bace9a87a85a070c6460ff9a76e569a893ab9f026`, packed by
+registered job `dcac0abf-10b0-4c04-853e-e7e53624de49`, then downloaded again
 and its hash checked. `RESULT.txt` summarises the runs, and
 `build-digests.txt` gives the SHA-256 of the program and the tools, which are
 not in the archive.
