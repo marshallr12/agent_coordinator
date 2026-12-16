@@ -67,7 +67,7 @@ impl RemoteCandidates {
 
     /// Runs Git in the store, unable to prompt, run a hook or ask a
     /// credential helper, and returns its trimmed output.
-    fn git(&self, arguments: &[&str]) -> Result<String> {
+    pub(super) fn git(&self, arguments: &[&str]) -> Result<String> {
         let quiet = [
             "credential.helper=",
             "core.hooksPath=",
@@ -129,7 +129,7 @@ impl RemoteCandidates {
     }
 
     /// Makes the bare repository unless it is there.
-    fn prepare(&self) -> Result<()> {
+    pub(super) fn prepare(&self) -> Result<()> {
         if !self.store.join("HEAD").is_file() {
             std::fs::create_dir_all(&self.store).context("make the candidate store")?;
             self.git(&["init", "--bare", "--quiet", "."])?;
@@ -137,10 +137,10 @@ impl RemoteCandidates {
         Ok(())
     }
 
-    /// Fetches `reference` and reads what it names, built on `base`.
-    fn read(&self, reference: &str, base: &str) -> Result<Published> {
-        self.prepare()?;
-        let fetch = format!("+{reference}:{FETCHED}");
+    /// Fetches the remote's `reference` to the store's ref `to`, and
+    /// nothing else.
+    pub(super) fn fetch(&self, reference: &str, to: &str) -> Result<()> {
+        let fetch = format!("+{reference}:{to}");
         let quiet = [
             "fetch",
             "--no-tags",
@@ -148,7 +148,14 @@ impl RemoteCandidates {
             "--quiet",
             "--",
         ];
-        self.git(&[&quiet[..], &[&self.url, &fetch]].concat())?;
+        let all = [&quiet[..], &[&self.url, &fetch]].concat();
+        self.git(&all).map(drop)
+    }
+
+    /// Fetches `reference` and reads what it names, built on `base`.
+    fn read(&self, reference: &str, base: &str) -> Result<Published> {
+        self.prepare()?;
+        self.fetch(reference, FETCHED)?;
         let id = |what: &str| self.git(&["rev-parse", "--verify", what]);
         let revision = id(&format!("{FETCHED}^{{commit}}"))?;
         let tree = id(&format!("{FETCHED}^{{tree}}"))?;
@@ -162,7 +169,7 @@ impl RemoteCandidates {
 
 /// Whether `reference` is a candidate ref made of plain path characters,
 /// so that it can be passed to Git as a refspec.
-fn plain_candidate(reference: &str) -> bool {
+pub(super) fn plain_candidate(reference: &str) -> bool {
     let allowed = |c: char| c.is_ascii_alphanumeric() || "-_./".contains(c);
     let rest = reference
         .strip_prefix(CANDIDATE_REFS)

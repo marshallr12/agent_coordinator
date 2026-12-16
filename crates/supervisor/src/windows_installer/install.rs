@@ -2,6 +2,7 @@
 //! at a time, and decides each on a fresh observation: a refusal that
 //! appears part-way stops it, and nothing is ever applied to a host that
 //! was only checked earlier. [`status`] observes and changes nothing.
+use super::access::AccessList;
 use super::coordinator;
 use super::journal::{Journal, Stage};
 use super::model::{Desired, Inputs, KeySpec, Layout, Overrides, Role, ServiceSpec};
@@ -69,6 +70,10 @@ pub trait Machine: Host {
     /// implementer's and the reviewer's, which the CLI locks to the
     /// supervisor's account.
     fn reclaim_tree(&mut self, path: &str) -> Result<Vec<String>>;
+    /// Gives everything in the tree at `path` to the administrators with the
+    /// access list `access`, never through a link, and returns each path
+    /// that could not be secured with why. `pin-tools` calls it.
+    fn secure_tree(&mut self, path: &str, access: &AccessList) -> Result<Vec<String>>;
     /// Deletes the registered service `name`; one that is not registered,
     /// or is already marked for deletion, is done.
     fn delete_service(&mut self, name: &str) -> Result<()>;

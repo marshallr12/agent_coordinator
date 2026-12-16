@@ -32,6 +32,7 @@ use std::sync::Arc;
 mod access;
 pub mod candidates;
 pub mod launch_calls;
+pub mod mirror;
 pub mod reviews;
 pub use access::{Access, ProcessCli, ServiceApi};
 

@@ -53,7 +53,7 @@ pub fn create(url: &str, mirror: Option<&Path>, revision: &str, dest: &Path) -> 
 
 /// Appends [`CHECKOUT_DIR`] to the clone's `info/exclude`, so the prepared
 /// worktree never shows up as untracked in the clone itself.
-fn exclude_checkout(dest: &Path) -> Result<()> {
+pub(crate) fn exclude_checkout(dest: &Path) -> Result<()> {
     use std::io::Write;
     let info = dest.join(".git/info");
     std::fs::create_dir_all(&info)?;

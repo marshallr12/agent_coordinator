@@ -78,6 +78,19 @@ fn launch_root(layout: &Layout, sids: &Sids) -> DirectorySpec {
     root
 }
 
+/// The mirror the launches' trees are cloned from (step 8g): the
+/// supervisor's account writes it, both runners' may read it, and no launch
+/// is granted anything. The supervisor makes the repository in it.
+fn mirror(layout: &Layout, sids: &Sids) -> DirectorySpec {
+    let supervisor = sids.supervisor.as_str();
+    let grants = [
+        (supervisor, MODIFY),
+        (sids.runner.as_str(), READ_EXECUTE),
+        (sids.reviewer_runner.as_str(), READ_EXECUTE),
+    ];
+    directory(layout.mirror(), &grants, &[supervisor])
+}
+
 /// What one `install` run's command line says about the provider tokens.
 /// Each `None` keeps what the manifest records.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -123,7 +136,8 @@ fn wanted(inputs: &Inputs, role: Role) -> bool {
 /// full control, and nobody else is granted anything: not the supervisor
 /// and not the other runner. Only the system and administrators may own
 /// it, so a directory the runner made there itself is refused. With any
-/// token installed, the harness launch root comes last.
+/// token installed, or when `inputs` ask for them, the mirror and the
+/// harness launch root come last.
 pub(super) fn directories(layout: &Layout, inputs: &Inputs, sids: &Sids) -> Vec<DirectorySpec> {
     let enrolled = Role::RUNNERS.into_iter().filter(|r| wanted(inputs, *r));
     let spec = |role| {
@@ -131,7 +145,8 @@ pub(super) fn directories(layout: &Layout, inputs: &Inputs, sids: &Sids) -> Vec<
         directory(layout.provider_dir(role), &grant, &[])
     };
     let mut all: Vec<DirectorySpec> = enrolled.map(spec).collect();
-    if !all.is_empty() {
+    if !all.is_empty() || inputs.harness_directories {
+        all.push(mirror(layout, sids));
         all.push(launch_root(layout, sids));
     }
     all

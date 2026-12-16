@@ -56,6 +56,25 @@ pub const WINDOWS_SHELLS: &[Recorded] = &[Recorded {
     evidence: "windows-host-design.md, A POSIX shell that starts in an AppContainer, 2026-11-16",
 }];
 
+/// Native Git programs whose commit, bundle and clone were observed inside a
+/// launch and in its runner on Windows. The program's own bytes are recorded
+/// here; the libraries and helpers beside it are held by the host's tool
+/// pins (`windows_installer::tool_pins`).
+pub const WINDOWS_GIT: &[Recorded] = &[Recorded {
+    version: "2.56.1.windows.2",
+    sha256: "e7a4965b06aa75ac8f1ed6799e19567c30a268e4f12412e748d162c04414d0f0",
+    evidence: "windows-host-design.md, Step 8d and Step 8g",
+}];
+
+/// The recorded Git whose program has the hash `sha256`, or why a program
+/// with that hash may not be a launch's or the host's Git.
+pub fn recorded_git(sha256: &str) -> Result<&'static Recorded, String> {
+    let known = |git: &&Recorded| git.sha256.eq_ignore_ascii_case(sha256);
+    WINDOWS_GIT.iter().find(known).ok_or_else(|| {
+        format!("git.exe (SHA-256 {sha256}) is not a recorded build of Git for Windows")
+    })
+}
+
 /// The recorded shell whose file has the hash `sha256`, or why a file with
 /// that hash may not run candidate commands.
 pub fn recorded_shell(sha256: &str) -> Result<&'static Recorded, String> {

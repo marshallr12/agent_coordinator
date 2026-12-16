@@ -26,21 +26,22 @@
 use super::control::{self, RunState, STOP_ORDER, Services};
 use super::coordinator::CLI;
 use super::install::Machine;
-use super::model::{BINARY, CONFIG, Inputs, Layout, RETIRED_RUNNER, Role, Sids};
+use super::model::{BINARY, CONFIG, Inputs, Layout, MIRROR, RETIRED_RUNNER, Role, Sids};
 use super::network_policy::Keys;
 use super::observed::{PathState, ProfileState};
 use super::plan;
 use super::service_sid::service_sid;
+use super::tool_pins::{PINS, TOOLS};
 use anyhow::{Context, Result};
 use serde::Serialize;
 
 /// What the program directory may hold: the binary, the configuration, the
-/// coordinator CLI, the kept releases and a file an interrupted write left
-/// beside its place.
-const PROGRAM_ENTRIES: [&str; 4] = [BINARY, CONFIG, CLI, "releases"];
+/// coordinator CLI, the kept releases, the pinned tools with their pins, and
+/// a file an interrupted write left beside its place.
+const PROGRAM_ENTRIES: [&str; 6] = [BINARY, CONFIG, CLI, "releases", TOOLS, PINS];
 /// What the state root may hold: the installer's and each service's
-/// directories, the retired single runner's, and the key's.
-const STATE_ENTRIES: [&str; 9] = [
+/// directories, the retired single runner's, the key's, and the mirror.
+const STATE_ENTRIES: [&str; 10] = [
     "installer",
     "runner-implementer",
     "runner-reviewer",
@@ -50,6 +51,7 @@ const STATE_ENTRIES: [&str; 9] = [
     "egress",
     "publication",
     "publication-key",
+    MIRROR,
 ];
 
 /// What `uninstall` found and did.

@@ -171,6 +171,7 @@ fn each_roles_provider_token_is_installed_from_its_file_and_a_second_run_changes
         let made = |path| Action::CreateDirectory { path };
         let wanted = [
             made(layout.provider_dir(role)),
+            made(layout.mirror()),
             made(layout.harness_launches()),
             Action::WriteManifest,
             install_action(role),
@@ -280,6 +281,32 @@ fn a_provider_token_is_where_its_runner_reads_it_below_its_own_state_directory()
     for service in [Role::Egress, Role::Publication, Role::Supervisor] {
         assert!(desired.provider_token(service).is_none(), "{service:?}");
     }
+}
+
+#[test]
+fn the_mirror_is_the_supervisors_to_write_and_the_runners_to_read() {
+    let layout = Layout::default();
+    let asked = Overrides {
+        harness_directories: true,
+        ..first_run(&[])
+    };
+    let mut host = FakeHost::clean();
+    assert!(install(&mut host, &asked).clean());
+    let desired = Desired::new(layout.clone(), recorded(&host), binary(), None).unwrap();
+    let spec = desired.directory(&layout.mirror()).unwrap();
+    let sids = Sids::of(&layout);
+    let wanted = AccessList::directory(&[
+        (SYSTEM, FULL),
+        (ADMINISTRATORS, FULL),
+        (&*sids.supervisor, MODIFY),
+        (&*sids.runner, READ_EXECUTE),
+        (&*sids.reviewer_runner, READ_EXECUTE),
+    ]);
+    assert_eq!(spec.access, wanted);
+    assert!(desired.directory(&layout.harness_launches()).is_some());
+    let again = install(&mut host, &Overrides::default());
+    assert!(again.clean() && again.applied.is_empty(), "{again:?}");
+    assert!(!installed(&[]).paths.contains_key(&layout.mirror()));
 }
 
 /// The launch root's whole access list on a host laid out as `layout`.

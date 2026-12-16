@@ -174,19 +174,25 @@ enum Commands {
     #[cfg(windows)]
     #[command(hide = true)]
     WindowsLaunchClone {
-        /// The repository to clone.
+        /// The repository the clone names as its origin.
         #[arg(long)]
         url: String,
-        /// The branch whose newest commit an implementer's clone is made
-        /// at.
-        #[arg(long, conflicts_with = "candidate_ref")]
+        /// The host's mirror of the repository, the only place the clone
+        /// is made from.
+        #[arg(long)]
+        mirror: PathBuf,
+        /// The tool directory and its pins, checked before Git runs.
+        #[arg(long, requires = "tool_pins")]
+        tools: Option<PathBuf>,
+        #[arg(long, requires = "tools")]
+        tool_pins: Option<PathBuf>,
+        /// The branch an implementer's clone is made for. Without it a
+        /// reviewer's source tree is made.
+        #[arg(long)]
         branch: Option<String>,
-        /// The published candidate a reviewer's source tree is made at,
-        /// and the commit it must be.
-        #[arg(long, requires = "candidate_revision")]
-        candidate_ref: Option<String>,
-        #[arg(long, requires = "candidate_ref")]
-        candidate_revision: Option<String>,
+        /// The commit of the mirror to clone.
+        #[arg(long)]
+        revision: String,
         /// The name and email the clone's commits carry.
         #[arg(long)]
         name: String,
@@ -298,6 +304,16 @@ enum HostCommand {
     /// Return to the kept previous release and the configuration it ran
     /// with. It refuses when no previous release is kept.
     Rollback(LayoutArgs),
+    /// Copy the tools launches and services run (Claude Code, the shell and
+    /// Git) into the program directory, give them to the administrators and
+    /// record every file's SHA-256. A build the repository does not record
+    /// is refused before anything is copied. Run it with the services
+    /// stopped.
+    PinTools(PinToolsArgs),
+    /// Hold the installed tools to their record: a changed, missing or
+    /// extra file, a link, or anything another account could change exits
+    /// non-zero. It changes nothing.
+    CheckTools(LayoutArgs),
     /// Stop and delete the four services, remove the program directory and
     /// the state tree, and remove the services' account profiles. A profile
     /// Windows keeps loaded is reported as pending: run it again after a
@@ -320,6 +336,19 @@ struct UpdateArgs {
     /// Install it even though it was rolled back before.
     #[arg(long)]
     retry: bool,
+}
+
+/// What `windows-host pin-tools` is told: where the owner's tools are.
+#[cfg(windows)]
+#[derive(Args)]
+struct PinToolsArgs {
+    #[command(flatten)]
+    layout: LayoutArgs,
+    /// The directory holding claude.exe (optional), sh.exe, bash.exe and
+    /// git\\bin\\git.exe with what Git needs beside it. It is copied, never
+    /// changed.
+    #[arg(long)]
+    source: String,
 }
 
 /// Where an installation lives.
@@ -396,6 +425,11 @@ struct InstallArgs {
     coordinator: CoordinatorArgs,
     #[command(flatten)]
     provider: ProviderTokenArgs,
+    /// Make the repository's mirror and the harness launch root although no
+    /// provider token is installed, as an acceptance round of the pinned
+    /// tools needs. A provider token asks for them by itself.
+    #[arg(long)]
+    harness_directories: bool,
 }
 
 /// What `windows-host install` can be told about the roles' provider
@@ -507,6 +541,7 @@ impl InstallArgs {
             stand_in_fixture: self.stand_in_fixture.clone().or(off),
             coordinator: self.coordinator.overrides(),
             provider: self.provider.overrides(),
+            harness_directories: self.harness_directories,
         }
     }
 }
@@ -768,6 +803,8 @@ fn windows_host(command: &HostCommand) -> Result<ExitCode> {
         }
         HostCommand::Update(args) => return windows_update(host, args, digest),
         HostCommand::Rollback(layout) => return windows_rollback(host, layout, digest),
+        HostCommand::PinTools(args) => return windows_pin_tools(host, args),
+        HostCommand::CheckTools(layout) => return windows_check_tools(&host, layout),
         HostCommand::Uninstall(layout) => return windows_uninstall(host, layout),
     };
     println!("{}", serde_json::to_string_pretty(&report)?);
@@ -849,6 +886,33 @@ fn windows_rollback(
     let report = rollback(&mut run)?;
     println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(report_code(report.succeeded()))
+}
+
+/// Runs `windows-host pin-tools` and prints what it pinned.
+#[cfg(windows)]
+fn windows_pin_tools(
+    mut host: agentc_supervisor::host_runtime::windows::installer::WindowsHost,
+    args: &PinToolsArgs,
+) -> Result<ExitCode> {
+    use agentc_supervisor::host_runtime::windows::installer::WindowsServices;
+    use agentc_supervisor::windows_installer::pin_tools::pin_tools;
+    let (layout, program) = (args.layout.layout(), host.source());
+    let from = (args.source.trim_end_matches('\\'), program.as_str());
+    let report = pin_tools(&mut host, &mut WindowsServices, &layout, from)?;
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Runs `windows-host check-tools` and prints what the pins hold.
+#[cfg(windows)]
+fn windows_check_tools(
+    host: &agentc_supervisor::host_runtime::windows::installer::WindowsHost,
+    layout: &LayoutArgs,
+) -> Result<ExitCode> {
+    use agentc_supervisor::windows_installer::pin_tools::check_tools;
+    let report = check_tools(host, &layout.layout())?;
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    Ok(ExitCode::SUCCESS)
 }
 
 /// Runs `windows-host uninstall`, prints its report and exits non-zero
@@ -944,12 +1008,15 @@ fn windows_launch_shell(command: &Commands) -> Option<u32> {
 /// subcommand.
 #[cfg(windows)]
 fn windows_launch_clone(command: &Commands) -> Option<i32> {
-    use agentc_supervisor::host_runtime::windows::launch_clone::{At, Origin, Wanted, run};
+    use agentc_supervisor::host_runtime::windows::launch_clone::{Origin, Wanted, run};
+    use agentc_supervisor::host_runtime::windows::pinned::Pinned;
     let Commands::WindowsLaunchClone {
         url,
+        mirror,
+        tools,
+        tool_pins,
         branch,
-        candidate_ref,
-        candidate_revision,
+        revision,
         name,
         email,
         dest,
@@ -962,20 +1029,13 @@ fn windows_launch_clone(command: &Commands) -> Option<i32> {
         name: name.clone(),
         email: email.clone(),
     };
-    let at = match (branch, candidate_ref, candidate_revision) {
-        (Some(branch), _, _) => At::Branch(branch.clone()),
-        (None, Some(reference), Some(revision)) => At::Candidate {
-            reference: reference.clone(),
-            revision: revision.clone(),
-        },
-        _ => {
-            eprintln!("agentc-supervisor: no clone was made: name a branch or a candidate");
-            return Some(1);
-        }
-    };
+    let pair = tools.clone().zip(tool_pins.clone());
     let wanted = Wanted {
         origin,
-        at,
+        mirror: mirror.clone(),
+        tools: pair.map(|(tools, pins)| Pinned { tools, pins }),
+        branch: branch.clone(),
+        revision: revision.clone(),
         dest: dest.clone(),
     };
     Some(match run(&wanted) {

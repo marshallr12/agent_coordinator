@@ -1,17 +1,18 @@
 //! The clones a runner makes for its harness launches (phase 8, step 8d).
 //!
-//! A clone is a transfer over the network that takes seconds or minutes,
+//! A clone copies a whole repository, which takes seconds or minutes,
 //! and the runner service serves its pipe on one thread that may never
 //! wait that long. So the runner starts each clone as a process of its
 //! own, this program's `windows-launch-clone` ([`super::launch_clone`]),
 //! and a client asks how it goes. The process runs as the runner's
-//! account, outside every launch: it may reach the network and write the
+//! account, outside every launch: it may read the mirror and write the
 //! launch's directories, which the launch's own processes then work in.
 //!
 //! The repository and the commit identity come from the runner's own
 //! configuration ([`CloneSettings`]); a request names only the launch and
-//! a branch.
+//! one commit of the host's mirror.
 use super::launch_clone::{At, Origin, is_commit_id};
+use super::pinned::Pinned;
 use anyhow::{Context, Result, bail, ensure};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -30,6 +31,11 @@ pub struct CloneSettings {
     /// The directory holding `git.exe`, put first on the clone's `PATH`;
     /// `None` leaves the runner's own `PATH`.
     pub git_dir: Option<PathBuf>,
+    /// The host's mirror of the repository, which the clones are made from.
+    pub mirror: PathBuf,
+    /// The pinned tools Git is one of, checked before it runs; `None`
+    /// checks nothing, which only a test does.
+    pub tools: Option<Pinned>,
 }
 
 /// The clones of one runner: at most one being made for each launch.
@@ -125,25 +131,23 @@ fn command(program: &Path, settings: &CloneSettings, at: &At, dest: &Path) -> Co
         .arg("windows-launch-clone")
         .args(["--url", &origin.url]);
     command.args(["--name", &origin.name, "--email", &origin.email]);
-    match at {
-        At::Branch(branch) => command.args(["--branch", branch]),
-        At::Candidate {
-            reference,
-            revision,
-        } => {
-            let named = [
-                "--candidate-ref",
-                reference,
-                "--candidate-revision",
-                revision,
-            ];
-            command.args(named)
-        }
-    };
+    command.arg("--mirror").arg(&settings.mirror);
+    if let Some(Pinned { tools, pins }) = &settings.tools {
+        command.arg("--tools").arg(tools);
+        command.arg("--tool-pins").arg(pins);
+    }
+    if let At::Base { branch, .. } = at {
+        command.args(["--branch", branch]);
+    }
+    command.args(["--revision", at.revision()]);
     command.arg("--dest").arg(dest);
     if let Some(path) = settings.git_dir.as_deref().and_then(path_with) {
         command.env("PATH", path);
     }
+    // Every Git call of the clone reads the repository's settings alone.
+    command
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "NUL");
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -163,9 +167,12 @@ fn path_with(first: &Path) -> Option<OsString> {
 mod tests {
     use super::*;
 
-    /// The branch the tests' clones are made at.
+    /// What the tests' clones are made at.
     fn main() -> At {
-        At::Branch("main".into())
+        At::Base {
+            branch: "main".into(),
+            revision: "a".repeat(40),
+        }
     }
 
     /// Settings naming a repository that is never reached.
@@ -178,6 +185,11 @@ mod tests {
         CloneSettings {
             origin,
             git_dir: Some(PathBuf::from(r"C:\git\bin")),
+            mirror: PathBuf::from(r"C:\m.git"),
+            tools: Some(Pinned {
+                tools: PathBuf::from(r"C:\t"),
+                pins: PathBuf::from(r"C:\p.json"),
+            }),
         }
     }
 
@@ -193,6 +205,7 @@ mod tests {
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
+        let revision = "a".repeat(40);
         let wanted = [
             "windows-launch-clone",
             "--url",
@@ -201,8 +214,16 @@ mod tests {
             "n",
             "--email",
             "e@example.invalid",
+            "--mirror",
+            r"C:\m.git",
+            "--tools",
+            r"C:\t",
+            "--tool-pins",
+            r"C:\p.json",
             "--branch",
             "main",
+            "--revision",
+            &revision,
             "--dest",
             r"C:\l\clone",
         ];

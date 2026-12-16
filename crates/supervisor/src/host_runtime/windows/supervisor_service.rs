@@ -176,7 +176,7 @@ fn with_coordinator(
     }
     let remote = &config.windows_publication.remote;
     let branch = harness_launches::target_branch(&*run.api, &settings.coordinator, remote)?;
-    let planner = harness_launches::planner(settings, &branch).holding(held.clone());
+    let planner = harness_launches::planner(settings, remote, &branch).holding(held.clone());
     let candidates = harness_launches::candidates(settings, remote);
     let run = run.reviewing(remote, &branch, held)?;
     run.launching(planner, Some(candidates), pace)

@@ -68,6 +68,7 @@ pub mod launch_coordinator_pipe;
 pub mod launch_shell;
 pub mod launch_submit;
 pub mod launcher;
+pub mod pinned;
 pub mod pipe;
 pub mod pipe_client;
 pub mod probe_round;
@@ -90,6 +91,7 @@ pub mod sys;
 pub mod text;
 pub mod token;
 pub mod token_inventory;
+pub mod tree_state;
 pub mod unix_socket;
 pub mod wfp;
 
@@ -154,11 +156,13 @@ pub trait Planner {
     }
 
     /// What `launch`'s clone is made at, for a launch that works in a
-    /// clone its runner makes: a branch for an implementer, a published
-    /// candidate for a reviewer. The remote host asks for the clone once
-    /// the launch is prepared, and waits for it. None by default.
-    fn clone_at(&self, _launch: &Launch) -> Option<launch_clone::At> {
-        None
+    /// clone its runner makes: the newest commit of a branch for an
+    /// implementer, a published candidate for a reviewer. The planner
+    /// takes the commit into the host's mirror, where the runner finds it,
+    /// before it answers. The remote host asks for the clone once the
+    /// launch is prepared, and waits for it. None by default.
+    fn clone_at(&self, _launch: &Launch) -> Result<Option<launch_clone::At>> {
+        Ok(None)
     }
 
     /// Whether this planner's launches run a provider harness. Such a

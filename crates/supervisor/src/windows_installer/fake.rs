@@ -385,6 +385,24 @@ impl Machine for FakeHost {
         Ok(Vec::new())
     }
 
+    /// Every directory and file below `path` gets the administrators as its
+    /// owner and the list; a file known only by its bytes becomes one.
+    fn secure_tree(&mut self, path: &str, access: &AccessList) -> Result<Vec<String>> {
+        let owner = || ADMINISTRATORS.to_owned();
+        let files = self.digests.keys().filter(|p| below(p, path)).cloned();
+        for file in files.collect::<Vec<_>>() {
+            let (owner, access) = (owner(), access.clone());
+            self.paths.insert(file, PathState::File { owner, access });
+        }
+        for (_, state) in self.paths.iter_mut().filter(|(p, _)| below(p, path)) {
+            if let PathState::Directory { .. } = state {
+                let (owner, access) = (owner(), access.clone());
+                *state = PathState::Directory { owner, access };
+            }
+        }
+        Ok(Vec::new())
+    }
+
     fn delete_service(&mut self, name: &str) -> Result<()> {
         self.services.remove(name);
         Ok(())

@@ -20,7 +20,10 @@
 //! what is there ([`admitted`]): a harness build that is not in the
 //! capability record, a shell that is not the recorded one, or a copy of
 //! this program that is not this program refuses the launch. The build is
-//! named from its hash alone and is never run to ask.
+//! named from its hash alone and is never run to ask. On an installed host
+//! the whole directory, Git included, is first held to its pins
+//! ([`super::pinned`], step 8g): every file's bytes, and that only an
+//! administrator can change it.
 //!
 //! **The permission mode.** A reviewer runs as on Linux: `dontAsk` with
 //! the role's allow list. An implementer runs with `bypassPermissions`,
@@ -39,12 +42,14 @@ use super::job::Limits;
 use super::launch_clone::At;
 use super::launch_shell;
 use super::launcher::{LaunchSpec, Staged};
+use super::pinned::Pinned;
 use super::process::Command;
 use crate::candidate::capability::{self, Facts, Host, Recorded, Runner};
 use crate::profile::{Harness, Role, review_schema};
 use crate::provider_bridge::check_socket_path;
 use crate::role_settings;
 use crate::run_loop::Launch;
+use crate::service::coordinator::mirror::Mirror;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -90,6 +95,12 @@ pub struct Harnessed {
     git: Option<PathBuf>,
     /// The candidate each reviewer launch judges.
     reviewed: Reviewed,
+    /// The tool directory's pins; `None` checks only the programs
+    /// [`admitted`] names, which only a test does.
+    pinned: Option<Pinned>,
+    /// The mirror a clone's commit is taken into. A planner that makes
+    /// clones needs it.
+    mirror: Option<Mirror>,
 }
 
 /// The published candidate each reviewer launch judges, by the launch's
@@ -148,7 +159,30 @@ impl Harnessed {
             branch: None,
             git: None,
             reviewed: Reviewed::default(),
+            pinned: None,
+            mirror: None,
         }
+    }
+
+    /// This planner, admitting a launch only while the tool directory is
+    /// the one the file `pins` records.
+    pub fn pinned(mut self, pins: &Path) -> Self {
+        self.pinned = Some(Pinned {
+            tools: self.tools.clone(),
+            pins: pins.to_owned(),
+        });
+        self
+    }
+
+    /// This planner, taking each clone's commit into `mirror`.
+    pub fn mirroring(mut self, mirror: Mirror) -> Self {
+        self.mirror = Some(mirror);
+        self
+    }
+
+    /// The mirror a clone's commit is taken into.
+    fn mirror(&self) -> Result<&Mirror> {
+        self.mirror.as_ref().context("this host has no mirror")
     }
 
     /// This planner, making each reviewer launch's source tree at the
@@ -485,11 +519,14 @@ impl super::Planner for Harnessed {
     }
 
     /// Refuses the launch unless the tool directory holds what a launch
-    /// of this role and the launch's harness may run ([`admitted`]).
+    /// of this role and the launch's harness may run ([`admitted`]), and
+    /// is the pinned one where there are pins.
     fn admit(&self, launch: &Launch) -> Result<()> {
         let harness = launch.vendor.harness;
-        let admitted = admitted(&self.tools, self.role, harness, &self.program()?);
-        admitted
+        let pinned = self.pinned.as_ref().map_or(Ok(()), Pinned::check);
+        let program = self.program()?;
+        pinned
+            .and_then(|()| admitted(&self.tools, self.role, harness, &program))
             .map(|_| ())
             .context("the launch is refused before it is prepared")
     }
@@ -499,13 +536,26 @@ impl super::Planner for Harnessed {
         true
     }
 
-    /// An implementer's clone is made at the configured branch, a
-    /// reviewer's source tree at the candidate its review named.
-    fn clone_at(&self, launch: &Launch) -> Option<At> {
-        match self.role {
-            Role::Implementer => self.branch.clone().map(At::Branch),
-            Role::Reviewer => self.reviewed.of(launch.session_id),
+    /// An implementer's clone is made at the configured branch's newest
+    /// commit, a reviewer's source tree at the candidate its review named.
+    /// Either is taken into the mirror first.
+    fn clone_at(&self, launch: &Launch) -> Result<Option<At>> {
+        if self.role == Role::Implementer {
+            let Some(branch) = self.branch.clone() else {
+                return Ok(None);
+            };
+            let revision = self.mirror()?.branch(&branch)?;
+            return Ok(Some(At::Base { branch, revision }));
         }
+        let at = self.reviewed.of(launch.session_id);
+        if let Some(At::Candidate {
+            reference,
+            revision,
+        }) = &at
+        {
+            self.mirror()?.candidate(reference, revision)?;
+        }
+        Ok(at)
     }
 
     /// The role's settings and, for an implementer, its prefix script. A
@@ -513,7 +563,7 @@ impl super::Planner for Harnessed {
     /// reviewer launch nothing named a candidate for is refused here,
     /// while it is being prepared: it would judge an empty tree.
     fn staged(&self, launch: &Launch) -> Result<Vec<(Staged, String)>> {
-        let named = self.role != Role::Reviewer || self.clone_at(launch).is_some();
+        let named = self.role != Role::Reviewer || self.reviewed.of(launch.session_id).is_some();
         ensure!(named, "no candidate was named for this reviewer launch");
         let mut files = vec![(Staged::RoleSettings, settings(self.role))];
         if self.role == Role::Implementer {

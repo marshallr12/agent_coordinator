@@ -314,12 +314,26 @@ fn a_planner_can_be_told_which_program_its_tool_copy_must_be() {
 #[test]
 fn an_implementer_clones_its_branch_and_a_reviewer_the_candidate_named_for_it() {
     use super::super::launch_clone::At;
-    let launch = launch();
-    assert_eq!(planner(Role::Implementer).clone_at(&launch), None);
+    use crate::service::coordinator::launch_calls::submit::CANDIDATE_REFS;
+    let (launch, dir) = (launch(), tempfile::tempdir().unwrap());
+    let reference = format!("{CANDIDATE_REFS}/t/l");
+    let (mirror, commit) = mirrored(dir.path(), &reference);
+    let at = |planner: &Harnessed| planner.clone_at(&launch).unwrap();
+    assert_eq!(at(&planner(Role::Implementer)), None);
+    let unmirrored = planner(Role::Implementer).cloning("main");
+    assert!(
+        unmirrored.clone_at(&launch).is_err(),
+        "a clone of no mirror"
+    );
     let cloning = planner(Role::Implementer)
         .cloning("main")
+        .mirroring(mirror.clone())
         .with_git(Path::new(r"C:\git\bin"));
-    assert_eq!(cloning.clone_at(&launch), Some(At::Branch("main".into())));
+    let base = At::Base {
+        branch: "main".into(),
+        revision: commit.clone(),
+    };
+    assert_eq!(at(&cloning), Some(base));
     let (_, command) = cloning.plan(&launch).unwrap();
     assert!(
         command.environment["PATH"].starts_with(r"C:\git\bin;"),
@@ -328,18 +342,50 @@ fn an_implementer_clones_its_branch_and_a_reviewer_the_candidate_named_for_it() 
     let reviewed = Reviewed::default();
     let reviewer = planner(Role::Reviewer)
         .cloning("main")
+        .mirroring(mirror)
         .reviewing(reviewed.clone());
-    assert_eq!(
-        reviewer.clone_at(&launch),
-        None,
-        "a reviewer cloned a branch"
-    );
+    assert_eq!(at(&reviewer), None, "a reviewer cloned a branch");
     let candidate = At::Candidate {
-        reference: "r".into(),
-        revision: "c".into(),
+        reference: reference.clone(),
+        revision: commit,
     };
     reviewed.name(launch.session_id, candidate.clone());
-    assert_eq!(reviewer.clone_at(&launch), Some(candidate));
+    assert_eq!(at(&reviewer), Some(candidate));
+    let moved = At::Candidate {
+        reference,
+        revision: "a".repeat(40),
+    };
+    reviewed.name(launch.session_id, moved);
+    assert!(reviewer.clone_at(&launch).is_err(), "a moved candidate");
     reviewed.forget(launch.session_id);
-    assert_eq!(reviewer.clone_at(&launch), None);
+    assert_eq!(at(&reviewer), None);
+}
+
+/// A remote whose `main` and `reference` are one commit, and its mirror,
+/// still empty; returns the mirror and the commit.
+fn mirrored(root: &Path, reference: &str) -> (Mirror, String) {
+    let git = |line: &str| {
+        let mut git = std::process::Command::new("git");
+        let output = git.current_dir(root).args(line.split_whitespace()).output();
+        let output = output.unwrap();
+        assert!(output.status.success(), "{line}: {output:?}");
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+    git("init -q --bare remote.git");
+    git("init -q work");
+    git("-C work -c user.name=t -c user.email=t@e.invalid commit -q --allow-empty -m c");
+    let refs = format!("HEAD:refs/heads/main HEAD:{reference}");
+    git(&format!("-C work push -q ../remote.git {refs}"));
+    let remote = root.join("remote.git").display().to_string();
+    let commit = git("-C work rev-parse HEAD");
+    (Mirror::new(&remote, &root.join("mirror.git")), commit)
+}
+
+#[test]
+fn a_planner_with_pins_refuses_a_launch_whose_tools_are_not_pinned() {
+    let dir = unrecorded_tools();
+    let planner = Harnessed::new(Role::Reviewer, dir.path(), Path::new(ROOT), limits());
+    let planner = planner.pinned(&dir.path().join("tool-pins.json"));
+    let refused = format!("{:#}", planner.admit(&launch()).unwrap_err());
+    assert!(refused.contains("not pinned"), "{refused}");
 }

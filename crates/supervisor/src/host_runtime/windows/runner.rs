@@ -22,6 +22,7 @@ use super::provider_credential::Store;
 use super::reader::{Part, PathRefused, validated_read, validated_read_some};
 use super::recovery;
 use super::text::wide;
+use super::tree_state;
 use super::wfp::guard::{Guard, PolicyNotInPlace};
 use crate::candidate::capability::Runner as Readiness;
 use crate::host_runtime::Recovery;
@@ -324,6 +325,9 @@ pub struct Runner {
     provider: Store,
     /// The clones being made for this run's launches.
     clones: Clones,
+    /// Each made clone's place and what its Git files were when it was
+    /// made, which its launch's start compares.
+    trees: BTreeMap<String, (PathBuf, tree_state::State)>,
 }
 
 /// A reviewer launch's candidate and the threads that serve its pipe.
@@ -364,6 +368,7 @@ impl Runner {
             network: Guard::default(),
             provider: Store::below(state),
             clones: Clones::new(None)?,
+            trees: BTreeMap::new(),
         })
     }
 
@@ -374,14 +379,24 @@ impl Runner {
     }
 
     /// Starts the clone at `at` for the prepared launch `launch`: an
-    /// implementer's at a branch in its working directory, a reviewer's
-    /// at a candidate in its candidate's source tree.
+    /// implementer's in its working directory, a reviewer's in its
+    /// candidate's source tree.
     fn clone_for(&mut self, launch: &str, at: &At) -> Result<Value> {
         let entry = self.entry(launch)?;
         let prepared = entry.stage == Stage::Prepared;
         ensure!(prepared, "launch {launch} is not newly prepared");
-        let dest = match (entry.role, at) {
-            (Some(Role::Implementer), At::Branch(_)) => {
+        let dest = Self::tree(launch, entry, at)?;
+        self.clones.start(launch, at, &dest)?;
+        self.trees
+            .insert(launch.to_owned(), (dest, BTreeMap::new()));
+        Ok(json!({}))
+    }
+
+    /// Where the clone at `at` of the launch `entry` is made. An
+    /// implementer gets a base, a reviewer a candidate, never the other.
+    fn tree(launch: &str, entry: Entry, at: &At) -> Result<PathBuf> {
+        Ok(match (entry.role, at) {
+            (Some(Role::Implementer), At::Base { .. }) => {
                 let work = entry.work.context("the launch has no working directory")?;
                 work.join(CLONE_DIR)
             }
@@ -390,16 +405,20 @@ impl Runner {
                 candidate.source
             }
             _ => bail!("launch {launch} is not of the role that clone is for"),
-        };
-        self.clones.start(launch, at, &dest)?;
-        Ok(json!({}))
+        })
     }
 
-    /// How the clone of `launch` goes.
+    /// How the clone of `launch` goes. Once it is made, what its Git files
+    /// are is kept for the launch's start.
     fn cloned(&mut self, launch: &str) -> Result<Value> {
         self.entry(launch)?;
         Ok(match self.clones.poll(launch)? {
-            Some(base) => json!({"done": true, "base": base}),
+            Some(base) => {
+                if let Some((tree, state)) = self.trees.get_mut(launch) {
+                    *state = tree_state::state(tree)?;
+                }
+                json!({"done": true, "base": base})
+            }
             None => json!({"done": false}),
         })
     }
@@ -833,7 +852,8 @@ impl Runner {
     }
 
     /// Starts a prepared launch once its environment holds no coordinator
-    /// credential ([`refuse_credentials`]) and its candidate runner and,
+    /// credential ([`refuse_credentials`]), its clone is as it was made
+    /// ([`tree_state`]), and its candidate runner and,
     /// when they are configured, the egress and publication brokers allow
     /// it. A launch with a coordinator pipe is told its path. A start that
     /// fails gives up the brokers' admissions again. With `provider`, the
@@ -851,6 +871,9 @@ impl Runner {
         refuse_credentials(launch, &command.environment, &entry.known_digests)?;
         ensure!(!self.launcher.runs(launch)?, "launch {launch} already runs");
         self.refuse_broken_candidate(launch)?;
+        if let Some((tree, made)) = self.trees.get(launch) {
+            tree_state::unchanged(tree, made).context("the launch is refused before it starts")?;
+        }
         let command = self.with_coordinator_pipe(launch, command)?;
         let command = self.egress.admit(&entry, &command)?;
         let admitted = self.publication.admit(&entry, &command);
@@ -959,6 +982,7 @@ impl Runner {
         }
         self.journal.remove(launch)?;
         self.mine.remove(launch);
+        self.trees.remove(launch);
         Ok(
             json!({ "profile_deleted": profile_deleted, "detail": detail,
                    "directories_removed": remove, "egress_detail": egress,

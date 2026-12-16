@@ -7,6 +7,7 @@
 //! owner's: the installer does not write it. Both the supervisor and the
 //! runner services read it, the supervisor to plan launches and read
 //! candidates, a runner to make its launches' clones.
+use crate::windows_installer::tool_pins::PINS;
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -29,8 +30,12 @@ pub struct HarnessSettings {
     pub launch_root: PathBuf,
     /// The directory holding `git.exe` and the libraries it loads. It is
     /// on every launch's `PATH`, a runner clones with it and the
-    /// supervisor reads candidates with it.
+    /// supervisor reads candidates with it. It must be in `tools_dir`,
+    /// whose pins cover it.
     pub git_dir: PathBuf,
+    /// The host's mirror of the repository: the supervisor takes commits
+    /// into it and the runners clone from it.
+    pub mirror: PathBuf,
     /// The workstation the launches' coordinator sessions are connected
     /// from, and their clones registered on. Empty: this computer's name.
     pub workstation: String,
@@ -47,6 +52,7 @@ impl Default for HarnessSettings {
             tools_dir: PathBuf::from(r"C:\Program Files\agentc\tools"),
             launch_root: PathBuf::from(r"C:\agentc-launches"),
             git_dir: PathBuf::from(r"C:\Program Files\agentc\tools\git\bin"),
+            mirror: PathBuf::from(r"C:\ProgramData\agentc\mirror.git"),
             workstation: String::new(),
             author_name: "agentc implementer".into(),
             author_email: "agentc-implementer@agentc.invalid".into(),
@@ -67,6 +73,10 @@ impl HarnessSettings {
                 "windows_supervisor.harness.{name} must be an absolute path"
             );
         }
+        ensure!(
+            self.git_is_pinned(),
+            "windows_supervisor.harness.git_dir must be below tools_dir, whose pins cover it"
+        );
         for (name, text) in [
             ("author_name", &self.author_name),
             ("author_email", &self.author_email),
@@ -81,12 +91,30 @@ impl HarnessSettings {
     }
 
     /// The table's directories, each with its entry's name.
-    fn directories(&self) -> [(&'static str, &Path); 3] {
+    fn directories(&self) -> [(&'static str, &Path); 4] {
         [
             ("tools_dir", &self.tools_dir),
             ("launch_root", &self.launch_root),
             ("git_dir", &self.git_dir),
+            ("mirror", &self.mirror),
         ]
+    }
+
+    /// The tool directory's pins: the file beside it that `windows-host
+    /// pin-tools` writes.
+    pub fn pins(&self) -> PathBuf {
+        let tools = self.tools_dir.to_string_lossy();
+        let tools = tools.trim_end_matches(['\\', '/']);
+        let parent = tools.rfind(['\\', '/']).map_or("", |at| &tools[..at]);
+        PathBuf::from(format!(r"{parent}\{PINS}"))
+    }
+
+    /// Whether Git's directory is below the tool directory, by its text.
+    fn git_is_pinned(&self) -> bool {
+        let text = |path: &Path| path.to_string_lossy().replace('/', r"\").to_lowercase();
+        let (tools, git) = (text(&self.tools_dir), text(&self.git_dir));
+        let below = git.strip_prefix(tools.trim_end_matches('\\'));
+        below.is_some_and(|rest| rest.starts_with('\\')) && !git.contains(r"\..")
     }
 
     /// The Git program.
@@ -135,6 +163,23 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("launch_root")
+        );
+        for git in [
+            r"C:\git",
+            r"C:\Program Files\agentc\tools2",
+            r"C:\Program Files\agentc\tools\..\x",
+        ] {
+            let unpinned = HarnessSettings {
+                git_dir: git.into(),
+                ..enabled()
+            };
+            let refused = unpinned.validate().unwrap_err().to_string();
+            assert!(refused.contains("git_dir"), "{git}: {refused}");
+        }
+        let pins = enabled().pins();
+        assert_eq!(
+            pins.to_string_lossy(),
+            r"C:\Program Files\agentc\tool-pins.json"
         );
         let option = HarnessSettings {
             author_name: "-c".into(),

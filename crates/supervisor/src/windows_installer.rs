@@ -26,10 +26,12 @@ pub mod journal;
 pub mod model;
 pub mod network_policy;
 pub mod observed;
+pub mod pin_tools;
 pub mod plan;
 pub mod provider_token;
 pub mod release;
 pub mod service_sid;
+pub mod tool_pins;
 pub mod uninstall;
 pub mod update;
 

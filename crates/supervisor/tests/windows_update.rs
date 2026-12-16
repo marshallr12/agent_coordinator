@@ -31,6 +31,7 @@ use agentc_supervisor::service::lifecycle::{
     Kind, Lifecycle, Limits, Monotonic, Report, Request as Ending, Signal,
 };
 use agentc_supervisor::service::startup::{self, Settled};
+use agentc_supervisor::windows_installer::access::AccessList;
 use agentc_supervisor::windows_installer::control::{RunState, Services, start_line};
 use agentc_supervisor::windows_installer::model::{Inputs, Layout, Role};
 use agentc_supervisor::windows_installer::network_policy::{Keys, Spec, State};
@@ -118,6 +119,9 @@ impl Machine for Files {
     }
     fn reclaim_tree(&mut self, path: &str) -> anyhow::Result<Vec<String>> {
         anyhow::bail!("this test takes no tree: {path}")
+    }
+    fn secure_tree(&mut self, path: &str, _: &AccessList) -> anyhow::Result<Vec<String>> {
+        anyhow::bail!("this test secures no tree: {path}")
     }
     fn delete_service(&mut self, name: &str) -> anyhow::Result<()> {
         anyhow::bail!("this test deletes no service: {name}")

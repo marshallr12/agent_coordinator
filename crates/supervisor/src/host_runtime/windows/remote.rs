@@ -148,13 +148,15 @@ impl<P: Planner, L: Link> RemoteHost<P, L> {
     }
 
     /// Has the runner make `launch`'s clone, when its planner names a
-    /// branch, and waits up to [`CLONE_PATIENCE`] for it. A clone that
-    /// fails takes the prepared launch with it.
+    /// commit, and waits up to [`CLONE_PATIENCE`] for it. A commit that
+    /// cannot be had, or a clone that fails, takes the prepared launch with
+    /// it.
     fn make_clone(&mut self, launch: &Launch) -> Result<()> {
-        let Some(at) = self.planner.clone_at(launch) else {
-            return Ok(());
+        let cloned = match self.planner.clone_at(launch) {
+            Ok(None) => return Ok(()),
+            Ok(Some(at)) => self.cloned(launch, &at),
+            Err(error) => Err(error),
         };
-        let cloned = self.cloned(launch, &at);
         if cloned.is_err() {
             let mut request = Self::about("cleanup", launch);
             request["remove_directories"] = json!(true);
@@ -1170,8 +1172,9 @@ mod tests {
             Fixed.plan(launch)
         }
 
-        fn clone_at(&self, _launch: &Launch) -> Option<At> {
-            Some(At::Branch("main".to_owned()))
+        fn clone_at(&self, _launch: &Launch) -> Result<Option<At>> {
+            let (branch, revision) = ("main".to_owned(), "b0b0".to_owned());
+            Ok(Some(At::Base { branch, revision }))
         }
     }
 
@@ -1183,7 +1186,8 @@ mod tests {
         assert_eq!(host.base(&launch), None);
         host.prepare(&launch).unwrap();
         assert_eq!(fake.ops(), ["prepare", "clone", "cloned"]);
-        assert_eq!(fake.0.borrow().asked[1]["at"], json!({"branch": "main"}));
+        let named = json!({"base": {"branch": "main", "revision": "b0b0"}});
+        assert_eq!(fake.0.borrow().asked[1]["at"], named);
         assert_eq!(host.base(&launch).as_deref(), Some("b0b0"));
         host.cleanup(&launch).unwrap();
         assert_eq!(host.base(&launch), None, "the base outlived the launch");

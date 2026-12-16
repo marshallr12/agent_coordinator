@@ -707,6 +707,7 @@ mod hand_in {
     use agentc_supervisor::service::coordinator::launch_calls::{
         self, Callers, Judge, Live, LiveLaunch, RoleAccess,
     };
+    use agentc_supervisor::service::coordinator::mirror::Mirror;
     use agentc_supervisor::service::coordinator::{Api, Cli, CliOutput};
     use serde_json::{Value, json};
     use std::collections::BTreeMap;
@@ -826,15 +827,19 @@ mod hand_in {
     /// Has this program's clone subcommand clone `origin`'s `main` into
     /// `dest`, as a runner does, and returns the commit it was made at.
     fn cloned(origin: Origin, dest: &Path) -> String {
+        let mirror = dest.with_extension("mirror.git");
+        let revision = Mirror::new(&origin.url, &mirror).branch("main").unwrap();
         let settings = CloneSettings {
             origin,
             git_dir: None,
+            mirror,
+            tools: None,
         };
         let program = Path::new(env!("CARGO_BIN_EXE_agentc-supervisor"));
         let mut clones = Clones::run_by(Some(settings), program);
-        clones
-            .start("l1", &At::Branch("main".into()), dest)
-            .unwrap();
+        let branch = "main".to_owned();
+        let at = At::Base { branch, revision };
+        clones.start("l1", &at, dest).unwrap();
         loop {
             match clones.poll("l1").unwrap() {
                 Some(base) => return base,
@@ -885,7 +890,10 @@ mod hand_in {
         let shared = sddl::shared_source(&me, &[&reviewer.package]).unwrap();
         create_directory(&source, &shared).unwrap();
         let revision = git(Path::new(&origin.url), &["rev-parse", reference]);
-        launch_clone::candidate(origin, (reference, &revision), &source).unwrap();
+        let mirror = work.parent().unwrap().join("review-mirror.git");
+        let taken = Mirror::new(&origin.url, &mirror).candidate(reference, &revision);
+        taken.unwrap();
+        launch_clone::candidate((origin, &mirror), &revision, &source).unwrap();
         std::fs::create_dir(work.join("tmp")).unwrap();
         let script = REVIEW.replace("BASE", base);
         let shell = tools.join("sh.exe").display().to_string();

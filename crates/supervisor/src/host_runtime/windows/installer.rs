@@ -23,6 +23,7 @@ use super::reader;
 use super::wfp::Engine;
 use super::wfp::policy::Policy;
 use crate::windows_installer::Host;
+use crate::windows_installer::access::AccessList;
 use crate::windows_installer::config_text;
 use crate::windows_installer::model::{Desired, KeySpec, Role, ServiceSpec};
 use crate::windows_installer::network_policy::{Keys, Spec, State};
@@ -242,6 +243,10 @@ impl Machine for WindowsHost {
 
     fn reclaim_tree(&mut self, path: &str) -> Result<Vec<String>> {
         reclaim::reclaim_tree(path)
+    }
+
+    fn secure_tree(&mut self, path: &str, access: &AccessList) -> Result<Vec<String>> {
+        reclaim::secure_tree(path, access)
     }
 
     fn delete_service(&mut self, name: &str) -> Result<()> {

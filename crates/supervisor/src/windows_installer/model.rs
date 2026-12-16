@@ -27,6 +27,10 @@ pub const BINARY: &str = "agentc-supervisor.exe";
 /// The generated configuration's file name.
 pub const CONFIG: &str = "supervisor.toml";
 
+/// The repository's mirror in the state root: the supervisor's account alone
+/// writes it, and both runners clone their launches' trees from it.
+pub const MIRROR: &str = "mirror.git";
+
 /// The privileges a service's token may hold, and no others. Every service
 /// serves a named pipe and identifies its client by impersonating it, which
 /// is why `SeImpersonatePrivilege` stays; `SeChangeNotifyPrivilege` is what
@@ -120,6 +124,11 @@ impl Layout {
     /// The push App's key.
     pub fn key(&self) -> String {
         self.state(r"publication-key\push-app.pem")
+    }
+
+    /// The repository's mirror.
+    pub fn mirror(&self) -> String {
+        self.state(MIRROR)
     }
 
     /// The name of `role`'s service.
@@ -328,6 +337,11 @@ pub struct Inputs {
     /// Whether the reviewer's provider token is installed.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub reviewer_provider_token: bool,
+    /// Whether the harness launches' directories, the mirror and the launch
+    /// root, are made although no provider token is installed. A token asks
+    /// for them by itself.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub harness_directories: bool,
 }
 
 /// What one `install` run was told on its command line. Each `None` keeps
@@ -348,6 +362,9 @@ pub struct Overrides {
     pub coordinator: coordinator::Overrides,
     /// The roles' provider token files.
     pub provider: provider_token::Overrides,
+    /// Whether to make the harness launches' directories; `false` keeps
+    /// what the manifest records.
+    pub harness_directories: bool,
 }
 
 impl Inputs {
@@ -362,6 +379,7 @@ impl Inputs {
             stand_in_fixture,
             coordinator,
             provider,
+            harness_directories,
         } = overrides;
         self.remote = remote.clone().unwrap_or(self.remote);
         (self.app_id, self.installation_id) = app.unwrap_or((self.app_id, self.installation_id));
@@ -370,6 +388,7 @@ impl Inputs {
         self.stand_in_fixture = stand_in_fixture.clone().unwrap_or(self.stand_in_fixture);
         coordinator.apply(&mut self);
         provider.apply(&mut self);
+        self.harness_directories |= harness_directories;
         self
     }
 
@@ -699,8 +718,9 @@ fn probe_root(path: String, sid: &str) -> DirectorySpec {
 /// at every start. Users may read the program directory; nothing else is
 /// granted to anyone. The key's directory, the coordinator's protected
 /// directory, launch root and reviewer directory
-/// ([`coordinator::directories`]), and each runner's provider directory
-/// ([`provider_token::directories`]) come last and only when they are used.
+/// ([`coordinator::directories`]), and each runner's provider directory, the
+/// mirror and the harness launch root ([`provider_token::directories`])
+/// come last and only when they are used.
 fn directories(layout: &Layout, inputs: &Inputs, sids: &Sids) -> Vec<DirectorySpec> {
     let (runner, supervisor) = (sids.runner.as_str(), sids.supervisor.as_str());
     let reviewer = sids.reviewer_runner.as_str();

@@ -3,8 +3,9 @@
 //! harness planner, the reader of published candidates, the reviewer side
 //! and a runner's clone settings.
 //!
-//! All three use one repository, `[windows_publication] remote`: the
-//! runner clones it, the publication broker pushes candidates to it and
+//! All of them use one repository, `[windows_publication] remote`: the
+//! supervisor takes its commits into the mirror the runners clone from,
+//! the publication broker pushes candidates to it and
 //! the supervisor reads them back from it. The supervisor checks at its
 //! start that it is the coordinator project's repository
 //! ([`target_branch`]), since the service accepts a submission for no
@@ -12,6 +13,7 @@
 use super::clones::CloneSettings;
 use super::harness::{Harnessed, Reviewed};
 use super::launch_clone::{At, Origin};
+use super::pinned::Pinned;
 use super::remote::{PipeLink, RemoteHost};
 use super::supervisor_service::limits_of;
 use crate::config::Config;
@@ -20,8 +22,10 @@ use crate::run_loop::review::ReviewDriver;
 use crate::service::coordinator::ProcessCli;
 use crate::service::coordinator::candidates::{CleanClones, RemoteCandidates};
 use crate::service::coordinator::launch_calls::Candidates;
+use crate::service::coordinator::mirror::Mirror;
 use crate::service::coordinator::reviews::{HostReviewer, Naming, Parts, ReviewApi, Tick};
 use crate::service::coordinator::{Api, CoordinatorSettings};
+use crate::service::harness_settings::HarnessSettings;
 use crate::service::lifecycle::Signal;
 use crate::service::supervisor::SupervisorSettings;
 use anyhow::{Context, Result, ensure};
@@ -68,9 +72,9 @@ pub fn target_branch(
 }
 
 /// The implementer's harness planner: the configured tool directory,
-/// launch root and Git, each launch bounded by the caps and working in a
-/// clone made at `branch`.
-pub fn planner(settings: &SupervisorSettings, branch: &str) -> Harnessed {
+/// launch root and Git, each launch admitted only with the pinned tools,
+/// bounded by the caps and working in a clone of `remote` made at `branch`.
+pub fn planner(settings: &SupervisorSettings, remote: &str, branch: &str) -> Harnessed {
     let harness = &settings.harness;
     let limits = limits_of(&settings.caps);
     let planner = Harnessed::new(
@@ -79,7 +83,17 @@ pub fn planner(settings: &SupervisorSettings, branch: &str) -> Harnessed {
         &harness.launch_root,
         limits,
     );
-    planner.with_git(&harness.git_dir).cloning(branch)
+    guarded(planner, harness, remote).cloning(branch)
+}
+
+/// `planner` with what both roles' launches have on a real host: the
+/// configured Git, the tool directory's pins and the mirror of `remote`.
+fn guarded(planner: Harnessed, harness: &HarnessSettings, remote: &str) -> Harnessed {
+    let mirror = Mirror::new(remote, &harness.mirror).with_git(&harness.git());
+    planner
+        .with_git(&harness.git_dir)
+        .pinned(&harness.pins())
+        .mirroring(mirror)
 }
 
 /// The judge's reader of candidates published to `remote`, kept in the
@@ -121,9 +135,7 @@ pub fn reviewer(
     let reviewed = Reviewed::default();
     let (tools, root) = (&harness.tools_dir, &harness.launch_root);
     let planner = Harnessed::new(Role::Reviewer, tools, root, limits_of(&settings.caps));
-    let planner = planner
-        .with_git(&harness.git_dir)
-        .holding(side.held.clone());
+    let planner = guarded(planner, harness, side.remote).holding(side.held.clone());
     let host = RemoteHost::new(
         planner.reviewing(reviewed.clone()),
         PipeLink::new(pipe, sid),
@@ -197,6 +209,11 @@ pub fn clone_settings(config: &Config) -> Option<CloneSettings> {
     Some(CloneSettings {
         origin,
         git_dir: Some(harness.git_dir.clone()),
+        mirror: harness.mirror.clone(),
+        tools: Some(Pinned {
+            tools: harness.tools_dir.clone(),
+            pins: harness.pins(),
+        }),
     })
 }
 
@@ -205,6 +222,7 @@ mod tests {
     use super::*;
     use anyhow::bail;
     use serde_json::{Value, json};
+    use std::path::Path;
 
     /// A coordinator that lists one project.
     struct Listed(Value);
@@ -254,6 +272,10 @@ mod tests {
         assert_eq!(settings.origin.url, "https://github.com/owner/repo.git");
         assert_eq!(settings.origin.name, "agentc implementer");
         assert!(settings.git_dir.unwrap().ends_with(r"git\bin"));
+        let mirror = Path::new(r"C:\ProgramData\agentc\mirror.git");
+        assert_eq!(settings.mirror, mirror);
+        let pins = settings.tools.unwrap().pins;
+        assert_eq!(pins, Path::new(r"C:\Program Files\agentc\tool-pins.json"));
         config.windows_publication.remote.clear();
         assert_eq!(clone_settings(&config), None);
     }
@@ -271,14 +293,12 @@ mod tests {
             title: String::new(),
         };
         let launch = Launch::plan(&Config::default(), "p", suggestion);
-        assert_eq!(planner.clone_at(&launch), None);
+        assert_eq!(planner.clone_at(&launch).unwrap(), None);
         name(launch.session_id, Some(("refs/x", "abc")));
-        let named = At::Candidate {
-            reference: "refs/x".into(),
-            revision: "abc".into(),
-        };
-        assert_eq!(planner.clone_at(&launch), Some(named));
+        assert!(planner.staged(&launch).is_ok());
+        let unmirrored = planner.clone_at(&launch).unwrap_err().to_string();
+        assert!(unmirrored.contains("no mirror"), "{unmirrored}");
         name(launch.session_id, None);
-        assert_eq!(planner.clone_at(&launch), None);
+        assert_eq!(planner.clone_at(&launch).unwrap(), None);
     }
 }
