@@ -86,6 +86,19 @@ pub fn planner(settings: &SupervisorSettings, remote: &str, branch: &str) -> Har
     guarded(planner, harness, remote).cloning(branch)
 }
 
+/// The reviewer's harness planner, as [`planner`] for a source tree at the
+/// candidate of `remote` that `reviewed` names for each launch.
+pub fn reviewer_planner(
+    settings: &SupervisorSettings,
+    remote: &str,
+    reviewed: Reviewed,
+) -> Harnessed {
+    let harness = &settings.harness;
+    let (tools, root) = (&harness.tools_dir, &harness.launch_root);
+    let planner = Harnessed::new(Role::Reviewer, tools, root, limits_of(&settings.caps));
+    guarded(planner, harness, remote).reviewing(reviewed)
+}
+
 /// `planner` with what both roles' launches have on a real host: the
 /// configured Git, the tool directory's pins and the mirror of `remote`.
 fn guarded(planner: Harnessed, harness: &HarnessSettings, remote: &str) -> Harnessed {
@@ -133,13 +146,9 @@ pub fn reviewer(
     let (pipe, sid) = settings.reviewer_runner()?;
     let harness = &settings.harness;
     let reviewed = Reviewed::default();
-    let (tools, root) = (&harness.tools_dir, &harness.launch_root);
-    let planner = Harnessed::new(Role::Reviewer, tools, root, limits_of(&settings.caps));
-    let planner = guarded(planner, harness, side.remote).holding(side.held.clone());
-    let host = RemoteHost::new(
-        planner.reviewing(reviewed.clone()),
-        PipeLink::new(pipe, sid),
-    );
+    let planner = reviewer_planner(settings, side.remote, reviewed.clone());
+    let planner = planner.holding(side.held.clone());
+    let host = RemoteHost::new(planner, PipeLink::new(pipe, sid));
     let cli = side.cli.clone().with_git(&harness.git_dir);
     let parts = parts(settings, side, reviewed);
     Some(Box::new(HostReviewer::new(host, cli, parts)))
@@ -193,12 +202,14 @@ fn tick(signal: Arc<Signal>) -> Tick {
     })
 }
 
-/// What a runner clones for its launches: nothing unless the harness is
-/// enabled and a remote is configured.
+/// What a runner clones for its launches: nothing unless the harness or the
+/// tool round is enabled and a remote is configured.
 pub fn clone_settings(config: &Config) -> Option<CloneSettings> {
-    let harness = &config.windows_supervisor.harness;
+    let supervisor = &config.windows_supervisor;
+    let harness = &supervisor.harness;
     let remote = &config.windows_publication.remote;
-    if !harness.enabled || remote.is_empty() {
+    let wanted = harness.enabled || supervisor.tool_probe.enabled;
+    if !wanted || remote.is_empty() {
         return None;
     }
     let origin = Origin {

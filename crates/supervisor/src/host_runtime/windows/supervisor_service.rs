@@ -12,7 +12,8 @@
 //! service over its pipe ([`super::remote::RemoteHost`]) and run the
 //! configured fixture command. With the role probe enabled (alone), the
 //! service runs one probe round through both runners
-//! ([`super::probe_round`]) and then takes no work; during the round it
+//! ([`super::probe_round`]) and then takes no work, and likewise with the
+//! tool probe ([`super::tool_round`]); during the role round it
 //! serves its launch-calls pipe ([`LaunchCallsServer`]) with the probe's
 //! answerer ([`ProbeCalls`]), which answers the round's launches without a
 //! coordinator or a credential. The stand-in's work comes from a local
@@ -37,6 +38,7 @@ use super::remote::{PipeLink, RemoteHost};
 use super::scm::{self, Host};
 use super::sys::check;
 use super::text::wide;
+use super::tool_round;
 use crate::config::Config;
 use crate::host_runtime::{HostRuntime, Refusing};
 use crate::run_loop::Launch;
@@ -86,6 +88,9 @@ fn serve(config: &Config, host: &Host) -> Result<bool> {
     let pace = ServicePace::new(host, &settings);
     if settings.probe.enabled {
         probe(&settings)?;
+        without_harness(&config, host, pace)?;
+    } else if settings.tool_probe.enabled {
+        tool_round::serve(&settings, &config.windows_publication.remote)?;
         without_harness(&config, host, pace)?;
     } else if settings.stand_in.enabled {
         with_stand_in(&config, &settings, host, pace)?;

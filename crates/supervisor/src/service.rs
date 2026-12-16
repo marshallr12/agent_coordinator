@@ -32,3 +32,4 @@ pub mod settings;
 pub mod stand_in;
 pub mod startup;
 pub mod supervisor;
+pub mod tool_probe;

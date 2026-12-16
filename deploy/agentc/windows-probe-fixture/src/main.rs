@@ -25,6 +25,8 @@ mod modes;
 mod role_round;
 #[cfg(windows)]
 mod victim;
+#[cfg(windows)]
+mod workspace;
 
 /// Runs the mode named by the first argument and exits with its status.
 #[cfg(windows)]

@@ -668,14 +668,17 @@ fn a_ready_that_names_another_package_than_the_runner_made_ends_the_round() {
 fn the_evidence_file_is_claimed_once_and_says_the_round_is_unfinished() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("probe-evidence.json");
-    assert!(claim_evidence(&path).unwrap());
+    assert!(claim_evidence(&path, SCHEMA).unwrap());
     let claimed: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     assert_eq!(claimed["unfinished"], true);
-    assert!(!claim_evidence(&path).unwrap(), "a second claim finds it");
+    assert!(
+        !claim_evidence(&path, SCHEMA).unwrap(),
+        "a second claim finds it"
+    );
     write_evidence(&path, &json!({"passed": true})).unwrap();
     let written: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     assert_eq!(written, json!({"passed": true}));
-    assert!(claim_evidence(&dir.path().join("missing").join("e.json")).is_err());
+    assert!(claim_evidence(&dir.path().join("missing").join("e.json"), SCHEMA).is_err());
 }
 
 #[test]

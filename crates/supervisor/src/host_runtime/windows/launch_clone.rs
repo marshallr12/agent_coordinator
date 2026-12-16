@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 pub const CLONE_DIR: &str = "clone";
 
 /// The ref a candidate is fetched to in a reviewer's source tree.
-const CANDIDATE_REF: &str = "refs/agentc/candidate";
+pub const CANDIDATE_REF: &str = "refs/agentc/candidate";
 
 /// What a clone is made at: always one commit of the mirror.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -31,6 +31,9 @@ fn launch_mode(words: &[&str]) -> Option<i32> {
         ["brokers", spec, drop] => brokers(Path::new(spec), Path::new(drop), &launch_name()),
         ["brokers", spec, drop, name] => brokers(Path::new(spec), Path::new(drop), name),
         ["coordinator"] => crate::coordinator::mode(),
+        ["workspace", clone, mirror, targets @ ..] => {
+            crate::workspace::mode(clone, mirror, targets)
+        }
         _ => return None,
     })
 }

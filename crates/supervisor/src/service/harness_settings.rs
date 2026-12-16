@@ -64,9 +64,15 @@ impl HarnessSettings {
     /// Refuses an enabled harness whose directories are not absolute or
     /// whose identity Git would not take as one.
     pub fn validate(&self) -> Result<()> {
-        if !self.enabled {
-            return Ok(());
+        match self.enabled {
+            true => self.validate_parts(),
+            false => Ok(()),
         }
+    }
+
+    /// [`Self::validate`] for a harness whose parts are used whether or not
+    /// it is enabled, as the tool round does.
+    pub fn validate_parts(&self) -> Result<()> {
         for (name, path) in self.directories() {
             ensure!(
                 absolute(path),

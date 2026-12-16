@@ -265,6 +265,17 @@ impl Harnessed {
         }
     }
 
+    /// The directory `launch` works in: an implementer's clone, a
+    /// reviewer's source tree.
+    pub(super) fn clone_of(&self, launch: &Launch) -> PathBuf {
+        self.paths(launch).clone
+    }
+
+    /// `launch`'s control directory.
+    pub(super) fn control_of(&self, launch: &Launch) -> PathBuf {
+        self.paths(launch).control
+    }
+
     /// A program in the tool directory, as text.
     fn tool(&self, name: &str) -> String {
         text(&self.tools.join(name))

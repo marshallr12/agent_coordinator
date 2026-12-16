@@ -54,6 +54,8 @@ const LIMITS: Limits = Limits {
     cpu_percent: 0,
     stop_when_exceeded: false,
 };
+/// The evidence's form.
+const SCHEMA: &str = "agentc-role-probe/1";
 /// How often a file the round waits for is looked for.
 const POLL: Duration = Duration::from_millis(250);
 /// How long a launch asked to stop has to end by itself.
@@ -601,7 +603,7 @@ impl<'a, L: Link> Round<'a, L> {
         let problems = &self.recorded.problems;
         let passed = complete && problems.is_empty() && rows_pass && checks_pass(&checks);
         json!({
-            "schema": "agentc-role-probe/1",
+            "schema": SCHEMA,
             "started_at_ms": started_at, "ended_at_ms": crate::shadow::now_ms(),
             "runners": {"implementer": self.sids.implementer, "reviewer": self.sids.reviewer},
             "launches": self.launch_facts(&gathered), "checks": checks,
@@ -795,7 +797,12 @@ fn call<L: Link>(link: &mut L, request: Value) -> Result<Value> {
 /// The bytes of the file at `path` from byte `from` on, or from its start
 /// when it is now shorter, at most `limit` of them, read by the runner
 /// behind `link` with its own account, refusing links.
-fn read_at<L: Link>(link: &mut L, path: &Path, from: u64, limit: usize) -> Result<Vec<u8>> {
+pub(super) fn read_at<L: Link>(
+    link: &mut L,
+    path: &Path,
+    from: u64,
+    limit: usize,
+) -> Result<Vec<u8>> {
     let answer = call(link, read_request(path, from, limit)?)?;
     let hex = answer["hex"]
         .as_str()
@@ -862,7 +869,7 @@ pub fn serve(
     calls: Arc<ProbeCalls>,
 ) -> Result<()> {
     let probe = &settings.probe;
-    if !claim_evidence(&probe.evidence)? {
+    if !claim_evidence(&probe.evidence, SCHEMA)? {
         let shown = probe.evidence.display();
         eprintln!("agentc-supervisor windows-service: probe: {shown} exists; not run again");
         return Ok(());
@@ -895,16 +902,16 @@ fn runners(settings: &SupervisorSettings) -> Result<(Runners<PipeLink>, Sids)> {
     Ok((runners, sids))
 }
 
-/// Creates the evidence file at `path`, saying the round is unfinished;
-/// false when it exists already.
-fn claim_evidence(path: &Path) -> Result<bool> {
+/// Creates the evidence file at `path` in the form `schema`, saying the
+/// round is unfinished; false when it exists already.
+pub(super) fn claim_evidence(path: &Path, schema: &str) -> Result<bool> {
     let mut options = std::fs::OpenOptions::new();
     let file = match options.write(true).create_new(true).open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => return Ok(false),
         Err(error) => return Err(error).with_context(|| format!("create {}", path.display())),
     };
-    let body = json!({"schema": "agentc-role-probe/1", "unfinished": true,
+    let body = json!({"schema": schema, "unfinished": true,
                       "started_at_ms": crate::shadow::now_ms()});
     serde_json::to_writer_pretty(&file, &body)?;
     file.sync_all().context("flush the evidence file")?;
@@ -912,7 +919,7 @@ fn claim_evidence(path: &Path) -> Result<bool> {
 }
 
 /// Writes `evidence` whole at `path`: under a temporary name, then renamed.
-fn write_evidence(path: &Path, evidence: &Value) -> Result<()> {
+pub(super) fn write_evidence(path: &Path, evidence: &Value) -> Result<()> {
     let partial = path.with_extension("partial");
     let text = serde_json::to_vec_pretty(evidence)?;
     std::fs::write(&partial, text).with_context(|| format!("write {}", partial.display()))?;

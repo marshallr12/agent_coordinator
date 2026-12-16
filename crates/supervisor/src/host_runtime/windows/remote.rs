@@ -187,6 +187,14 @@ impl<P: Planner, L: Link> RemoteHost<P, L> {
         }
     }
 
+    /// What `launch` printed so far, at most `limit` bytes, read by its
+    /// runner, whatever the launch runs.
+    pub(super) fn printed(&self, launch: &Launch, limit: usize) -> Result<Vec<u8>> {
+        let (_, command) = self.planner.plan(launch)?;
+        let mut link = self.link.borrow_mut();
+        super::probe_round::read_at(&mut *link, &command.output, 0, limit)
+    }
+
     /// Logs `text` under `key`, unless it only repeats the last line there.
     fn log(&self, key: &str, text: &str) {
         let lines = self.quiet.borrow_mut().lines(key, text, Instant::now());

@@ -24,6 +24,7 @@ use super::lifecycle::Signal;
 use super::pipe_policy::{checked_sid, pipe_path};
 use super::probe::ProbeSettings;
 use super::stand_in::{StandIn, StandInSettings};
+use super::tool_probe::ToolProbeSettings;
 use crate::host_runtime::HostRuntime;
 use crate::profile::{Harness, Role};
 use crate::run_loop::lease::Lease;
@@ -90,6 +91,9 @@ pub struct SupervisorSettings {
     /// The role probe of step 8b, run once instead of taking work; off by
     /// default. Never on together with the stand-in or a coordinator.
     pub probe: ProbeSettings,
+    /// The tool probe of step 8g, run once instead of taking work; off by
+    /// default.
+    pub tool_probe: ToolProbeSettings,
     /// The bounds of each launch and how many are admitted at once.
     pub caps: Caps,
     /// The span of local time in which nothing is admitted and a running
@@ -114,6 +118,7 @@ impl Default for SupervisorSettings {
             coordinator: CoordinatorSettings::default(),
             harness: HarnessSettings::default(),
             probe: ProbeSettings::default(),
+            tool_probe: ToolProbeSettings::default(),
             caps: Caps::default(),
             quiet_hours: QuietHours::default(),
         }
@@ -193,6 +198,7 @@ impl SupervisorSettings {
             "windows_supervisor.harness is enabled without windows_supervisor.coordinator;              only a coordinator's launches run the harness"
         );
         self.validate_probe()?;
+        self.validate_tool_probe()?;
         self.stand_in.validate()?;
         self.harness.validate()?;
         self.coordinator.validate(self.harness.enabled)
@@ -214,6 +220,27 @@ impl SupervisorSettings {
             "windows_supervisor.probe needs a reviewer runner (reviewer_runner_sid)"
         );
         self.probe.validate()
+    }
+
+    /// Refuses a tool round that would share the service with another
+    /// source of work or the role round, one with a reviewer launch and no
+    /// reviewer runner, and the harness's parts it could not use.
+    fn validate_tool_probe(&self) -> Result<()> {
+        if !self.tool_probe.enabled {
+            return Ok(());
+        }
+        ensure!(
+            !(self.stand_in.enabled || self.coordinator.enabled || self.probe.enabled),
+            "windows_supervisor.tool_probe is enabled with another source of work; \
+             the tool round runs alone"
+        );
+        ensure!(
+            self.tool_probe.candidate_ref.is_empty() || self.reviewer_runner().is_some(),
+            "windows_supervisor.tool_probe names a candidate and there is no reviewer runner \
+             (reviewer_runner_sid)"
+        );
+        self.harness.validate_parts()?;
+        self.tool_probe.validate()
     }
 
     /// Refuses a missing runner account, a runner account or a set reviewer
@@ -857,6 +884,32 @@ mod tests {
         assert!(error.contains("both enabled"), "{error}");
         settings.stand_in.enabled = false;
         settings.validate().unwrap();
+    }
+
+    #[test]
+    fn the_tool_round_runs_alone_and_needs_a_reviewer_runner_only_for_a_candidate() {
+        let mut settings = SupervisorSettings {
+            runner_sid: "S-1-5-80-1".into(),
+            ..SupervisorSettings::default()
+        };
+        settings.tool_probe.enabled = true;
+        settings.validate().unwrap();
+        settings.tool_probe.candidate_ref = "r".into();
+        settings.tool_probe.candidate_revision = "c".into();
+        let refused = settings.validate().unwrap_err().to_string();
+        assert!(refused.contains("no reviewer runner"), "{refused}");
+        settings.reviewer_runner_sid = "S-1-5-80-2".into();
+        settings.validate().unwrap();
+        settings.harness.git_dir = r"C:\git".into();
+        assert!(
+            settings.validate().is_err(),
+            "a Git outside the pinned tools"
+        );
+        settings.harness = HarnessSettings::default();
+        settings.stand_in.enabled = true;
+        settings.stand_in.fixture = vec!["x.exe".into()];
+        let refused = settings.validate().unwrap_err().to_string();
+        assert!(refused.contains("runs alone"), "{refused}");
     }
 
     #[test]
