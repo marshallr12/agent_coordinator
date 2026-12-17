@@ -426,13 +426,19 @@ impl<'a> ToolRound<'a> {
     }
 }
 
+/// Whether `label` names a file in a directory of the launch's own, which
+/// only its runner's account can read: its settings and a reviewer's source.
+fn in_the_launch(label: &str) -> bool {
+    [LAUNCH_SETTINGS, build_probe::SOURCE].contains(&label)
+}
+
 /// The rows saying which of `subject`'s targets exist: those in `standing`,
 /// those this service sees now (the first launch's preparation makes the
-/// mirror), and the launch's own settings when its runner finds them.
+/// mirror), and the launch's own files when its runner finds them.
 fn standing_rows<L: Link>(subject: &Subject<L>, standing: &[String]) -> Vec<String> {
     let mut rows = Vec::new();
     for (label, path) in &subject.targets {
-        let there = match label == LAUNCH_SETTINGS {
+        let there = match in_the_launch(label) {
             true => subject.host.finds(path),
             false => path.is_file() || standing.contains(label),
         };
