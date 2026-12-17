@@ -3473,6 +3473,108 @@ and its hash checked. `RESULT.txt` summarises the runs, and
 `build-digests.txt` gives the SHA-256 of the program and the tools, which are
 not in the archive.
 
+#### Step 8i: the workspace built and tested in a launch (2026-12-17)
+
+Task `412bd4ae-cfe2-4e02-aea6-a9e2a966711a`, on MiniAir. The choices below
+are the implementing agent's proposal.
+
+**The toolchain is pinned tools.** The owner's directory for `pin-tools` may
+also hold `rust`, `msvc`, `sdk` and `vendor`, all four or none
+(`windows_installer/toolchain.rs`). `cargo.exe`, `rustc.exe`, `cl.exe`,
+`link.exe` and `kernel32.Lib` must be the recorded builds: Rust 1.99.1, MSVC
+14.52.37025 and Windows SDK 10.0.26100.0. The rest, some 28,000 files with
+the vendored crates, is pinned as it was given. So the launch rule of step 8g
+covers the compiler, its libraries and the source of every dependency: one
+changed file, or one that a user may write, and no launch starts.
+
+**The Cargo home is read-only.** `pin-tools` writes `tools\cargo\config.toml`
+itself, and refuses an owner's `cargo` directory. It replaces crates.io by
+the vendored crates and sets Cargo offline. `CARGO_HOME` names it in every
+launch and candidate, and `CARGO_TARGET_DIR` a directory of the launch's own.
+`PATH`, `INCLUDE` and `LIB` name the pinned compiler, so nothing looks for a
+Visual Studio on the host.
+
+**What a build needed beyond that.**
+
+- Bounds: 128 processes, 8 GiB for a process and 20 GiB for the job, which are
+  a round's configuration and not the defaults.
+- No `vctip.exe`. The compiler starts this telemetry program for each file it
+  compiles, and in a launch they stayed: 58 of them used up the job's bounds
+  and the compiler failed. `pin-tools` refuses it.
+- A short `TEMP` for an implementer's commands, as a candidate's have. Windows
+  gives a package one some 70 characters deeper, where Git could not write its
+  objects and no Unix-domain socket could be bound. The launch shell sets it in
+  the command file.
+- A candidate pipe that waits for its client. It disconnected as soon as it had
+  written its answer, and Windows then discards what the client has not read,
+  so the result of a build was lost.
+
+**The round.** `[windows_supervisor.tool_probe] build = true` makes the
+supervisor's tool round a build round (`service/build_probe.rs`). Each launch
+runs these steps through its own shell prefix, so the implementer's run in its
+launch and the reviewer's in its candidate:
+
+| Step | What it runs | What passes |
+| --- | --- | --- |
+| `versions` | Cargo, rustc, Git and the compiler, and the Cargo home | The recorded versions |
+| `build` | `cargo build --workspace --locked --offline` | Exit 0 |
+| `compile` | `cargo test --workspace --locked --offline --no-run` | Exit 0 |
+| `test` | `cargo test --workspace --locked --offline --no-fail-fast` | Every test program that started reported a result. Failed tests are compared, below |
+| `changes` | Five attempts (write, move, replace, a file beside it, a directory beside it) on each protected file | Every one error 5, and the same five allowed on the launch's own file |
+
+The protected files are those of step 8g with `cargo.exe`, `rustc.exe`, the
+linker, a vendored crate's source and the Cargo home's configuration, and for
+a candidate also the source it builds.
+
+**Native test (MiniAir, elevated, one account).** `tests/windows_tool_round.rs`
+runs the build round's own driver with tools `pin-tools` really pinned and real
+less-privileged launches of a real runner. It is a development check, not gate
+evidence, and not an installed host. The fifth round passed, at commit
+`c427c61`; the four before it found the faults listed above, and a pins file
+larger than the host would read. In the fifth, the implementer built in 535
+seconds and tested in 1009, the reviewer's candidate in 525 and 1043.
+
+**The tests that fail in a launch.** A baseline is the same commands on a
+commit, with the same tools and build settings, run unelevated outside any
+launch in a clone whose `origin` is the project's address. Round 5 is held to
+the baseline of `d798e19`, which differs from its commit in one page of
+documentation:
+
+| | Passed | Failed | Failed outside too | Ignored |
+| --- | --- | --- | --- | --- |
+| Outside | 2002 | 4 | | 18 |
+| Implementer's launch | 1624 | 382 | 4 | 18 |
+| Reviewer's candidate | 1623 | 383 | 4 | 18 |
+
+So a worker in a launch can build this workspace and run most of its tests, and
+cannot show the whole suite green. The failures in the launch only, by what the
+failed test printed or by the call it made:
+
+| What the test needs and a launch is denied | Tests |
+| --- | --- |
+| A TCP socket, loopback included | 200 |
+| A named pipe of its own | 74 |
+| To set or read an access list or an owner | 52 |
+| A logon session | 18 |
+| The Service Control Manager or the event log | 9 |
+| The free space of the volume's root. Inferred from the source; the tests print an internal error alone | 8 |
+| To look up an account or a privilege | 6 |
+| An AppContainer of its own | 5 |
+| The filter engine | 1 |
+| To be outside a package, which the test asserts | 1 |
+
+That leaves four in the implementer's launch and five in the candidate. Two
+need a clone whose `origin` is an `https` address, and this round cloned from a
+repository on disk. One read the page of documentation that `d798e19` then
+corrected. One starts the server on a loopback port and discards what it says,
+so that the refused socket is an inference. The fifth,
+`unix_socket::tests::a_wait_to_read_ends_at_its_patience_at_bytes_and_at_the_other_ends_leaving`,
+got a connection reset where it expects the end of the stream. It failed in the
+candidate in both rounds that ran it and in the implementer's launch in one of
+them, and is **not explained**.
+
+PENDING-INSTALLED
+
 ## Local broker contracts
 
 Named pipes are local-only, reject remote clients, and have an explicit DACL.
