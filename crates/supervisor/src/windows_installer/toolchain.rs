@@ -32,6 +32,12 @@ pub const CARGO_HOME: &str = "cargo";
 /// Cargo, below the tool tree. A tree with it has a toolchain.
 const CARGO: &str = r"rust\bin\cargo.exe";
 
+/// The compiler's telemetry program, which a toolchain must not bring. The
+/// compiler starts one for each file it compiles, when it is there. In a
+/// launch each waits for a network it does not have, and together they used
+/// up the launch's processes and memory.
+pub const TELEMETRY: &str = r"msvc\bin\vctip.exe";
+
 /// The only file of every launch's `CARGO_HOME`: crates come from the
 /// vendored directory and nothing is fetched. Cargo takes a relative
 /// directory from the one above the file's own.

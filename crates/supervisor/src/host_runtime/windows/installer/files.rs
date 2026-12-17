@@ -18,8 +18,12 @@ use std::ptr::null_mut;
 use windows_sys::Win32::Foundation::{GENERIC_WRITE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL};
 
-/// The most a text file of the installer's may hold.
-const TEXT_LIMIT: u64 = 1024 * 1024;
+/// The most a text file of the installer's may hold. The longest is the
+/// record of the pinned tools: about 130 bytes for each file, and a vendored
+/// workspace alone has some 25,000 files.
+const TEXT_LIMIT: u64 = 16 * 1024 * 1024;
+/// The most that is read of a service's log.
+const LOG_LIMIT: u64 = 1024 * 1024;
 /// The most a secret file, a key or a credential, may hold; a PEM RSA key
 /// is a few thousand bytes.
 const KEY_LIMIT: u64 = 64 * 1024;
@@ -171,7 +175,7 @@ pub fn read_after(path: &str, offset: u64) -> Result<Option<String>> {
     file.seek(SeekFrom::Start(offset))
         .with_context(|| format!("read {path}"))?;
     let mut bytes = Vec::new();
-    file.take(TEXT_LIMIT)
+    file.take(LOG_LIMIT)
         .read_to_end(&mut bytes)
         .with_context(|| format!("read {path}"))?;
     Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))

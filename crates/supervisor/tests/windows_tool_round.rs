@@ -37,13 +37,13 @@ use agentc_supervisor::host_runtime::windows::tool_round::ToolRound;
 use agentc_supervisor::service::supervisor::SupervisorSettings;
 use agentc_supervisor::windows_installer::install::Machine;
 use agentc_supervisor::windows_installer::model::{BINARY, CONFIG, Layout};
-use agentc_supervisor::windows_installer::pin_tools::{pin_tools, tools_access};
+use agentc_supervisor::windows_installer::pin_tools::{check_tools, pin_tools, tools_access};
 use serde_json::Value;
 use std::cell::RefCell;
 use std::path::Path;
 use std::process::Command;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use support::{child_main, in_a_new_session, in_a_new_session_within, wait_for};
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 use windows_sys::Win32::Security::{
@@ -401,7 +401,11 @@ fn build_round() -> String {
     (caps.process_memory_mb, caps.job_memory_mb) = (8 * 1024, 20 * 1024);
     bench.settings.tool_probe.build = true;
     bench.settings.tool_probe.result_seconds = build_seconds().unwrap();
-    let found = bench.round("");
+    let asked = Instant::now();
+    check_tools(&WindowsHost::new().unwrap(), &bench.layout).unwrap();
+    let checked = asked.elapsed().as_secs_f64();
+    let mut found = bench.round("");
+    found["seconds_of_one_tools_check"] = checked.into();
     keep(&found);
     let failed = |launch: &Value| {
         let rows = launch["checks"].as_array().unwrap().iter();

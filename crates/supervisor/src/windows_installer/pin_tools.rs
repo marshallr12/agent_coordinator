@@ -128,6 +128,12 @@ fn toolchain_builds(host: &dyn Machine, tools: &str) -> Result<Vec<String>> {
     if !has_toolchain(host, tools)? {
         return Ok(found);
     }
+    let telemetry = host.path(&format!(r"{tools}\{}", toolchain::TELEMETRY))?;
+    ensure!(
+        matches!(telemetry, PathState::Missing),
+        "{tools} has {}, the compiler's telemetry program; leave it out",
+        toolchain::TELEMETRY
+    );
     for (name, build) in toolchain::RECORDED {
         let sha256 = host.sha256(&format!(r"{tools}\{name}"))?;
         let sha256 = sha256.with_context(|| format!("{tools} has no {name}"))?;
@@ -390,6 +396,9 @@ mod tests {
         assert!(part.contains("there is no vendor"), "{part}");
         let other = refused(&|host| file(host, &format!(r"{SOURCE}\msvc\bin\cl.exe"), "ab"));
         assert!(other.contains("not the recorded build"), "{other}");
+        let telemetry = format!(r"{SOURCE}\{}", toolchain::TELEMETRY);
+        let sends = refused(&|host| file(host, &telemetry, "ab"));
+        assert!(sends.contains("telemetry program"), "{sends}");
         let home = format!(r"{SOURCE}\cargo");
         let brought = refused(&|host| drop(host.paths.insert(home.clone(), plain(true))));
         assert!(brought.contains("pin-tools makes that one"), "{brought}");
