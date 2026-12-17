@@ -328,14 +328,9 @@ builds: run `cargo vendor` and `pin-tools` again when it changes.
 
 With a toolchain, every launch and candidate gets its `PATH`, `INCLUDE`, `LIB`
 and `CARGO_HOME`, and builds into its own working directory. Raise the
-bounds of a launch for it. A build of this repository used these:
-
-```toml
-[windows_supervisor.caps]
-processes = 128
-process_memory_mb = 8192
-job_memory_mb = 20480
-```
+bounds of a launch in `[windows_supervisor.caps]` for it. A build of this
+repository ran with `processes = 128`, `process_memory_mb = 8192` and
+`job_memory_mb = 20480`.
 
 The tree of some 28,000 files is hashed before each launch and before its
 clone, which took about 20 seconds each time on MiniAir. Pinning it took about
