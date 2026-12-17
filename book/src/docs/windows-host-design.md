@@ -74,7 +74,7 @@ covered by this prototype. A different build needs the same acceptance gates.
 | Component | Evaluation choice | Admission state |
 | --- | --- | --- |
 | Python | Native CPython 3.14, stdlib ctypes probe driver | Experiment driver only |
-| Rust/Cargo | Rust 1.99.1, MSVC tools 14.51.36231 and Windows SDK 10.0.26100.0; offline, locked, isolated caches | **Demonstrated** in the prototype: the fixture crate builds and its tests pass inside both candidate boundaries. No worker profile is admitted and the workspace itself is untested |
+| Rust/Cargo | Rust 1.99.1, MSVC tools 14.52.37025 and Windows SDK 10.0.26100.0; offline, locked, isolated caches | **In part**: the workspace builds in both kinds of launch of the installed host, and the tests that need what a launch is denied fail there; see [step 8i](#step-8i-the-workspace-built-and-tested-in-a-launch-2026-12-17). No worker profile is admitted |
 | Git | Native pinned Git, no hooks, disabled direct push | Unpinned. Since [step 8d](#step-8d-the-provider-harness-driver-2026-12-12) an owner-supplied native Git (2.56.1 in the tests) commits and bundles inside a launch whose directories are below a drive-root directory it may read the attributes of, and the runner clones with it. Since [step 8g](#step-8g-pinned-tools-clones-from-a-mirror-protected-state-2026-12-16) it is pinned by hash with the rest of the tool tree, and a clone is made from a mirror with hooks and direct push off |
 | Claude reviewer | Native pinned release with all command paths examined | Unsupported for a host; **one contained run passed**. Phase 5 [observed the command paths](#native-claude-code-command-paths-2026-11-14) of 2.1.325 uncontained. Its Bash tool runs Git Bash, which [does not start in an AppContainer](#git-bash-does-not-start-in-an-appcontainer-2026-11-14); a pinned busybox-w32 shell [does](#a-posix-shell-that-starts-in-an-appcontainer-2026-11-16). On 2026-11-17 build 2.1.326 ran [inside a less-privileged reviewer launch](#native-claude-code-in-a-contained-reviewer-launch-2026-11-17), and its one Bash command went through the prefix and the shim into the candidate. The capability record admits only 2.1.326 by SHA-256, with only routed tools and a ready candidate runner, but no Windows driver calls it, so no product launch uses it. Provider network, credentials and the harness's own hash check are not product paths yet. [Step 8d](#step-8d-the-provider-harness-driver-2026-12-12) built the driver: natively, with a fake provider and a synthetic token, a reviewer launch a real runner prepared completed a conversation through the bridge and its candidate reached nothing of the credential the harness held. Off by default; no installed run and no real credential |
 | Claude implementer | Native pinned release with all command paths examined | Unsupported. Its Bash tool needs the same shell. Since [step 8d](#step-8d-the-provider-harness-driver-2026-12-12) build 2.1.326 has run natively as a planned implementer behind the bridge against a fake provider, in `bypassPermissions` with the role's deny rules. Off by default; no installed run and no real credential |
@@ -3482,7 +3482,8 @@ are the implementing agent's proposal.
 also hold `rust`, `msvc`, `sdk` and `vendor`, all four or none
 (`windows_installer/toolchain.rs`). `cargo.exe`, `rustc.exe`, `cl.exe`,
 `link.exe` and `kernel32.Lib` must be the recorded builds: Rust 1.99.1, MSVC
-14.52.37025 and Windows SDK 10.0.26100.0. The rest, some 28,000 files with
+14.52.37025 (whose programs report 14.52.37032) and Windows SDK 10.0.26100.0.
+The rest, some 28,000 files with
 the vendored crates, is pinned as it was given. So the launch rule of step 8g
 covers the compiler, its libraries and the source of every dependency: one
 changed file, or one that a user may write, and no launch starts.
@@ -3571,9 +3572,72 @@ so that the refused socket is an inference. The fifth,
 `unix_socket::tests::a_wait_to_read_ends_at_its_patience_at_bytes_and_at_the_other_ends_leaving`,
 got a connection reset where it expects the end of the stream. It failed in the
 candidate in both rounds that ran it and in the implementer's launch in one of
-them, and is **not explained**.
+them. In the installed runs, below, it passed in all four launches. So it fails
+at times, and why is **not explained**.
 
-PENDING-INSTALLED
+**Installed runs (MiniAir, 2026-12-17).** Each run installed the host from a
+release build on a machine without one, pinned the tools with the toolchain
+(28,352 files), made one build round with the five services, uninstalled, and
+compared the machine with how it had found it. The owner approved the first run
+and its repeats in advance. There was no restart, firewall change or provider
+credential. The candidate was a checkpoint's commit of this task, read from the
+project's real repository. `pin-tools` first refused a directory with only a
+part of a toolchain.
+
+1. Build `d798e19`, 8:21 am EST (13:21 UTC): one row failed, so the round did.
+   Both launches built the workspace and ran every test program. The
+   supervisor, which looks for each probed file itself, may not read a
+   candidate's source, and called it missing. Since `0914b8f` it asks the
+   runner, which may.
+2. Build `0914b8f`, 10:06 am EST (15:06 UTC): the round passed, with no
+   finding. This is the run reported below.
+
+Both runs left the machine as they found it in every recorded field. The five
+service profiles stay loaded until a restart.
+
+| | Implementer's launch | Reviewer's candidate |
+| --- | --- | --- |
+| Commit | `212e3b0`, the newest of `main` | `0914b8f` |
+| Rows | 113 passed, 1 recorded, none failed | 119 passed, 1 recorded, none failed |
+| `build`, `compile`, `test` (seconds) | 484, 293, 1244 | 478, 278, 1187 |
+| Tests passed, failed, ignored | 1621, 372, 18 | 1633, 373, 18 |
+| The same commit outside a launch | 1989, 4, 18 | 2002, 4, 18 |
+| Failed in the launch only | 368 | 369 |
+
+The four that fail outside fail in both launches too: three of the
+integrator's tests of a refused push, and one of the client's configuration.
+Run 1 had the same failures, test for test. Those in the launch only are of the
+kinds above: sockets 200, named pipes 73 and 74, access lists and owners 48,
+logon sessions 18, the Service Control Manager or event log 9, free space 8
+(inferred), AppContainers 5, account and privilege lookups 4, the filter engine
+1, the assertion 1, and the server started on a loopback port 1 (inferred).
+
+| Criterion | State | What is shown, and what is not |
+| --- | --- | --- |
+| 1. An offline, locked build and test of the workspace in a launch of the installed host under each profile, compared with the same commit outside | Demonstrated, with failed tests | Run 2, for both kinds of launch the host makes. Both builds succeeded. The test runs ended with failures, which the comparison above names and which are **not** passes |
+| 2. A launch can write only its own workspace and caches; toolchain and dependency source are read-only | Demonstrated for the files probed | The `write.*` rows of run 2: five attempts on each of 17 files (18 for the candidate, with the source it builds), every one error 5, and the same five allowed on the launch's own file. A sample, not every path of the disk |
+| 3. The gates on the exact candidate | In the task's submission | Not repeated here |
+
+**Not shown.** No provider harness drove the build: the probe fixture runs the
+steps through the shell prefix a harness is given. A worker cannot show this
+workspace's whole suite green from a launch, so a gate that needs it must run
+outside one. The bounds were raised for the round, and the defaults were not
+tried with a build. Writes to another launch's directory were not probed here.
+Step **8h** has the whole host's acceptance.
+
+**The step 7d rows that named 8i.** `check_cargo_test` is closed for the build
+and, for the tests, with the failures above. The second parent criterion's
+workload has run in the installed host's launches; its adversarial probes stay
+with 8h.
+
+**Evidence.** The kit, both runs' evidence and the baselines are coordinator
+artifact `57b85f23-1c3b-4e14-9f05-3e6ce55c65ec`, pinned, one zip of
+5 414 836 bytes (124 files) with SHA-256
+`ead4c1ada24d466f91ad3369297994b8c79d8cafec41e480413e718c1f4089d8`, packed by
+registered job `4fb2c5b1-dc26-43d7-b1d2-26635dd978b4`, then downloaded again
+and its hash checked. `RESULT.txt` summarises the runs, and
+`build-digests.txt` gives the SHA-256 of the program and the tools, which are
+not in the archive.
 
 ## Local broker contracts
 
@@ -5629,7 +5693,7 @@ before it has passed; a blocked gate stops the phases behind it.
 | 5 | Reviewer candidate isolation on real native harness command paths | Phase 3 | **Steps 5a to 5f done**; the phase is complete when task `9cf04a5c`'s review and integration are. It first **closed at step 5c, blocked**, by task `61fe9ca2` on the owner's decision of 2026-11-15. The [command paths](#native-claude-code-command-paths-2026-11-14) of native Claude Code 2.1.325 are observed; the [candidate runner](#proposed-candidate-runner) is a proposal, built in [steps](#phase-5-steps). Steps 5a (command-form parser and capability record) and 5b (pipe admission by package) are implemented, and 5c (the candidate launch) is implemented. It was **blocked** because [Git Bash does not start in an AppContainer](#git-bash-does-not-start-in-an-appcontainer-2026-11-14). Task `d8ae17f5` on 2026-11-16 found that a pinned busybox-w32 shell [starts there](#a-posix-shell-that-starts-in-an-appcontainer-2026-11-16) and that native Claude Code 2.1.325 accepts it behind a shim-like prefix (observed uncontained); with it step 5c's native tests **pass**. Task `9cf04a5c` on 2026-11-17 implemented step 5d (the candidate pipe's threads and the shim) and step 5e (the readiness check and the fixture checks), whose native tests pass. In step 5f, an owner-attended run [inside a contained reviewer launch](#native-claude-code-in-a-contained-reviewer-launch-2026-11-17) sent a Bash command from native Claude Code 2.1.326 in the recorded form through the prefix and the shim into the candidate. The capability record now admits only that build. No Windows driver calls the record, so no product Claude launch runs on Windows. The [items still open](#phase-5-steps) include the process a job still counts after the shell ends |
 | 6 | Egress and publication brokers | Phase 3 | Steps 6a, 6b and 6c implemented (task `13ae81c1`); step 6d implemented and run by the owner on MiniAir on 2026-11-20 (task `daa42f71`): both brokers served a launch as services under their own virtual accounts, and publication pushed to the real remote with a per-push token. Task `f71179f5` followed on 2026-11-22: the installed supervisor and runner services made a stand-in launch that both installed brokers admitted, launches made by the installed runner were refused the push key and the publication broker's directories, and a closed launch's repository is removed ([follow-up](#step-6d-follow-up-the-services-own-launches-2026-11-22)). No harness has used either broker; see [phase 6 steps](#phase-6-steps) |
 | 7 | Idempotent installer, update/rollback/uninstall, then a host acceptance gap report; the real coordinator loop, a harness driver, WFP, resource caps and quiet hours are a later phase 8 (owner decision of 2026-11-23) | Phases 4 to 6 | Step 7a implemented (task `ddeb5d76`): `agentc-supervisor windows-host install` and `status`, a desired-state model with a platform-neutral plan, and a Windows backend over the Service Control Manager. Step 7b implemented (task `2064cf54`): `update`, `rollback` and `uninstall`, each stage journaled, driven natively with the runner in the test process and once against four throwaway services Windows started. Step 7c (task `012ff9f2`) ran the owner-attended installer acceptance on MiniAir on 2026-11-24 from `1f4ecdc`: install and drift repair, a stand-in launch through both installed brokers with a candidate push, the stop, runner-stop, crash, logoff and reboot-without-logon rounds, the three updates and the uninstall **passed**, and the machine was left as the run found it; see [step 7c](#step-7c-owner-attended-installer-acceptance-on-miniair-2026-11-24). **No Windows host is admitted**: no coordinator loop or provider harness ran. Step 7d (task `748f6c3a`) wrote the [gap report](#step-7d-host-acceptance-gap-report-2026-11-25) on 2026-11-25: no parity row and no parent criterion is demonstrated in full. **Phase 7 is complete for the installer only**, when step 7d's review and integration are; see [phase 7 steps](#phase-7-steps) |
-| 8 | The real coordinator loop, the role-account question, coordinator credentials for launches, a provider harness driver, WFP, resource caps and quiet hours, pinned tool profiles with a hardened clone and the browser checks, the workspace build in a launch, and the full host acceptance | Phase 7 | **In progress**: step 8a ran the coordinator loop on the installed host ([step 8a](#step-8a-the-coordinator-loop-on-the-installed-host-2026-11-27)); steps 8b to 8i are planned, human-delivered tasks; see [phase 8 steps](#phase-8-steps). Only step 8h's acceptance, if every row passes, can admit a host |
+| 8 | The real coordinator loop, the role-account question, coordinator credentials for launches, a provider harness driver, WFP, resource caps and quiet hours, pinned tool profiles with a hardened clone and the browser checks, the workspace build in a launch, and the full host acceptance | Phase 7 | **In progress**: step 8a ran the coordinator loop on the installed host ([step 8a](#step-8a-the-coordinator-loop-on-the-installed-host-2026-11-27)); steps 8b to 8g and 8i followed, each with its own section, the latest [step 8i](#step-8i-the-workspace-built-and-tested-in-a-launch-2026-12-17); step 8h is a planned, human-delivered task; see [phase 8 steps](#phase-8-steps). Only step 8h's acceptance, if every row passes, can admit a host |
 
 No intermediate phase is production acceptance. Independent review and guarded
 integration complete each task; only the final acceptance can admit a host.
