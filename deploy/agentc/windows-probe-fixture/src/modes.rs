@@ -34,6 +34,7 @@ fn launch_mode(words: &[&str]) -> Option<i32> {
         ["workspace", clone, mirror, targets @ ..] => {
             crate::workspace::mode(clone, mirror, targets)
         }
+        ["commands", shell, prefix, steps @ ..] => crate::commands::mode(shell, prefix, steps),
         _ => return None,
     })
 }
@@ -58,6 +59,7 @@ fn helper_mode(words: &[&str]) -> i32 {
         ["scheduler-connect"] => checks::scheduler::helper_status(),
         ["coordinator-connect", pipe] => crate::coordinator::connect_mode(pipe),
         ["net-attempt", kind, target] => checks::network::attempt_mode(kind, target),
+        ["changes", directory, targets @ ..] => crate::commands::changes(directory, targets),
         ["exit"] => 0,
         _ => 2,
     }

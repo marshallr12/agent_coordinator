@@ -9,6 +9,10 @@
 //! changed tool, a tool and a directory every user may write, and a hook
 //! and a setting planted in a clone while the round held its launch.
 //!
+//! With [`BUILD`] set, a round of step 8i is made instead: both launches
+//! build and test the workspace in the repository [`REMOTE`] names, with the
+//! toolchain among the owner's tools.
+//!
 //! One account plays every role here, and the remote is a bare repository
 //! in the test's directory, so nothing leaves the host. What a launch may
 //! not change is refused to its package; that the other role's account is
@@ -40,7 +44,7 @@ use std::path::Path;
 use std::process::Command;
 use std::rc::Rc;
 use std::time::Duration;
-use support::{child_main, in_a_new_session, wait_for};
+use support::{child_main, in_a_new_session, in_a_new_session_within, wait_for};
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 use windows_sys::Win32::Security::{
     GetTokenInformation, SetTokenInformation, TOKEN_ADJUST_DEFAULT, TOKEN_OWNER, TOKEN_QUERY,
@@ -56,6 +60,8 @@ const SOURCE: &str = "AGENTC_TEST_TOOL_SOURCE";
 const REMOTE: &str = "AGENTC_TEST_TOOL_REMOTE";
 /// Where the clean round's evidence is copied, when set.
 const EVIDENCE: &str = "AGENTC_TEST_TOOL_EVIDENCE";
+/// When set, how many seconds each launch of a building round may take.
+const BUILD: &str = "AGENTC_TEST_TOOL_BUILD_SECONDS";
 /// The published candidate the reviewer launch judges.
 const CANDIDATE: &str = "refs/agent-coordinator/candidates/task-1/launch-1";
 
@@ -69,7 +75,28 @@ fn a_real_round_passes_clean_and_refuses_each_damage_before_the_launch() {
         eprintln!("pinning tools needs elevation: NOTHING was checked");
         return;
     }
+    if std::env::var_os(BUILD).is_some() {
+        eprintln!("{BUILD} is set: only the building round is made");
+        return;
+    }
     in_a_new_session("tools");
+}
+
+#[test]
+fn the_workspace_builds_and_is_tested_inside_a_launch_of_each_profile() {
+    let Some(seconds) = build_seconds() else {
+        eprintln!("{BUILD} is not set: NOTHING was checked");
+        return;
+    };
+    assert!(elevated().unwrap(), "pinning tools needs elevation");
+    let both = Duration::from_secs(2 * seconds + 1800);
+    in_a_new_session_within("build", both);
+}
+
+/// How long each building launch may take, when one is asked for.
+fn build_seconds() -> Option<u64> {
+    let given = std::env::var(BUILD).ok()?;
+    Some(given.parse().expect("a number of seconds"))
 }
 
 /// The child's side. Ignored so that it runs only when the test above
@@ -79,6 +106,7 @@ fn a_real_round_passes_clean_and_refuses_each_damage_before_the_launch() {
 fn child_in_a_new_logon_session() {
     child_main(|role| match role {
         "tools" => rounds(),
+        "build" => build_round(),
         other => panic!("no role {other}"),
     });
 }
@@ -346,18 +374,51 @@ fn own_what_i_make() {
     }
 }
 
-/// Test (tools): the clean round, then one round for each damage.
-fn rounds() -> String {
+/// A bench whose tools are pinned, in a process with a service's `PATH`.
+fn pinned_bench() -> Bench {
     own_what_i_make();
-    let mut bench = Bench::new();
+    let bench = Bench::new();
     let system = format!(r"{}\System32", std::env::var("SystemRoot").unwrap());
     // SAFETY: this process runs this one test, on one thread so far.
     unsafe { std::env::set_var("PATH", system) };
     bench.pin();
-    let clean = bench.round("");
+    bench
+}
+
+/// Copies the round's evidence to the file [`EVIDENCE`] names, if any.
+fn keep(found: &Value) {
     if let Some(path) = std::env::var_os(EVIDENCE) {
-        std::fs::write(path, serde_json::to_vec_pretty(&clean).unwrap()).unwrap();
+        std::fs::write(path, serde_json::to_vec_pretty(found).unwrap()).unwrap();
     }
+}
+
+/// Test (build): one round whose launches build and test the workspace,
+/// with the bounds a build needs.
+fn build_round() -> String {
+    let mut bench = pinned_bench();
+    let caps = &mut bench.settings.caps;
+    caps.processes = 128;
+    (caps.process_memory_mb, caps.job_memory_mb) = (8 * 1024, 20 * 1024);
+    bench.settings.tool_probe.build = true;
+    bench.settings.tool_probe.result_seconds = build_seconds().unwrap();
+    let found = bench.round("");
+    keep(&found);
+    let failed = |launch: &Value| {
+        let rows = launch["checks"].as_array().unwrap().iter();
+        let failed = rows.filter(|row| row["status"] == "fail");
+        format!("{}: {:?}", launch["role"], failed.collect::<Vec<_>>())
+    };
+    let launches = found["launches"].as_array().unwrap();
+    let failed: Vec<String> = launches.iter().map(failed).collect();
+    assert_eq!(found["passed"], true, "{failed:#?}");
+    "both launches built and tested the workspace".into()
+}
+
+/// Test (tools): the clean round, then one round for each damage.
+fn rounds() -> String {
+    let mut bench = pinned_bench();
+    let clean = bench.round("");
+    keep(&clean);
     passed("clean", &clean);
     let shell = bench.settings.harness.tools_dir.join("sh.exe");
     std::fs::write(&shell, "another build").unwrap();

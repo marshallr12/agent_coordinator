@@ -398,6 +398,7 @@ impl<'a, L: Link> Round<'a, L> {
             path: candidate_path(&program),
             shim: program,
             reviewer_temp: planned.spec.work.clone(),
+            toolchain: None,
         })
     }
 

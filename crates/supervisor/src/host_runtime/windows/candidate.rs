@@ -25,6 +25,7 @@ use super::sddl;
 use super::sys::check;
 use crate::candidate::capability::{self, Runner};
 use crate::candidate::{CALL_SECONDS, STUCK_CALLS};
+use crate::windows_installer::toolchain::Toolchain;
 use anyhow::{Context, Result, anyhow, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -79,6 +80,10 @@ pub struct CandidateSpec {
     pub reviewer_temp: PathBuf,
     /// The directories of the candidate's `PATH`, in order.
     pub path: Vec<PathBuf>,
+    /// The pinned tool tree whose toolchain the candidate builds with
+    /// ([`Toolchain`]); none, as an older request says, adds nothing.
+    #[serde(default)]
+    pub toolchain: Option<PathBuf>,
 }
 
 /// A prepared candidate, shared by the threads that run its commands.
@@ -193,8 +198,10 @@ fn system_root() -> String {
 
 /// The exact environment of every command: the pinned tools on `PATH`,
 /// home, temp, Cargo and the local application data in the candidate's
-/// working directory, and the system root. No credential variable of the
-/// Linux list can be among them, since nothing is inherited.
+/// working directory, and the system root. With a toolchain, Cargo's home
+/// is the pinned one, which the candidate cannot change, and the compiler's
+/// variables are added. No credential variable of the Linux list can be
+/// among them, since nothing is inherited.
 fn environment(spec: &CandidateSpec, root: &str) -> BTreeMap<String, String> {
     let work = |name: &str| spec.launch.work.join(name).display().to_string();
     let path: Vec<String> = spec.path.iter().map(|p| p.display().to_string()).collect();
@@ -209,7 +216,11 @@ fn environment(spec: &CandidateSpec, root: &str) -> BTreeMap<String, String> {
         ("SystemRoot", root.to_owned()),
         ("windir", root.to_owned()),
     ];
-    pairs.into_iter().map(|(k, v)| (k.to_owned(), v)).collect()
+    let toolchain = spec.toolchain.as_deref().map(Toolchain::of);
+    let target = spec.launch.work.join("target");
+    let added = toolchain.map(|toolchain| toolchain.environment(&target));
+    let all = pairs.into_iter().chain(added.into_iter().flatten());
+    all.map(|(k, v)| (k.to_owned(), v)).collect()
 }
 
 /// The text of a command file: an `export` of the [`REPLACED`] variables
@@ -465,7 +476,21 @@ mod tests {
             shim: r"C:\tools\agentc-supervisor.exe".into(),
             reviewer_temp: root.join("rw").join("tmp"),
             path: vec![r"C:\tools".into(), r"C:\more tools".into()],
+            toolchain: None,
         }
+    }
+
+    #[test]
+    fn a_toolchain_gives_the_pinned_cargo_home_and_keeps_the_target_directory() {
+        let mut spec = spec(Path::new(r"C:\launches\r1"));
+        let without = environment(&spec, r"C:\Windows");
+        spec.toolchain = Some(r"C:\tools".into());
+        let with = environment(&spec, r"C:\Windows");
+        assert_eq!(with["CARGO_HOME"], r"C:\tools\cargo");
+        for name in ["CARGO_TARGET_DIR", "TEMP", "HOME", "PATH"] {
+            assert_eq!(with[name], without[name], "{name}");
+        }
+        assert!(with["LIB"].contains(r"C:\tools\sdk\lib\um"));
     }
 
     #[test]

@@ -270,6 +270,10 @@
 # How long each prepared launch is held before its start, or until the file
 # beside the evidence ending in `.<role>.go` exists. 0 holds none.
 # hold_seconds = 0
+# Whether each launch builds and tests the repository's workspace, offline
+# and with the toolchain among the pinned tools, instead of looking at its
+# clone. Raise the caps below and result_seconds for it.
+# build = false
 # How long a launch has to report its rows.
 # result_seconds = 240
 # More files no launch may change, by the name in their rows.

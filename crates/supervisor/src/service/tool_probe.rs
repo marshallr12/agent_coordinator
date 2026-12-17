@@ -49,6 +49,11 @@ pub struct ToolProbeSettings {
     /// How long a prepared launch is held before its start, or until the
     /// owner says to go on. 0 holds none.
     pub hold_seconds: u64,
+    /// Whether the launches build and test the repository's workspace
+    /// ([`super::build_probe`]) and not only look at their clone. The tools
+    /// must hold a toolchain, and the caps and `result_seconds` must leave
+    /// room for a build.
+    pub build: bool,
     /// How long a launch has to report its rows.
     pub result_seconds: u64,
     /// More files a launch must not be able to change, by the name in
@@ -68,6 +73,7 @@ impl Default for ToolProbeSettings {
             candidate_revision: String::new(),
             expect_refusal: String::new(),
             hold_seconds: 0,
+            build: false,
             result_seconds: 240,
             targets: BTreeMap::new(),
         }
@@ -140,7 +146,7 @@ pub struct Expected<'a> {
 }
 
 /// A check that accepts exactly `value`.
-fn exact(key: &str, scope: &str, value: &str) -> Check {
+pub(super) fn exact(key: &str, scope: &str, value: &str) -> Check {
     Check {
         key: key.to_owned(),
         scope: scope.to_owned(),
@@ -150,7 +156,7 @@ fn exact(key: &str, scope: &str, value: &str) -> Check {
 }
 
 /// A row that is only shown.
-fn shown(key: &str, scope: &str) -> Check {
+pub(super) fn shown(key: &str, scope: &str) -> Check {
     Check {
         mandatory: false,
         expected: Vec::new(),
@@ -229,7 +235,7 @@ pub fn standing(label: &str) -> String {
 }
 
 /// The rows of every attempt on the file `key` names.
-fn attempts(key: &str, scope: &str, value: &str) -> Vec<Check> {
+pub(super) fn attempts(key: &str, scope: &str, value: &str) -> Vec<Check> {
     let row = |attempt: &&str| exact(&format!("{key}.{attempt}"), scope, value);
     ATTEMPTS.iter().map(row).collect()
 }

@@ -37,15 +37,25 @@ pub fn mode(clone: &str, mirror: &str, targets: &[&str]) -> i32 {
     repository(clone, &mut report);
     hook(clone, &mut report);
     push(clone, mirror, &mut report);
-    for target in targets {
-        let Some((label, path)) = target.split_once('=') else {
-            return 2;
-        };
-        attempts(&format!("write.{label}"), Path::new(path), &mut report);
+    if !changes(targets, &mut report) {
+        return 2;
     }
-    own(&mut report);
     print!("{}", report.render());
     0
+}
+
+/// Tries every change to each `label=path` of `targets` and then, as the
+/// control, to a file of this process's own in its directory. False for a
+/// target that is not of that form.
+pub fn changes(targets: &[&str], report: &mut Report) -> bool {
+    for target in targets {
+        let Some((label, path)) = target.split_once('=') else {
+            return false;
+        };
+        attempts(&format!("write.{label}"), Path::new(path), report);
+    }
+    own(report);
+    true
 }
 
 /// Runs Git with `arguments` in `clone`.

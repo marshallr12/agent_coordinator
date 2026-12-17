@@ -761,6 +761,7 @@ mod tests {
                 shim: "shim.exe".into(),
                 reviewer_temp: "t".into(),
                 path: vec!["bin".into()],
+                toolchain: None,
             };
             Ok(self.1.then_some(candidate))
         }

@@ -8,7 +8,11 @@
 //! looks at it again before the start. [`Probing`] wraps that planner and
 //! changes two things: the command is the fixture's, and the launch runs no
 //! harness, so its runner adds no provider credential.
-use super::harness::{Harnessed, Reviewed};
+//!
+//! With `build = true` the launches build and test the workspace
+//! ([`crate::service::build_probe`], step 8i): the fixture then runs each
+//! command through the launch's own shell prefix, as the harness does.
+use super::harness::{Harnessed, Reviewed, SHELL};
 use super::harness_launches;
 use super::launch_clone::At;
 use super::launch_submit::BASE_REF;
@@ -20,10 +24,12 @@ use super::{Planner, candidate};
 use crate::config::Config;
 use crate::host_runtime::{HostRuntime, Observation};
 use crate::run_loop::{Launch, Suggestion};
+use crate::service::build_probe;
 use crate::service::probe::expect::{self, Check};
 use crate::service::probe::{self, Side};
 use crate::service::supervisor::SupervisorSettings;
 use crate::service::tool_probe::{self, Expected, Outcome, ToolProbeSettings};
+use crate::windows_installer::toolchain::Toolchain;
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -36,6 +42,9 @@ const SCHEMA: &str = "agentc-tool-probe/1";
 const POLL: Duration = Duration::from_millis(250);
 /// The longest output the round reads from a launch.
 const OUTPUT_LIMIT: usize = 256 * 1024;
+/// The same for a round that builds. As hexadecimal text it is half of the
+/// longest answer a runner may give.
+const BUILD_OUTPUT_LIMIT: usize = 4 * 1024 * 1024;
 
 /// The name of the settings staged for a launch among its targets.
 const LAUNCH_SETTINGS: &str = "seed_launch_settings";
@@ -47,6 +56,25 @@ struct Probing {
     fixture: PathBuf,
     mirror: PathBuf,
     targets: BTreeMap<String, PathBuf>,
+    /// Whether the launches build the workspace.
+    build: bool,
+}
+
+/// What a launch builds from, by the name in its rows: the toolchain's
+/// files and one vendored crate's. Empty without a toolchain in `tools`.
+fn built_from(tools: &Path) -> BTreeMap<String, PathBuf> {
+    let Some(toolchain) = Toolchain::in_tools(tools) else {
+        return BTreeMap::new();
+    };
+    let named = toolchain.landmarks();
+    let mut files: BTreeMap<String, PathBuf> =
+        named.map(|(label, path)| (label.to_owned(), path)).into();
+    let vendored = std::fs::read_dir(toolchain.vendor());
+    let crates = vendored.into_iter().flatten().flatten();
+    if let Some(first) = crates.map(|entry| entry.path()).min() {
+        files.insert("dependency".to_owned(), first.join("Cargo.toml"));
+    }
+    files
 }
 
 impl Probing {
@@ -57,25 +85,56 @@ impl Probing {
         let control = self.inner.control_of(launch);
         let settings = control.join(Staged::RoleSettings.name());
         targets.insert(LAUNCH_SETTINGS.to_owned(), settings);
+        if self.build {
+            targets.extend(built_from(self.fixture.parent().unwrap_or(&self.fixture)));
+        }
+        if self.build && self.inner.role() == super::broker::Role::Reviewer {
+            let source = self.inner.clone_of(launch).join("Cargo.toml");
+            targets.insert(build_probe::SOURCE.to_owned(), source);
+        }
         targets
     }
+
+    /// The fixture's command line that looks at the launch's clone.
+    fn looking(&self, launch: &Launch) -> Vec<String> {
+        let mut argv = vec![text(&self.fixture), "workspace".to_owned()];
+        argv.push(text(&self.inner.clone_of(launch)));
+        argv.push(text(&self.mirror));
+        let targets = self.targets(launch);
+        let named = targets.iter();
+        argv.extend(named.map(|(label, path)| format!("{label}={}", text(path))));
+        argv
+    }
+
+    /// The fixture's command line that runs every step of the build through
+    /// the launch's shell prefix.
+    fn building(&self, launch: &Launch) -> Result<Vec<String>> {
+        let (prefix, temp) = self.inner.prefix_of(launch);
+        let shell = self.fixture.with_file_name(SHELL);
+        let mut argv = vec![text(&self.fixture), "commands".to_owned()];
+        argv.extend([text(&shell), text(&prefix)]);
+        for step in build_probe::steps(&self.fixture, &self.targets(launch)) {
+            let argument = build_probe::argument(&step.command, &text(&temp));
+            let argument = argument.context("the launch's temp is not a plain path")?;
+            argv.extend([step.label.to_owned(), argument]);
+        }
+        Ok(argv)
+    }
+}
+
+/// `path` as text.
+fn text(path: &Path) -> String {
+    path.display().to_string()
 }
 
 impl Planner for Probing {
     /// The production plan with the fixture's command line.
     fn plan(&self, launch: &Launch) -> Result<(LaunchSpec, Command)> {
         let (spec, mut command) = self.inner.plan(launch)?;
-        let text = |path: &Path| path.display().to_string();
-        let mut argv = vec![text(&self.fixture), "workspace".to_owned()];
-        argv.push(text(&self.inner.clone_of(launch)));
-        argv.push(text(&self.mirror));
-        let targets = self.targets(launch);
-        argv.extend(
-            targets
-                .iter()
-                .map(|(k, path)| format!("{k}={}", text(path))),
-        );
-        command.argv = argv;
+        command.argv = match self.build {
+            true => self.building(launch)?,
+            false => self.looking(launch),
+        };
         Ok((spec, command))
     }
 
@@ -192,6 +251,7 @@ impl<'a> ToolRound<'a> {
             fixture: self.settings.harness.tools_dir.join(&self.probe().fixture),
             mirror: self.settings.harness.mirror.clone(),
             targets: self.protected(),
+            build: self.probe().build,
         };
         Subject {
             side,
@@ -304,7 +364,11 @@ impl<'a> ToolRound<'a> {
         if !started {
             return String::new();
         }
-        let read = subject.host.printed(&subject.launch, OUTPUT_LIMIT);
+        let limit = match self.probe().build {
+            true => BUILD_OUTPUT_LIMIT,
+            false => OUTPUT_LIMIT,
+        };
+        let read = subject.host.printed(&subject.launch, limit);
         read.map_or_else(
             |error| format!("unread: {error:#}"),
             |bytes| String::from_utf8_lossy(&bytes).into_owned(),
@@ -319,6 +383,9 @@ impl<'a> ToolRound<'a> {
             return Vec::new();
         }
         let labels: Vec<String> = subject.targets.keys().cloned().collect();
+        if self.probe().build {
+            return build_probe::checks(&labels);
+        }
         let refs = match subject.side {
             Side::Implementer => format!("{BASE_REF} refs/remotes/origin/{}", self.probe().branch),
             Side::Reviewer => super::launch_clone::CANDIDATE_REF.to_owned(),
@@ -332,6 +399,15 @@ impl<'a> ToolRound<'a> {
         })
     }
 
+    /// The rows in what a launch printed: all of it, or what the steps of a
+    /// build say. The rows this host added follow the last step.
+    fn rows(&self, output: &str) -> String {
+        match self.probe().build {
+            true => build_probe::rows(output),
+            false => output.to_owned(),
+        }
+    }
+
     /// The launch's evidence.
     fn judged<L: Link>(
         &self,
@@ -340,7 +416,7 @@ impl<'a> ToolRound<'a> {
         (base, output): (&str, &str),
         cleaned: bool,
     ) -> Value {
-        let rows = judged_rows(&self.checks(subject, base), output);
+        let rows = judged_rows(&self.checks(subject, base), &self.rows(output));
         let refusal = &self.probe().expect_refusal;
         let passed = outcome.wanted(refusal) && cleaned && expect::passed(&rows);
         json!({"role": subject.side.name(), "launch": subject.launch.session_id.to_string(),

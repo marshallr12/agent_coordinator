@@ -50,6 +50,7 @@ use crate::provider_bridge::check_socket_path;
 use crate::role_settings;
 use crate::run_loop::Launch;
 use crate::service::coordinator::mirror::Mirror;
+use crate::windows_installer::toolchain::Toolchain;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -199,11 +200,19 @@ impl Harnessed {
         self
     }
 
+    /// The toolchain in the tool directory, when it holds one.
+    fn toolchain(&self) -> Option<Toolchain> {
+        Toolchain::in_tools(&self.tools)
+    }
+
     /// The directories of a launch's `PATH`: Git's when there is one, the
-    /// tool directory and `System32` below `root`.
+    /// tool directory, the toolchain's and `System32` below `root`.
     fn path(&self, root: &str) -> Vec<PathBuf> {
-        let fixed = [self.tools.clone(), Path::new(root).join("System32")];
-        self.git.iter().cloned().chain(fixed).collect()
+        let mut path: Vec<PathBuf> = self.git.iter().cloned().collect();
+        path.push(self.tools.clone());
+        path.extend(self.toolchain().iter().flat_map(Toolchain::path));
+        path.push(Path::new(root).join("System32"));
+        path
     }
 
     /// This planner, having each implementer launch's runner clone its
@@ -276,6 +285,13 @@ impl Harnessed {
         self.paths(launch).control
     }
 
+    /// The shell prefix `launch`'s harness is given, and the temp its
+    /// commands name.
+    pub(super) fn prefix_of(&self, launch: &Launch) -> (PathBuf, PathBuf) {
+        let paths = self.paths(launch);
+        (paths.control.join(prefix_name(self.role)), paths.temp)
+    }
+
     /// A program in the tool directory, as text.
     fn tool(&self, name: &str) -> String {
         text(&self.tools.join(name))
@@ -308,7 +324,8 @@ impl Harnessed {
 
     /// The harness's exact environment. Its home, its application data
     /// and its `LOCALAPPDATA` are the launch's working directory, the only
-    /// tree it may change. No credential is among them.
+    /// tree it may change; a toolchain's variables have it build there
+    /// ([`Toolchain::environment`]). No credential is among them.
     fn environment(&self, paths: &Paths) -> BTreeMap<String, String> {
         let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned());
         let (work, prefix) = (
@@ -333,6 +350,9 @@ impl Harnessed {
         ];
         for name in ["LOCALAPPDATA", "USERPROFILE", "HOME", "APPDATA"] {
             pairs.push((name, work.clone()));
+        }
+        if let Some(toolchain) = self.toolchain() {
+            pairs.extend(toolchain.environment(&paths.work.join("target")));
         }
         pairs.into_iter().map(|(k, v)| (k.to_owned(), v)).collect()
     }
@@ -526,6 +546,7 @@ impl super::Planner for Harnessed {
             shim: self.tools.join(PROGRAM),
             reviewer_temp: paths.temp,
             path: self.path(&root),
+            toolchain: self.toolchain().map(|_| self.tools.clone()),
         }))
     }
 

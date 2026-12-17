@@ -91,12 +91,13 @@ fn start_in_new_session(role: &str, report: &Path) -> Option<PROCESS_INFORMATION
     Some(started)
 }
 
-/// Waits for the child and returns its exit code.
-fn exit_code(started: &PROCESS_INFORMATION) -> u32 {
+/// Waits up to `patience` for the child and returns its exit code.
+fn exit_code(started: &PROCESS_INFORMATION, patience: Duration) -> u32 {
+    let patience = u32::try_from(patience.as_millis()).unwrap();
     let mut code = 0_u32;
     // SAFETY: both handles came from process creation and are closed once.
     unsafe {
-        let ended = WaitForSingleObject(started.hProcess, 300_000);
+        let ended = WaitForSingleObject(started.hProcess, patience);
         assert_eq!(ended, WAIT_OBJECT_0, "the child did not end");
         GetExitCodeProcess(started.hProcess, &mut code);
         CloseHandle(started.hThread);
@@ -113,6 +114,11 @@ static ONE_CHILD: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// reports success. Where the host has no secondary logon service it says
 /// so on standard error: nothing is checked there.
 pub fn in_a_new_session(role: &str) {
+    in_a_new_session_within(role, Duration::from_secs(300));
+}
+
+/// [`in_a_new_session`] for a child that may take up to `patience`.
+pub fn in_a_new_session_within(role: &str, patience: Duration) {
     let _one = ONE_CHILD.lock().unwrap_or_else(|held| held.into_inner());
     let dir = tempfile::tempdir().unwrap();
     let report = dir.path().join("report.txt");
@@ -120,7 +126,7 @@ pub fn in_a_new_session(role: &str) {
         eprintln!("no secondary logon service on this host; {role} was not checked");
         return;
     };
-    let code = exit_code(&started);
+    let code = exit_code(&started, patience);
     let said = std::fs::read_to_string(&report).unwrap_or_default();
     assert!(
         code == 0 && said.starts_with("ok"),

@@ -324,7 +324,15 @@ impl Machine for FakeHost {
         Ok(())
     }
 
+    /// The file is the administrators', as one an elevated session writes
+    /// into their directory is.
     fn write(&mut self, path: &str, text: &str) -> Result<()> {
+        let access = AccessList::directory(&[(SYSTEM, FULL), (ADMINISTRATORS, FULL)]);
+        let owner = ADMINISTRATORS.to_owned();
+        let digest = format!("digest of {text}");
+        self.paths
+            .insert(path.to_owned(), PathState::File { owner, access });
+        self.digests.insert(path.to_owned(), digest);
         self.texts.insert(path.to_owned(), text.to_owned());
         Ok(())
     }

@@ -436,6 +436,7 @@ impl Trees {
             shim: self.at("other-tools").join("agentc-supervisor.exe"),
             reviewer_temp: self.at("other-work").join("tmp"),
             path: vec![tools, system.into()],
+            toolchain: None,
         }
     }
 
@@ -449,6 +450,7 @@ impl Trees {
             shim: self.at("reviewer-tools").join("agentc-supervisor.exe"),
             reviewer_temp: self.at("reviewer-work").join("tmp"),
             path: vec![self.at("tools"), system.into()],
+            toolchain: None,
         }
     }
 }

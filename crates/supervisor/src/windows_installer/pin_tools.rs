@@ -7,7 +7,9 @@
 //! Each of these must be a build the repository records
 //! ([`crate::candidate::capability`]): another version is refused before
 //! anything is copied. This program's own copy is always the running one,
-//! never the owner's.
+//! never the owner's. A directory that also holds the toolchain
+//! ([`super::toolchain`]) is taken only with all of its parts, each a
+//! recorded build, and gets Cargo's configuration from here.
 //!
 //! The old pins go first and the new ones come last, so a run that stops
 //! half way leaves a tree no launch is admitted with.
@@ -18,6 +20,7 @@ use super::model::{Layout, Role};
 use super::observed::PathState;
 use super::provider_token::RESTRICTED_PACKAGES;
 use super::tool_pins::{self, Pins, Trusted};
+use super::toolchain;
 use crate::candidate::capability::{self, Recorded};
 use anyhow::{Context, Result, anyhow, ensure};
 use serde::Serialize;
@@ -95,7 +98,58 @@ pub fn builds(host: &dyn Machine, tools: &str) -> Result<Vec<String>> {
             None => ensure!(optional, "{tools} has no {name}"),
         }
     }
+    found.extend(toolchain_builds(host, tools)?);
     Ok(found)
+}
+
+/// Whether the tree at `tools` has a toolchain: every one of its parts, or
+/// none. Some of them alone refuse the tree.
+fn has_toolchain(host: &dyn Machine, tools: &str) -> Result<bool> {
+    let mut missing = Vec::new();
+    for part in toolchain::PARTS {
+        let found = host.path(&format!(r"{tools}\{part}"))?;
+        if !matches!(found, PathState::Directory { .. }) {
+            missing.push(part);
+        }
+    }
+    let none = missing.len() == toolchain::PARTS.len();
+    ensure!(
+        none || missing.is_empty(),
+        "{tools} has only a part of the toolchain: there is no {}",
+        missing.join(", ")
+    );
+    Ok(!none)
+}
+
+/// The recorded builds of the toolchain in the tree at `tools`, as
+/// `name version`; none without a toolchain. Another build refuses the tree.
+fn toolchain_builds(host: &dyn Machine, tools: &str) -> Result<Vec<String>> {
+    let mut found = Vec::new();
+    if !has_toolchain(host, tools)? {
+        return Ok(found);
+    }
+    for (name, build) in toolchain::RECORDED {
+        let sha256 = host.sha256(&format!(r"{tools}\{name}"))?;
+        let sha256 = sha256.with_context(|| format!("{tools} has no {name}"))?;
+        ensure!(
+            sha256.eq_ignore_ascii_case(build.sha256),
+            "{name} (SHA-256 {sha256}) is not the recorded build {}",
+            build.version
+        );
+        found.push(format!("{name} {}", build.version));
+    }
+    Ok(found)
+}
+
+/// Gives the tree at `tools`, when it has a toolchain, the Cargo home every
+/// launch reads. The owner's directory must not bring one.
+fn write_cargo_home(host: &mut dyn Machine, tools: &str) -> Result<()> {
+    if !has_toolchain(host, tools)? {
+        return Ok(());
+    }
+    let home = format!(r"{tools}\{}", toolchain::CARGO_HOME);
+    host.make_directory(&home)?;
+    host.write(&format!(r"{home}\config.toml"), toolchain::CARGO_CONFIG)
 }
 
 /// Puts the tools in the owner's directory `source` in the program
@@ -109,12 +163,19 @@ pub fn pin_tools(
 ) -> Result<PinReport> {
     ready(host, services, layout)?;
     builds(&*host, source)?;
+    let brought = host.path(&format!(r"{source}\{}", toolchain::CARGO_HOME))?;
+    ensure!(
+        matches!(brought, PathState::Missing),
+        "{source} has a {} directory; pin-tools makes that one",
+        toolchain::CARGO_HOME
+    );
     let tools = layout.tools();
     host.remove(&layout.tool_pins())?;
     let left = host.remove_tree(&tools)?;
     nothing_left(&left, "the old tools are still there")?;
     copy_tree(host, source, &tools)?;
     host.copy(program, &format!(r"{tools}\{PROGRAM}"))?;
+    write_cargo_home(host, &tools)?;
     let left = host.secure_tree(&tools, &tools_access())?;
     nothing_left(&left, "the tools could not be secured")?;
     let pins = tool_pins::record(&*host, &tools, &Trusted::administrators())?;
@@ -198,6 +259,7 @@ fn copy_tree(host: &mut dyn Machine, from: &str, to: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::super::fake::{FakeHost, FakeServices};
+    use super::super::install::Host as _;
     use super::*;
 
     const SOURCE: &str = r"D:\owner-tools";
@@ -280,6 +342,57 @@ mod tests {
         host.digests.remove(&format!(r"{SOURCE}\{GIT}"));
         let refused = pin(&mut host).unwrap_err().to_string();
         assert!(refused.contains("has no git"), "{refused}");
+    }
+
+    /// Adds the toolchain's parts to the owner's tools on `host`.
+    fn bring_toolchain(host: &mut FakeHost) {
+        for part in toolchain::PARTS {
+            host.paths.insert(format!(r"{SOURCE}\{part}"), plain(true));
+        }
+        for (name, build) in toolchain::RECORDED {
+            let path = format!(r"{SOURCE}\{name}");
+            let mut above = path.rsplit_once('\\').unwrap().0;
+            while above != SOURCE {
+                host.paths.insert(above.to_owned(), plain(true));
+                above = above.rsplit_once('\\').unwrap().0;
+            }
+            file(host, &path, build.sha256);
+        }
+    }
+
+    #[test]
+    fn a_whole_toolchain_is_pinned_with_the_cargo_home_made_here() {
+        let mut host = host();
+        bring_toolchain(&mut host);
+        let report = pin(&mut host).unwrap();
+        assert_eq!(report.files, 4 + 5 + 1, "{report:?}");
+        assert!(report.builds.contains(&r"rust\bin\cargo.exe 1.99.1".into()));
+        let config = format!(r"{}\cargo\config.toml", Layout::default().tools());
+        assert_eq!(
+            host.text(&config).unwrap().as_deref(),
+            Some(toolchain::CARGO_CONFIG)
+        );
+    }
+
+    #[test]
+    fn a_part_of_a_toolchain_another_build_or_an_owners_cargo_home_is_refused() {
+        let refused = |change: &dyn Fn(&mut FakeHost)| {
+            let mut host = host();
+            bring_toolchain(&mut host);
+            change(&mut host);
+            let before = host.clone();
+            let why = pin(&mut host).unwrap_err().to_string();
+            assert_eq!(host, before, "something was copied: {why}");
+            why
+        };
+        let vendor = format!(r"{SOURCE}\vendor");
+        let part = refused(&|host| drop(host.paths.remove(&vendor)));
+        assert!(part.contains("there is no vendor"), "{part}");
+        let other = refused(&|host| file(host, &format!(r"{SOURCE}\msvc\bin\cl.exe"), "ab"));
+        assert!(other.contains("not the recorded build"), "{other}");
+        let home = format!(r"{SOURCE}\cargo");
+        let brought = refused(&|host| drop(host.paths.insert(home.clone(), plain(true))));
+        assert!(brought.contains("pin-tools makes that one"), "{brought}");
     }
 
     #[test]

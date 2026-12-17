@@ -32,6 +32,7 @@ pub mod provider_token;
 pub mod release;
 pub mod service_sid;
 pub mod tool_pins;
+pub mod toolchain;
 pub mod uninstall;
 pub mod update;
 

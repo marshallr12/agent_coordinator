@@ -16,6 +16,8 @@ mod wire;
 #[cfg(windows)]
 mod checks;
 #[cfg(windows)]
+mod commands;
+#[cfg(windows)]
 mod coordinator;
 #[cfg(windows)]
 mod ffi;
