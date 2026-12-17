@@ -298,6 +298,49 @@ file, the directory or a directory above it. Run `pin-tools` again after you
 change a tool, and after every `update`, since the tools hold a copy of the
 supervisor program. `check-tools` exits 0 only when the tools are as pinned.
 
+### A toolchain for launches that build
+
+A launch can build and test a Rust workspace only when the pinned tools hold
+a toolchain: these four directories beside the tools above. Bring all of them
+or none; `pin-tools` refuses a part.
+
+```text
+owner-tools\rust\bin, rust\lib                  the Rust toolchain 1.99.1-x86_64-pc-windows-msvc
+owner-tools\msvc\bin                            MSVC 14.52.37025, bin\Hostx64\x64, without vctip.exe
+owner-tools\msvc\include, msvc\lib              its include and lib\x64
+owner-tools\sdk\include\ucrt, um, shared        Windows SDK 10.0.26100.0
+owner-tools\sdk\lib\ucrt, um                    its lib\...\x64
+owner-tools\vendor                              cargo vendor --locked --versioned-dirs
+owner-tools\git\bin\git-receive-pack.exe        beside git.exe in Git for Windows, for tests that use a
+owner-tools\git\bin\git-upload-pack.exe         repository on disk
+```
+
+`cargo.exe`, `rustc.exe`, `cl.exe`, `link.exe` and `kernel32.Lib` must be the
+builds recorded in `windows_installer/toolchain.rs`; the rest is held by the
+host's pins. `vctip.exe` is the compiler's telemetry program, and `pin-tools`
+refuses it: the compiler starts one for each file, and in a launch, which has
+no network, they stay until the launch's bounds are used up.
+
+`pin-tools` adds `tools\cargo\config.toml`, the Cargo home of every launch. It
+takes crates from `vendor` and never fetches, and a launch may not change it.
+So the vendored crates must be those of the `Cargo.lock` that the launch
+builds: run `cargo vendor` and `pin-tools` again when it changes.
+
+With a toolchain, every launch and candidate gets its `PATH`, `INCLUDE`, `LIB`
+and `CARGO_HOME`, and builds into its own working directory. Raise the
+bounds of a launch for it. A build of this repository used these:
+
+```toml
+[windows_supervisor.caps]
+processes = 128
+process_memory_mb = 8192
+job_memory_mb = 20480
+```
+
+The tree of some 28,000 files is hashed before each launch and before its
+clone, which took about 20 seconds each time on MiniAir. Pinning it took about
+ten minutes.
+
 `install --harness-directories` makes the mirror's directory and the launch
 root on a host without a provider token, which an acceptance round of the
 tools needs.

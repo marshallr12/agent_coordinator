@@ -67,6 +67,8 @@ const BUFFER_BYTES: u32 = 64 * 1024;
 pub const MAX_REQUEST_BYTES: usize = 4 * 1024 * 1024;
 /// How long a client may leave an answer unread before it is dropped.
 const WRITE_PATIENCE: Duration = Duration::from_secs(10);
+/// How often a wait for the client to leave asks whether to go on.
+const LEAVING_TICK: Duration = Duration::from_millis(250);
 /// One read of a request, at most.
 const CHUNK: usize = 8192;
 /// How long a connected client may stay silent before it is disconnected
@@ -712,6 +714,20 @@ impl Session<'_> {
         self.pipe.port.write_all(&self.pipe.writes, bytes, shape)
     }
 
+    /// Waits up to `patience`, and only until `stop` says so, for the client
+    /// to leave, discarding whatever else it sends. Dropping the session
+    /// disconnects the pipe, and that discards what the client has not read
+    /// yet, so a server whose answer ends the session calls this first.
+    pub fn await_leaving(&mut self, patience: Duration, stop: &dyn Fn() -> bool) -> Result<()> {
+        let deadline = Instant::now() + patience;
+        while !stop() && Instant::now() < deadline {
+            if self.read(CHUNK, LEAVING_TICK)? == Received::Closed {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     /// Waits up to `patience` for bytes from the client and returns at most
     /// `max` of them, whatever they are: bytes already read and not yet
     /// taken come first, before anything is read from the pipe again.
@@ -1079,6 +1095,31 @@ mod tests {
             assert_eq!(session.read_line(10 * SECOND).unwrap(), wanted);
             talker.join().unwrap();
         }
+    }
+
+    #[test]
+    fn a_client_slow_to_read_its_answer_gets_it_when_the_server_awaits_its_leaving() {
+        let (name, me) = (unique(), me());
+        let mut pipe = Pipe::create(&name, &me, &me, None).unwrap();
+        let talker = std::thread::spawn({
+            let name = name.clone();
+            move || {
+                let mut file = client(&name).unwrap();
+                file.write_all(b"ping\n").unwrap();
+                std::thread::sleep(SECOND);
+                let mut answer = String::new();
+                let read = BufReader::new(file).read_line(&mut answer);
+                read.map(|_| answer)
+            }
+        });
+        let Accepted::Client(mut session) = pipe.accept(10 * SECOND).unwrap() else {
+            panic!("the client was not admitted");
+        };
+        session.read_line(10 * SECOND).unwrap();
+        session.write_all(b"pong\n").unwrap();
+        session.await_leaving(10 * SECOND, &|| false).unwrap();
+        drop(session);
+        assert_eq!(talker.join().unwrap().unwrap(), "pong\n");
     }
 
     /// Bytes that are never a newline, more of them than the pipe buffers

@@ -19,7 +19,7 @@
 //! buffered it (up to its own limit). No call is made on a guess. A call
 //! whose answering panics is answered `coordinator_unavailable`, and the
 //! server goes on to the next connection ([`launch_calls::respond`]).
-use super::pipe::{Accepted, Line, Pipe, Received, Session};
+use super::pipe::{Accepted, Line, Pipe, Session};
 use crate::service::coordinator::launch_calls::{self, Answerer, Callers};
 use anyhow::{Context, Result};
 use std::sync::Arc;
@@ -34,9 +34,6 @@ const TICK: Duration = Duration::from_millis(250);
 /// How long the server waits, after its answer, for the runner to read it
 /// and leave.
 pub const LEAVE_PATIENCE: Duration = Duration::from_secs(5);
-/// The most bytes one read takes from a runner that writes after its
-/// forward; they are discarded.
-const DISCARD_BYTES: usize = 8192;
 
 /// The supervisor's side of the launch-calls pipe.
 pub struct LaunchCallsServer {
@@ -97,20 +94,7 @@ fn answer_one(
     let mut text = answer.to_json().to_string();
     text.push('\n');
     session.write_all(text.as_bytes())?;
-    await_leaving(session)
-}
-
-/// Waits up to [`LEAVE_PATIENCE`] for the client to leave, discarding
-/// whatever else it sends: disconnecting a pipe discards what the client
-/// has not read yet, so the answer must be read before the session ends.
-fn await_leaving(session: &mut Session<'_>) -> Result<()> {
-    let deadline = Instant::now() + LEAVE_PATIENCE;
-    while Instant::now() < deadline {
-        if session.read(DISCARD_BYTES, TICK)? == Received::Closed {
-            break;
-        }
-    }
-    Ok(())
+    session.await_leaving(LEAVE_PATIENCE, &|| false)
 }
 
 /// The client's first line, or `None` when it left, stayed silent past

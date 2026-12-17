@@ -20,10 +20,13 @@
 //! kept in logs and transcripts. This is not a boundary: the command runs
 //! with the harness's own token and package.
 //!
+//! A command's `TEMP` is a short directory of the launch's own, as a
+//! candidate's is ([`command_text`]).
+//!
 //! As the reviewer's shim does, it writes the clone's path into the
 //! harness's cwd file itself, so a `cd` in one command does not carry to
 //! the next.
-use crate::candidate::form::candidate_script;
+use crate::candidate::form::{candidate_script, single_quoted};
 use crate::candidate::shim::{self, REFUSED_STATUS};
 use crate::profile::CLAUDE_TOKEN_ENV;
 use anyhow::{Context, Result, anyhow};
@@ -67,7 +70,8 @@ pub fn run(local: &Local, arguments: &[String]) -> u32 {
 fn call(local: &Local, arguments: &[String]) -> Result<u32> {
     let plan = shim::plan(arguments, &local.temp, &local.clone).map_err(|why| anyhow!(why))?;
     let script = script_file(&local.temp);
-    std::fs::write(&script, candidate_script(&plan.command)).context("write the command file")?;
+    let text = command_text(&local.clone, &plan.command)?;
+    std::fs::write(&script, text).context("write the command file")?;
     let status = shell_status(local, &script);
     let _ = std::fs::remove_file(&script);
     std::fs::write(&plan.cwd_file, &plan.cwd_text).context("write the harness cwd file")?;
@@ -78,6 +82,23 @@ fn call(local: &Local, arguments: &[String]) -> Result<u32> {
 fn script_file(temp: &str) -> PathBuf {
     let name = format!("agentc-call-{}.sh", uuid::Uuid::new_v4().simple());
     Path::new(temp).join(name)
+}
+
+/// The text of a command file: `command` with its `TEMP` set to the
+/// directory `tmp` beside `clone`, in the launch's working directory, which
+/// this makes. The `TEMP` Windows gives a package's process is some 70
+/// characters deeper, and with it Git cannot write its objects nor a socket
+/// be bound below it. Windows sets the variable again in every process it
+/// starts in a package, so only the command file can change it.
+fn command_text(clone: &str, command: &str) -> Result<String> {
+    let work = Path::new(clone)
+        .parent()
+        .context("the clone has no parent")?;
+    let temp = work.join("tmp");
+    std::fs::create_dir_all(&temp).context("make the command's temp")?;
+    let temp = single_quoted(&temp.display().to_string());
+    let command = candidate_script(command);
+    Ok(format!("export TEMP={temp} TMP={temp}\n{command}\n"))
 }
 
 /// Runs the shell on `script` in the clone, with this process's
@@ -99,7 +120,6 @@ fn shell_status(local: &Local, script: &Path) -> Result<u32> {
 /// harness's arguments, unchanged, to `program`'s local shell subcommand.
 /// The shell that runs it knows `C:/a/b` paths and not `/c/a/b`.
 pub fn script(program: &str, shell: &str, temp: &str, clone: &str) -> String {
-    use crate::candidate::form::single_quoted;
     let forward = |path: &str| single_quoted(&path.replace('\\', "/"));
     let (program, shell) = (forward(program), forward(shell));
     let (temp, clone) = (single_quoted(temp), single_quoted(clone));
@@ -162,6 +182,19 @@ mod tests {
         let names: Vec<_> = left.iter().map(|entry| entry.file_name()).collect();
         // Only the cwd file, which is reset whatever the command did.
         assert_eq!(names, ["claude-1a2b-cwd"], "{names:?}");
+    }
+
+    #[test]
+    fn a_commands_temp_is_made_beside_the_clone_and_set_before_it_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let clone = dir.path().join("clone").display().to_string();
+        let text = command_text(&clone, "cargo test").unwrap();
+        let temp = dir.path().join("tmp");
+        assert!(temp.is_dir());
+        let set = single_quoted(&temp.display().to_string());
+        let (exports, command) = text.split_once('\n').unwrap();
+        assert_eq!(exports, format!("export TEMP={set} TMP={set}"));
+        assert_eq!(command, "eval 'cargo test' < /dev/null\n");
     }
 
     #[test]

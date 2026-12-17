@@ -32,6 +32,9 @@ pub const INSTANCES: u32 = 4;
 const TICK: Duration = Duration::from_millis(500);
 /// How long an admitted client may take to send its whole request.
 const REQUEST_PATIENCE: Duration = Duration::from_secs(10);
+/// How long a client has to read its reply and leave. A build can have
+/// used all of the machine's processors until the moment it ends.
+const LEAVE_PATIENCE: Duration = Duration::from_secs(30);
 /// What a client is told when its request is not a [`Request`].
 const NOT_A_REQUEST: &str = "the request is not one the candidate pipe knows";
 
@@ -135,7 +138,7 @@ impl Server {
 fn serve(mut pipe: Pipe, candidate: &Candidate, stop: &Stop) {
     while !stop.asked() {
         let served = match pipe.accept(TICK) {
-            Ok(Accepted::Client(session)) => exchange(session, candidate),
+            Ok(Accepted::Client(session)) => exchange(session, candidate, stop),
             Ok(Accepted::Refused(refusal)) => Err(refusal.into()),
             Ok(Accepted::Idle) => Ok(()),
             Err(error) => {
@@ -149,15 +152,16 @@ fn serve(mut pipe: Pipe, candidate: &Candidate, stop: &Stop) {
     }
 }
 
-/// One request line in, one reply line out; the session's end disconnects
-/// the client.
-fn exchange(mut session: Session<'_>, candidate: &Candidate) -> Result<()> {
+/// One request line in, one reply line out; then the session lasts until
+/// the client has left, since its end would take an unread reply away.
+fn exchange(mut session: Session<'_>, candidate: &Candidate, stop: &Stop) -> Result<()> {
     let Line::Request(bytes) = session.read_line(REQUEST_PATIENCE)? else {
         bail!("an admitted client sent no whole request");
     };
     let mut line = serde_json::to_vec(&reply(&bytes, candidate))?;
     line.push(b'\n');
-    session.write_all(&line)
+    session.write_all(&line)?;
+    session.await_leaving(LEAVE_PATIENCE, &|| stop.asked())
 }
 
 /// Runs the command `bytes` asks for and says how it ended, or why
