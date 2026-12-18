@@ -8,7 +8,7 @@ use crate::config::Config;
 use crate::profile::Role;
 use coordinator_client::CoordinatorClient;
 use serde_json::Value;
-use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 
 /// How long after a pass that left rows unsent the next one waits.
 pub(super) const RETRY_AFTER_MS: i64 = 10 * 60 * 1000;
@@ -93,10 +93,106 @@ fn caps_body(config: &Config, host: &str) -> Value {
     })
 }
 
-/// The Idempotency-Key of a caps report: the same caps reuse it.
-fn caps_key(project: &str, body: &Value) -> String {
-    let digest = Sha256::digest(format!("{project}\n{body}"));
-    format!("caps-{}", &hex::encode(digest)[..40])
+/// The Idempotency-Keys of the caps reports. The coordinator remembers a key
+/// (with the session and the body it came with) and replays or refuses it
+/// afterwards, so a key derived from the caps alone would be refused with a
+/// 409 under every later session and after the 30-day replay window, and a
+/// replay would never refresh `reported_at`. A key therefore belongs to one
+/// report: it is reused only to retry that report after a delivery that may
+/// or may not have arrived, and is dropped once the report is stored.
+pub(super) struct CapsReports {
+    /// Tells this process's keys from those of earlier processes.
+    nonce: String,
+    /// How many keys this process has minted.
+    minted: u64,
+    /// Per project, the report not yet known to be stored: its body and key.
+    unsettled: HashMap<String, (Value, String)>,
+}
+
+/// What one delivery of a caps report came to.
+enum Sent {
+    /// The coordinator stored the report.
+    Stored,
+    /// The coordinator refused the key (a 409 whose code says the key was used
+    /// before or its receipt is gone): the report itself was not stored.
+    DeadKey,
+    /// Anything else; the report may or may not have arrived.
+    Failed(String),
+}
+
+impl CapsReports {
+    pub(super) fn new() -> Self {
+        Self {
+            nonce: uuid::Uuid::new_v4().simple().to_string(),
+            minted: 0,
+            unsettled: HashMap::new(),
+        }
+    }
+
+    fn mint(&mut self) -> String {
+        self.minted += 1;
+        format!("caps-{}-{}", self.nonce, self.minted)
+    }
+
+    /// The key to send `body` for `project` with: the one of the unsettled
+    /// report of the same body, else a new one.
+    fn key(&mut self, project: &str, body: &Value, fresh: bool) -> String {
+        if !fresh
+            && let Some((was, key)) = self.unsettled.get(project)
+            && was == body
+        {
+            return key.clone();
+        }
+        let key = self.mint();
+        self.unsettled
+            .insert(project.to_string(), (body.clone(), key.clone()));
+        key
+    }
+
+    /// Reports `body` for `project` through `send(key)`: once under the key of
+    /// the report's unsettled earlier attempt (or a new one), and once more
+    /// under a new key if the coordinator refused that key. Returns whether
+    /// the report was stored; a failure is described on stderr.
+    fn report(&mut self, project: &str, body: &Value, send: &mut dyn FnMut(&str) -> Sent) -> bool {
+        let mut fresh = false;
+        for _ in 0..2 {
+            let key = self.key(project, body, fresh);
+            match send(&key) {
+                Sent::Stored => {
+                    self.unsettled.remove(project);
+                    return true;
+                }
+                Sent::DeadKey if !fresh => fresh = true,
+                Sent::DeadKey => break,
+                Sent::Failed(reason) => {
+                    eprintln!("agentc-supervisor run: report caps: {reason}");
+                    return false;
+                }
+            }
+        }
+        // The key is dead, so the next attempt must not reuse it.
+        self.unsettled.remove(project);
+        eprintln!("agentc-supervisor run: report caps: HTTP 409 with a new key");
+        false
+    }
+}
+
+/// How the coordinator's answer to a caps report is acted on.
+fn caps_outcome(status: u16, body: &Value) -> Sent {
+    let code = body["error"]["code"].as_str().unwrap_or("unknown");
+    match status {
+        200 => Sent::Stored,
+        409 if matches!(
+            code,
+            "idempotency_conflict"
+                | "idempotency_receipt_expired"
+                | "request_from_previous_restore"
+        ) =>
+        {
+            Sent::DeadKey
+        }
+        _ => Sent::Failed(format!("HTTP {status} {code}")),
+    }
 }
 
 /// Tells the coordinator the daily caps this host enforces, once per project.
@@ -106,27 +202,18 @@ pub(super) fn caps_pass(
     config: &Config,
     runtime: &tokio::runtime::Runtime,
     client: &CoordinatorClient,
+    reports: &mut CapsReports,
     projects: &[&str],
 ) -> bool {
     let body = caps_body(config, &host_name());
     let mut sent = true;
     for project in projects {
         let path = format!("/api/v1/projects/{project}/telemetry/caps");
-        let key = caps_key(project, &body);
-        match runtime.block_on(client.mutate(&path, &body, &key, None)) {
-            Ok(response) if response.status == 200 => {}
-            Ok(response) => {
-                sent = false;
-                eprintln!(
-                    "agentc-supervisor run: report caps: HTTP {}",
-                    response.status
-                );
-            }
-            Err(error) => {
-                sent = false;
-                eprintln!("agentc-supervisor run: report caps: {error}");
-            }
-        }
+        let mut send = |key: &str| match runtime.block_on(client.mutate(&path, &body, key, None)) {
+            Ok(response) => caps_outcome(response.status, &response.body),
+            Err(error) => Sent::Failed(error.to_string()),
+        };
+        sent &= reports.report(project, &body, &mut send);
     }
     sent
 }
@@ -137,7 +224,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn caps_report_both_roles_and_key_on_their_content() {
+    fn caps_report_both_roles() {
         let mut config = Config::default();
         config.health.implementer_daily_usd = 12.5;
         config.health.reviewer_daily_usd = 0.0;
@@ -145,13 +232,128 @@ mod tests {
         assert_eq!(body["host"], "h");
         assert_eq!(body["impl_daily_usd"], 12.5);
         assert_eq!(body["rev_daily_usd"], 0.0);
-        assert_eq!(caps_key("p", &body), caps_key("p", &body));
-        assert_ne!(caps_key("p", &body), caps_key("q", &body));
-        config.health.reviewer_daily_usd = 5.0;
-        assert_ne!(
-            caps_key("p", &body),
-            caps_key("p", &caps_body(&config, "h"))
-        );
+    }
+
+    /// A stand-in coordinator for the caps route: remembers the keys it has
+    /// stored (as its receipts do, whatever the later body or session) and
+    /// answers a key it knows with 409, as `Mutation::begin` does once the
+    /// session or the receipt window differs.
+    #[derive(Default)]
+    struct Coordinator {
+        known: Vec<String>,
+        reported: u32,
+        seen: Vec<String>,
+    }
+
+    impl Coordinator {
+        fn send(&mut self, key: &str) -> Sent {
+            self.seen.push(key.to_string());
+            if self.known.iter().any(|k| k == key) {
+                return caps_outcome(409, &json!({"error": {"code": "idempotency_conflict"}}));
+            }
+            self.known.push(key.to_string());
+            self.reported += 1;
+            caps_outcome(200, &json!({"data": {}}))
+        }
+    }
+
+    #[test]
+    fn every_successful_report_gets_its_own_key_so_reported_at_refreshes() {
+        let body = json!({"host": "h", "impl_daily_usd": 1.0, "rev_daily_usd": 2.0});
+        let mut coordinator = Coordinator::default();
+        let mut reports = CapsReports::new();
+        for _ in 0..3 {
+            assert!(reports.report("p", &body, &mut |k| coordinator.send(k)));
+        }
+        // Three stored reports (each one updates host_caps.reported_at), not
+        // one stored and two replays of its receipt.
+        assert_eq!(coordinator.reported, 3);
+        coordinator.seen.sort();
+        coordinator.seen.dedup();
+        assert_eq!(coordinator.seen.len(), 3);
+    }
+
+    #[test]
+    fn a_new_process_does_not_reuse_the_keys_of_an_old_one() {
+        let body = json!({"host": "h", "impl_daily_usd": 1.0, "rev_daily_usd": 2.0});
+        let mut coordinator = Coordinator::default();
+        // The old supervisor's receipt for these very caps, made under the
+        // old derivation (or whose receipt the coordinator has compacted).
+        coordinator.known.push(format!("caps-{}", "0".repeat(40)));
+        for _ in 0..2 {
+            let mut restarted = CapsReports::new();
+            assert!(restarted.report("p", &body, &mut |k| coordinator.send(k)));
+        }
+        assert_eq!(coordinator.reported, 2);
+    }
+
+    #[test]
+    fn a_retry_of_an_undelivered_report_reuses_its_key() {
+        let body = json!({"host": "h", "impl_daily_usd": 1.0, "rev_daily_usd": 2.0});
+        let mut reports = CapsReports::new();
+        let mut keys = Vec::new();
+        let mut lost = |key: &str| {
+            keys.push(key.to_string());
+            Sent::Failed("timeout".into())
+        };
+        assert!(!reports.report("p", &body, &mut lost));
+        assert!(!reports.report("p", &body, &mut lost));
+        assert_eq!(keys.len(), 2);
+        assert_eq!(keys[0], keys[1]);
+        // Other caps are another report: another key.
+        let other = json!({"host": "h", "impl_daily_usd": 3.0, "rev_daily_usd": 2.0});
+        let mut coordinator = Coordinator::default();
+        assert!(reports.report("p", &other, &mut |k| coordinator.send(k)));
+        assert_ne!(coordinator.seen[0], keys[0]);
+        // Once stored, the next report does not reuse that key.
+        assert!(reports.report("p", &other, &mut |k| coordinator.send(k)));
+        assert_ne!(coordinator.seen[0], coordinator.seen[1]);
+    }
+
+    #[test]
+    fn a_dead_key_is_replaced_once_not_retried_forever() {
+        let body = json!({"host": "h", "impl_daily_usd": 1.0, "rev_daily_usd": 2.0});
+        for code in ["idempotency_conflict", "idempotency_receipt_expired"] {
+            // A coordinator that refuses the first key and takes the second.
+            let mut reports = CapsReports::new();
+            let mut keys = Vec::new();
+            let mut send = |key: &str| {
+                keys.push(key.to_string());
+                if keys.len() == 1 {
+                    caps_outcome(409, &json!({"error": {"code": code}}))
+                } else {
+                    Sent::Stored
+                }
+            };
+            assert!(reports.report("p", &body, &mut send));
+            assert_eq!(keys.len(), 2);
+            assert_ne!(keys[0], keys[1]);
+
+            // One that refuses every key: one resend, then a failure, and the
+            // next pass starts from a new key rather than the dead one.
+            let keys = std::cell::RefCell::new(Vec::new());
+            let mut refuse = |key: &str| {
+                keys.borrow_mut().push(key.to_string());
+                caps_outcome(409, &json!({"error": {"code": code}}))
+            };
+            assert!(!reports.report("p", &body, &mut refuse));
+            assert_eq!(keys.borrow().len(), 2);
+            assert!(!reports.report("p", &body, &mut refuse));
+            let mut keys = keys.into_inner();
+            assert_eq!(keys.len(), 4);
+            keys.sort();
+            keys.dedup();
+            assert_eq!(keys.len(), 4);
+        }
+        // Other 409s and other failures are not resent.
+        let mut reports = CapsReports::new();
+        let mut calls = 0;
+        let mut other = |_: &str| {
+            calls += 1;
+            caps_outcome(409, &json!({"error": {"code": "stale_revision"}}))
+        };
+        assert!(!reports.report("p", &body, &mut other));
+        assert_eq!(calls, 1);
     }
 
     #[test]

@@ -46,6 +46,8 @@ pub struct LiveDriver {
     report_after_ms: i64,
     /// When the daily caps are next reported (they change only with the config).
     caps_after_ms: i64,
+    /// The Idempotency-Keys of the caps reports.
+    caps_reports: super::live_report::CapsReports,
 }
 
 /// One project the loop works on: its binding and its reviewer side when
@@ -129,6 +131,7 @@ impl LiveDriver {
             active: 0,
             report_after_ms: 0,
             caps_after_ms: 0,
+            caps_reports: super::live_report::CapsReports::new(),
         })
     }
 
@@ -366,8 +369,13 @@ impl Driver for LiveDriver {
             let projects: Vec<&str> = (self.slots.iter())
                 .map(|slot| slot.binding.project_id.as_str())
                 .collect();
-            let sent =
-                super::live_report::caps_pass(config, &self.runtime, &self.client, &projects);
+            let sent = super::live_report::caps_pass(
+                config,
+                &self.runtime,
+                &self.client,
+                &mut self.caps_reports,
+                &projects,
+            );
             let wait = if sent {
                 super::live_report::CAPS_EVERY_MS
             } else {
