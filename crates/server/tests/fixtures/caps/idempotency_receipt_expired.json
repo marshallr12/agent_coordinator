@@ -1,0 +1,9 @@
+{
+  "error": {
+    "code": "idempotency_receipt_expired",
+    "details": {},
+    "message": "The operation was already processed, but its replay window expired. Inspect its record before starting a new operation.",
+    "next_actions": [],
+    "retryable": false
+  }
+}

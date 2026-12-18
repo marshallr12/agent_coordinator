@@ -1145,6 +1145,65 @@ async fn a_caps_report_records_the_supervisor_build_per_host() {
     assert_eq!(read().await[0]["build"]["commit"], newer);
 }
 
+/// The error the server answers to a caps report whose Idempotency-Key was already
+/// stored more than 30 days ago. The supervisor's `caps_outcome` test reads
+/// the same file, so the two sides cannot drift apart unnoticed.
+const EXPIRED_KEY_BODY: &str = include_str!("fixtures/caps/idempotency_receipt_expired.json");
+
+/// The supervisor reports unchanged caps on every pass. A key it reused would
+/// replay inside the receipt window and so never refresh `reported_at`, and
+/// would be refused with 409 `idempotency_receipt_expired` after it: the
+/// failure oracle-1 hit. A new key stores the report again.
+#[tokio::test]
+async fn an_expired_caps_key_is_refused_and_a_new_key_refreshes_reported_at() {
+    let f = Fixture::new().await;
+    let p = f.project("telemetry-caps-expiry").await;
+    let path = format!("/api/v1/projects/{p}/telemetry/caps");
+    let body = json!({"host":"h1","impl_daily_usd":150.0,"rev_daily_usd":50.0});
+    let reported_at = || async {
+        let (status, read) = f
+            .get(
+                &f.other,
+                &format!("/api/v1/projects/{p}/telemetry/autonomy"),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{read}");
+        let caps = read["data"]["caps"].as_array().unwrap().clone();
+        assert_eq!(caps.len(), 1, "{read}");
+        assert_eq!(caps[0]["impl_daily_usd"], 150.0);
+        caps[0]["reported_at"].clone()
+    };
+
+    let (status, first) = f.keyed(&f.host, &path, "caps-old", body.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(reported_at().await, timestamp(DAY_1));
+
+    // Inside the window the same key replays and stores nothing new.
+    f.clock.0.store(DAY_1 + 29 * DAY_MS, Ordering::SeqCst);
+    let (status, replay) = f.keyed(&f.host, &path, "caps-old", body.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{replay}");
+    assert_eq!(replay["data"], first["data"]);
+    assert_eq!(reported_at().await, timestamp(DAY_1));
+
+    // Past it the same key with unchanged caps is refused, and nothing moves.
+    f.clock.0.store(DAY_1 + 31 * DAY_MS, Ordering::SeqCst);
+    let (status, refused) = f.keyed(&f.host, &path, "caps-old", body.clone()).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["error"]["code"], "idempotency_receipt_expired");
+    // `request_id` and `server_time` differ per request; the error does not.
+    assert_eq!(
+        json!({"error": refused["error"]}),
+        serde_json::from_str::<Value>(EXPIRED_KEY_BODY).unwrap(),
+        "update crates/server/tests/fixtures/caps/idempotency_receipt_expired.json to the new body"
+    );
+    assert_eq!(reported_at().await, timestamp(DAY_1));
+
+    // A new key with the same caps is stored and reported_at moves.
+    let (status, stored) = f.keyed(&f.host, &path, "caps-new", body.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{stored}");
+    assert_eq!(reported_at().await, timestamp(DAY_1 + 31 * DAY_MS));
+}
+
 async fn seed(state: &AppState, human: bool, name: &str) -> Caller {
     let caller = Caller {
         token: secret(),

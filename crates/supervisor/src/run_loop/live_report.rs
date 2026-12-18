@@ -257,6 +257,33 @@ mod tests {
         }
     }
 
+    /// The server's own 409 for a caps key stored more than 30 days ago (the
+    /// file the server's telemetry test checks against its real answer) is a
+    /// dead key: one resend under a new key, which the server then stores.
+    #[test]
+    fn the_servers_expired_key_answer_is_a_dead_key_resent_once() {
+        let body: Value = serde_json::from_str(include_str!(
+            "../../../server/tests/fixtures/caps/idempotency_receipt_expired.json"
+        ))
+        .unwrap();
+        assert!(matches!(caps_outcome(409, &body), Sent::DeadKey));
+
+        let caps = json!({"host": "h", "impl_daily_usd": 1.0, "rev_daily_usd": 2.0});
+        let mut reports = CapsReports::new();
+        let mut keys = Vec::new();
+        let mut send = |key: &str| {
+            keys.push(key.to_string());
+            if keys.len() == 1 {
+                caps_outcome(409, &body)
+            } else {
+                Sent::Stored
+            }
+        };
+        assert!(reports.report("p", &caps, &mut send));
+        assert_eq!(keys.len(), 2);
+        assert_ne!(keys[0], keys[1]);
+    }
+
     #[test]
     fn every_successful_report_gets_its_own_key_so_reported_at_refreshes() {
         let body = json!({"host": "h", "impl_daily_usd": 1.0, "rev_daily_usd": 2.0});
