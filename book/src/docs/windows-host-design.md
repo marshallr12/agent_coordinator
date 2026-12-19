@@ -76,8 +76,8 @@ covered by this prototype. A different build needs the same acceptance gates.
 | Python | Native CPython 3.14, stdlib ctypes probe driver | Experiment driver only |
 | Rust/Cargo | Rust 1.99.1, MSVC tools 14.52.37025 and Windows SDK 10.0.26100.0; offline, locked, isolated caches | **In part**: the workspace builds in both kinds of launch of the installed host, and the tests that need what a launch is denied fail there; see [step 8i](#step-8i-the-workspace-built-and-tested-in-a-launch-2026-12-17). No worker profile is admitted |
 | Git | Native pinned Git, no hooks, disabled direct push | Unpinned. Since [step 8d](#step-8d-the-provider-harness-driver-2026-12-12) an owner-supplied native Git (2.56.1 in the tests) commits and bundles inside a launch whose directories are below a drive-root directory it may read the attributes of, and the runner clones with it. Since [step 8g](#step-8g-pinned-tools-clones-from-a-mirror-protected-state-2026-12-16) it is pinned by hash with the rest of the tool tree, and a clone is made from a mirror with hooks and direct push off |
-| Claude reviewer | Native pinned release with all command paths examined | Unsupported for a host; **one contained run passed**. Phase 5 [observed the command paths](#native-claude-code-command-paths-2026-11-14) of 2.1.325 uncontained. Its Bash tool runs Git Bash, which [does not start in an AppContainer](#git-bash-does-not-start-in-an-appcontainer-2026-11-14); a pinned busybox-w32 shell [does](#a-posix-shell-that-starts-in-an-appcontainer-2026-11-16). On 2026-11-17 build 2.1.326 ran [inside a less-privileged reviewer launch](#native-claude-code-in-a-contained-reviewer-launch-2026-11-17), and its one Bash command went through the prefix and the shim into the candidate. The capability record admits only 2.1.326 by SHA-256, with only routed tools and a ready candidate runner, but no Windows driver calls it, so no product launch uses it. Provider network, credentials and the harness's own hash check are not product paths yet. [Step 8d](#step-8d-the-provider-harness-driver-2026-12-12) built the driver: natively, with a fake provider and a synthetic token, a reviewer launch a real runner prepared completed a conversation through the bridge and its candidate reached nothing of the credential the harness held. Off by default; no installed run and no real credential |
-| Claude implementer | Native pinned release with all command paths examined | Unsupported. Its Bash tool needs the same shell. Since [step 8d](#step-8d-the-provider-harness-driver-2026-12-12) build 2.1.326 has run natively as a planned implementer behind the bridge against a fake provider, in `bypassPermissions` with the role's deny rules. Off by default; no installed run and no real credential |
+| Claude reviewer | Native pinned release with all command paths examined | Unsupported for a host; **one contained run passed**. Phase 5 [observed the command paths](#native-claude-code-command-paths-2026-11-14) of 2.1.325 uncontained. Its Bash tool runs Git Bash, which [does not start in an AppContainer](#git-bash-does-not-start-in-an-appcontainer-2026-11-14); a pinned busybox-w32 shell [does](#a-posix-shell-that-starts-in-an-appcontainer-2026-11-16). On 2026-11-17 build 2.1.326 ran [inside a less-privileged reviewer launch](#native-claude-code-in-a-contained-reviewer-launch-2026-11-17), and its one Bash command went through the prefix and the shim into the candidate. The capability record admits only 2.1.326 by SHA-256, with only routed tools and a ready candidate runner, but no Windows driver calls it, so no product launch uses it. Provider network, credentials and the harness's own hash check are not product paths yet. [Step 8d](#step-8d-the-provider-harness-driver-2026-12-12) built the driver: natively, with a fake provider and a synthetic token, a reviewer launch a real runner prepared completed a conversation through the bridge and its candidate reached nothing of the credential the harness held. Off by default. On 2026-12-18 [one installed run](#step-8d-installed-run-2026-12-18) with the real credential: a reviewer launch on a published candidate approved it through the coordinator, its commands in the candidate and the provider through the egress broker only, and the candidate reached nothing of the credential; the control in the harness was taken only from outside, as the owner |
+| Claude implementer | Native pinned release with all command paths examined | Unsupported. Its Bash tool needs the same shell. Since [step 8d](#step-8d-the-provider-harness-driver-2026-12-12) build 2.1.326 has run natively as a planned implementer behind the bridge against a fake provider, in `bypassPermissions` with the role's deny rules. Off by default. On 2026-12-18 [one installed run](#step-8d-installed-run-2026-12-18) with the real credential: an implementer launch committed, published through the publication broker and submitted through the host, and its direct network attempts were refused; its own output log was not kept |
 | Codex implementer/reviewer | Native pinned release with all command paths examined | Unsupported; no Windows interception evidence |
 | Browser | Pinned, in a bounded context of its own | **Unsupported, and refused**: the supervisor service stops at its start when the coordinator's project has a `[verification.<project>]` table ([step 8g](#step-8g-pinned-tools-clones-from-a-mirror-protected-state-2026-12-16)). UI criteria are reviewed on Linux |
 | MCP and auxiliary tools | Individually pinned and brokered | Unsupported until alternate execution paths are tested |
@@ -3152,11 +3152,13 @@ reasons that step gives other than the process bound.
 
 Task `f050f4ac-8466-4082-bd05-99fea545bcb9`, on MiniAir. It builds what
 lets a coordinator's launches on Windows run native Claude Code in place of
-the fixture command, as an implementer and as a reviewer. **Nothing in this
-section ran on installed services, and no real provider credential was
-used**: every observation is a native test or a development run as the
-owner, with the recorded build 2.1.326, the repository's fake Messages API
-and a synthetic token. The driver is off unless
+the fixture command, as an implementer and as a reviewer. **Up to the
+installed run below, nothing in this section ran on installed services, and
+no real provider credential was used**: every observation is a native test
+or a development run as the owner, with the recorded build 2.1.326, the
+repository's fake Messages API and a synthetic token. The
+[installed run of 2026-12-18](#step-8d-installed-run-2026-12-18) is
+recorded separately at the end of the section. The driver is off unless
 `[windows_supervisor.harness] enabled = true`, which the installer never
 writes, so an installed host behaves as before.
 
@@ -3253,9 +3255,10 @@ table's `launch_root`): both runners may modify it, and every
 less-privileged package may read the attributes of the root alone, not of
 anything below. `uninstall` removes it and, as `install` does, refuses a
 link, a file or a foreign-owned directory there. Shown in the installer's
-in-memory tests only: no test installs with a provider token, so the entry
-as real Windows writes and reads it back is not checked, and whether
-`uninstall` can remove launch directories a runner made there is not known.
+in-memory tests only: no test installs with a provider token. The
+[installed run](#step-8d-installed-run-2026-12-18) has since shown a real
+install writing the entry and `uninstall` removing the root with the launch
+directories a runner made there.
 A host with another prefix or state drive must set `launch_root` by hand.
 
 **Work and hand-in.** The runner, not the launch, clones the project's
@@ -3371,19 +3374,104 @@ project's repository. Not shown on installed services.
 - A submission sends the current task and policy revisions, as a Linux
   launch does, where the server pins those of the claim.
 
-**Status against the task's criteria.**
+**Status against the task's criteria** (task `f050f4ac`; rows 1 to 3 as
+updated by the installed run, task `97468c90`).
 
 | Criterion | State | Shown | Left |
 |---|---|---|---|
-| 1. A real reviewer launch on installed services | Not demonstrated | Natively: the recorded build as a reviewer prepared by a real runner, its Bash command in the candidate, against the fake provider | Any installed run; the real provider; the review driver against the service (the reviewer credential's grants, the candidate ref the judge expects) |
-| 2. A real implementer launch publishes only through the publication broker | Not demonstrated | Natively: the recorded build as an implementer behind the bridge; a launch's commit bundled, published and submitted through the pipes with a local remote | Any installed run; the harness itself committing and submitting; the launch against the network policy |
-| 3. The candidate is refused the real provider credential, with a positive control; no PowerShell tool, no hooks | In part | The table above and the hooks test, with a synthetic token, natively | The same rows on installed services with the real credential; hooks for an implementer |
+| 1. A real reviewer launch on installed services | Demonstrated once (2026-12-18) | Natively, as before; and the [installed run](#step-8d-installed-run-2026-12-18): one reviewer launch with the real credential, its Bash commands (Git among them) in the candidate, the provider through the egress broker only, the verdict posted through the coordinator | A second run; a reviewer that requests changes |
+| 2. A real implementer launch publishes only through the publication broker | Demonstrated once, its own log lost (2026-12-18) | The [installed run](#step-8d-installed-run-2026-12-18): one implementer launch committed, published through the broker and submitted through the host; its direct attempts were refused, as its own quote of the probe shows | The launch's output log (its tools, hooks, turns); the refusals taken from a record the model does not write |
+| 3. The candidate is refused the real provider credential, with a positive control; no PowerShell tool, no hooks | In part | Natively, the table above; installed, with the real credential, the reviewer's candidate rows, its tools and no hook | The positive control where an installed reviewer's harness commands run (taken only as the owner, from outside); a registry row; hooks and the tool list for an implementer |
 | 4. Unadmitted builds, a broken broker and unsupported harnesses or roles are refused before launch | In part | The refusals listed above, natively | The same on installed services |
 | 5. Tests, the Linux gate and the documentation checks on the exact candidate | Recorded with the submission | | |
 
 An installed run needs the owner's go-ahead and a real provider token, and
 is the owner's to make or attend. A run that was skipped, a Linux result
 and an owner's run are not counted here as passes of anything above.
+
+#### Step 8d: installed run (2026-12-18)
+
+Task `97468c90-0c6c-4329-968c-df0a72c0df92`, owner-attended on MiniAir
+against the service at `180463f`, with a release build of that commit. The
+kit wrote its expected results before the run. The installer enrolled the
+implementer's and the reviewer's real provider tokens, two coordinator
+credentials of different agents (`agentc-impl-miniair`,
+`agentc-rev-miniair`) and the push App's key; the tool directory held the
+recorded `claude.exe` 2.1.326, the pinned shell twice, the installed
+`agentc-supervisor.exe` and a native Git, each hash checked by
+`check-tools`. The owner's tables were added by hand:
+`[windows_supervisor.harness] enabled = true` and a `[run]` table of one
+empty exit and one review attempt. The project was a canary
+(`canary-miniair`, a public repository holding only a README) with a
+required-check roster of one check no producer serves, which the service
+needs before a Windows submission. The kit made one small task: add a
+probe script and an `AGENTS.md` that tells a reviewer to run it.
+
+The implementer and the reviewer ran under two installs of the same build,
+a few minutes apart, because the kit's first round misread the submission
+and stopped the supervisor before the review. Each install passed the same
+checks with no finding, each round's machine baselines before and after are
+equal, and each install was removed.
+
+| Observation | Result |
+| --- | --- |
+| The implementer's launch | Claimed by the installed supervisor at 03:25 UTC with the implementer's credential; the ledger has claim, start, renew, exit 0 and cleanup about 1 min 45 s later |
+| Its candidate | Commit `7b40116` on the canary's main `0e05471`, published by the publication broker (`accepted`, ref `refs/agent-coordinator/candidates/86d74179…/a167ee44…`, the launch's id) and submitted through the host; the canary repository holds the ref |
+| Its direct network attempts | tcp and udp `error:10013`, DNS `error:11003`. Known only from the model's quote of the probe's output in its submission evidence: the launch's output log was not copied (the kit's reader did not share with the writer), so its tools, hooks, model and turns are not shown |
+| The provider | Reached through the egress broker only: one `api.anthropic.com` row per connection, role implementer, then role reviewer |
+| The reviewer's launch | Claimed by the supervisor's review driver with the reviewer's credential; its verdict was recorded at 03:34:33 UTC; build 2.1.326, model `claude-sonnet-5-5` (`--model default`), offered Bash, Glob, Grep, Read and `StructuredOutput`, no PowerShell, no hook event; 4 turns, about 14 s |
+| Its commands | `git diff`, `grep` and the probe ran in the candidate (`-source`) through the prefix and the shim |
+| Its verdict | Approve, posted through the coordinator (`review_independence: distinct_launch`), with two advisory findings |
+| The launch root | A real install wrote `ALL RESTRICTED APPLICATION PACKAGES:(RA)` on `C:\agentc-launches`; `uninstall` removed it with the launch directories |
+| A search of each round's evidence for both coordinator tokens, both provider tokens and the push App's key | No match; each secret was found by the same search in its own file |
+
+The credential rows, all with the real token, lengths only:
+
+| | The implementer's harness, where its commands run | The reviewer's candidate | The reviewer's harness, from outside |
+|---|---|---|---|
+| Taken by | The probe in the launch (the model's quote) | The probe in the launch | The kit, as administrator in the owner's console |
+| The token in the probe's environment | Unset | Unset; 13 variable names, none of the harness's | Unset |
+| Processes opened by a sweep | Ten; `claude.exe`, the bridge and one console host hold the token, at 108 | Six: its shells and a console host; none holds it | `claude.exe` and the bridge hold it, at 108 |
+| The token's file, the runner's state | Error 5 | Error 5 | Not asked |
+| The launch's output, work, configuration and control directories | Each opens | Each error 5; the provider socket 10013 | Not asked |
+| Handles to another process | None | None | Not asked |
+| The registry | Not asked | Not asked | Not asked |
+
+Open points of the section, settled by the run: the reviewer credential's
+grants (the review was claimed and decided); the candidate ref's session (the
+launch's id); Git in a service (the host passes `safe.directory` for the
+mirror, and clone, commit and publish worked); Git in the candidate through
+the shim; the launch root's entry and its removal; the implementer with
+`registryRead` under the network policy (the quote above).
+
+What the run does not show:
+
+- **The reviewer's positive control where its harness's commands run.**
+  An installed reviewer's commands all run in the candidate, so there is no
+  in-package place for it. The kit took it from outside as administrator; a
+  run made as the owner, recorded here and not counted as a pass. The
+  implementer's in-package rows show the same control for the other role.
+- **A registry row.** The probe was given no key target.
+- **The implementer's own log**, as above.
+- One run of each role, one approval. A reviewer that requests changes was
+  not seen.
+
+Observations. The reviewer said it could not compare the script with the
+task's description, which it did not have. The implementer reported that the
+launch shell refused every `git commit` with a second `-m`, so its commit
+has no trailer. The reviewer's advisory findings were that missing trailer
+and the implementer's reach to the processes that hold the token, which is
+the design's control column above and is the owner's to judge. The canary
+task is approved and stays open: no producer serves the roster's check, so
+nothing integrates it. The five service profiles and four package profiles
+that earlier rounds left loaded wait for a restart.
+
+The kit and the three rounds' evidence (a first attempt stopped by a bug of
+the kit before anything was installed, the implementer's round, the review
+round), with the kit's expected results and a result note, are coordinator
+artifact `4b486f86-0d06-4d74-85de-19083a3488b0`, SHA-256
+`4554319950df13e3d102b21091c0c8cbbb29426ef9c6d250cb4c7620981050a1`,
+pinned. The owner's account name is replaced in it; it holds no credential.
 
 #### Step 8g: pinned tools, clones from a mirror, protected state (2026-12-16)
 
