@@ -430,6 +430,14 @@ button.record-chip:focus-visible { outline: 3px solid var(--teal); outline-offse
 .current-integration-owner { font-weight: 750; }
 @media (max-width: 650px) { .report-facts { grid-template-columns: 1fr; } }
 .blockers-card { margin-bottom: 20px; }
+.blockers-card.has-blockers { border-color: var(--amber); background: var(--amber-soft); }
+.blockers-card.blockers-unavailable { border-color: var(--red); }
+.blockers-card:not(.expanded) .card-header { margin-bottom: 0; }
+.blockers-toggle { display: inline-flex; align-items: center; gap: 8px; margin: 0; padding: 0; border: 0; background: none; color: inherit; font: inherit; cursor: pointer; text-align: left; }
+.blockers-chevron::before { content: "▸"; display: inline-block; transition: transform .15s; }
+.blockers-card.expanded .blockers-chevron::before { transform: rotate(90deg); }
+.blockers-badge { display: inline-flex; align-items: center; min-height: 25px; padding: 4px 9px; border-radius: 999px; color: var(--pill-active-ink); background: var(--amber-soft); border: 1px solid var(--amber); font-size: 11px; font-weight: 800; white-space: nowrap; }
+.blockers-card.blockers-unavailable .blockers-badge { color: var(--pill-stop-ink); background: var(--red-soft); border-color: var(--red); }
 .blockers-card .state-panel { min-height: 76px; margin: 0 0 12px; padding: 16px; }
 .blockers-groups { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 14px; }
 .blockers-groups:empty { display: none; }

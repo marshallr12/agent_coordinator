@@ -179,6 +179,18 @@ async function main() {
 
     // ---- Every category: counts, items, messages -----------------------------------------------------
     await waitPage("document.querySelectorAll('#blockers-groups > .blocker-group').length === 6", 'six blocker groups');
+    // ---- Collapsed on landing, with a highlight and count while anything is waiting --------------------
+    const toggleState = () => evaluate(`(() => { const card = document.querySelector('#blockers-card'), toggle = document.querySelector('#blockers-toggle'), badge = document.querySelector('#blockers-badge'); return { expanded: toggle.getAttribute('aria-expanded'), bodyHidden: document.querySelector('#blockers-body').hidden, highlighted: card.classList.contains('has-blockers'), badge: badge.hidden ? '' : badge.textContent, controls: toggle.getAttribute('aria-controls'), bodyHeight: document.querySelector('#blockers-body').offsetHeight, cardHeight: card.offsetHeight }; })()`);
+    const landed = await toggleState();
+    assert(landed.expanded === 'false' && landed.bodyHidden && landed.bodyHeight === 0, `The card must be collapsed on first landing: ${JSON.stringify(landed)}`);
+    assert(landed.highlighted && landed.badge === '⚠ 19', `A collapsed card with blockers needs its highlight and count: ${JSON.stringify(landed)}`);
+    assert(landed.controls === 'blockers-body', 'The toggle must name the region it controls.');
+    await evaluate("document.querySelector('#blockers-toggle').click()");
+    const opened = await toggleState();
+    assert(opened.expanded === 'true' && !opened.bodyHidden && opened.bodyHeight > 0 && opened.highlighted, `The toggle must expand the card: ${JSON.stringify(opened)}`);
+    await evaluate("document.querySelector('#blockers-toggle').click()");
+    assert((await toggleState()).bodyHidden, 'The toggle must collapse the card again.');
+    await evaluate("document.querySelector('#blockers-toggle').click()");
     const first = await groups();
     assert(first.every((group) => group.labelledBy), 'Every group must be a section labelled by its heading.');
     assert(await evaluate("document.querySelector('#blockers-card').getAttribute('aria-labelledby') === 'blockers-heading' && document.querySelector('#blockers-heading').tagName === 'H2'"), 'The card needs an h2 heading its groups sit under.');
@@ -254,6 +266,7 @@ async function main() {
     // ---- A source that fails is named, never read as "nothing is waiting" -------------------------------
     failDigest = true; tasks = baseTasks().filter((task) => task.work_status === 'ready'); reports = [];
     await poll();
+    assert((await toggleState()).badge === '⚠ Unavailable', 'A failed source must still be flagged on the card.');
     assert((await state()).includes('The attention digest could not be loaded'), `A failed digest must be named, saw "${await state()}".`);
     assert(!(await state()).startsWith('Nothing is waiting'), 'A failed source must not read as nothing waiting.');
     failDigest = false;
@@ -264,6 +277,13 @@ async function main() {
     await poll();
     await waitPage("document.querySelectorAll('#blockers-groups > .blocker-group').length === 0 && !document.querySelector('#blockers-state').hidden", 'empty summary');
     assert((await state()).startsWith('Nothing is waiting'), `Unexpected empty message: ${await state()}`);
+    const quiet = await toggleState();
+    assert(!quiet.highlighted && quiet.badge === '', `With nothing waiting the card must have no highlight or icon: ${JSON.stringify(quiet)}`);
+    // Collapsed state survives polls and navigation, and returns on a reload of the page.
+    await evaluate("document.querySelector('#blockers-toggle').click()");
+    assert((await toggleState()).bodyHidden, 'The card must collapse with nothing waiting too.');
+    await send('Page.reload');
+    await waitPage("document.querySelector('#blockers-card') && !document.querySelector('#blockers-card').hidden && document.querySelector('#blockers-toggle').getAttribute('aria-expanded') === 'false'", 'collapsed card after refresh');
     assert(await evaluate("document.querySelector('#blockers-state').getAttribute('role') === 'status'"), 'The empty message must be announced as a status.');
 
     // ---- Completed view hides the card; the queue shows it again ---------------------------------------

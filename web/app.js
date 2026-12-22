@@ -21,7 +21,7 @@
 
   state.taskViews = { scope: '', items: [], activeId: '', available: true, persisted: true };
 
-  state.blockers = { projectId: '', seq: 0, inflight: false, loaded: false, digest: null, digestError: '', reports: null, reportsMore: false, reportsError: '' };
+  state.blockers = { expanded: false, projectId: '', seq: 0, inflight: false, loaded: false, digest: null, digestError: '', reports: null, reportsMore: false, reportsError: '' };
 
   const PENDING_MUTATION_KEY = 'agent-coordinator.pending-mutation';
   const ATTACHMENT_DB_NAME = 'agent-coordinator-attachment-journal';
@@ -985,7 +985,23 @@
     else if (!blockers.loaded && !groups.length) setState($('blockers-state'), 'Loading blockers…', true);
     else if (!groups.length) setState($('blockers-state'), 'Nothing is waiting. No task is blocked, awaiting a decision, review or recovery, and no integrator report needs a person.');
     else show($('blockers-state'), false);
+    // The collapsed card still says whether anything is waiting: a highlight and a count when blockers exist, nothing when none do.
+    const waiting = groups.reduce((sum, group) => sum + group.total, 0), more = groups.some((group) => group.more), unavailable = !waiting && failures.length > 0;
+    const badge = $('blockers-badge'), toggle = $('blockers-toggle');
+    card.classList.toggle('has-blockers', waiting > 0); card.classList.toggle('blockers-unavailable', unavailable);
+    setText(badge, waiting ? `⚠ ${waiting}${more ? '+' : ''}` : unavailable ? '⚠ Unavailable' : '');
+    show(badge, waiting > 0 || unavailable);
+    const hint = waiting ? `${waiting}${more ? '+' : ''} waiting` : unavailable ? 'Blockers could not be loaded' : '';
+    if (hint) setAttr(toggle, 'title', hint); else if (toggle.hasAttribute('title')) toggle.removeAttribute('title');
+    setAttr(toggle, 'aria-label', waiting ? `Blockers, ${waiting}${more ? ' or more' : ''} waiting` : unavailable ? 'Blockers, could not be loaded' : 'Blockers');
+    syncBlockersExpanded();
   }
+  // Shows or hides the card body; the card opens collapsed on every page load and stays as the person left it until then.
+  function syncBlockersExpanded() {
+    const expanded = state.blockers.expanded;
+    setAttr($('blockers-toggle'), 'aria-expanded', String(expanded)); $('blockers-card').classList.toggle('expanded', expanded); show($('blockers-body'), expanded);
+  }
+  $('blockers-toggle').addEventListener('click', () => { state.blockers.expanded = !state.blockers.expanded; syncBlockersExpanded(); });
   // Fetches the one digest and one open-reports page the summary needs; a failed source is named, not hidden.
   async function loadBlockers(projectId) {
     const blockers = state.blockers;

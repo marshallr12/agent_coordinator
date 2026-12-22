@@ -191,9 +191,11 @@
               <div id="task-filter-bar" class="filter-bar" hidden><span id="task-filter-count" role="status" aria-live="polite"></span><button id="clear-task-filters" class="button subtle" type="button">Clear filters</button></div>
               <div id="upcoming-openings" class="upcoming-openings" hidden><span id="upcoming-openings-text" role="status"></span><button id="show-upcoming-openings" class="button subtle" type="button">Show them, soonest first</button></div>
               <section id="blockers-card" class="card blockers-card" aria-labelledby="blockers-heading" hidden>
-                <div class="card-header"><div><h2 id="blockers-heading">Blockers</h2><p class="muted">What is waiting on a person or a prerequisite, with a link to where it is cleared.</p></div></div>
+                <div class="card-header"><div><h2 id="blockers-heading"><button id="blockers-toggle" class="blockers-toggle" type="button" aria-expanded="false" aria-controls="blockers-body"><span class="blockers-chevron" aria-hidden="true"></span><span>Blockers</span><span id="blockers-badge" class="blockers-badge" hidden></span></button></h2><p class="muted">What is waiting on a person or a prerequisite, with a link to where it is cleared.</p></div></div>
+                <div id="blockers-body" class="blockers-body" hidden>
                 <div id="blockers-state" class="state-panel" role="status" hidden></div>
                 <div id="blockers-groups" class="blockers-groups"></div>
+                </div>
               </section>
               <div id="tasks-state" class="state-panel" role="status"><span class="spinner" aria-hidden="true"></span><span>Select a project to load tasks.</span></div>
               <div id="tasks-list" class="tasks-list" hidden></div>
