@@ -270,7 +270,7 @@ fn a_release_checkpoints_the_summary_then_releases() {
     assert_eq!(release, json!({"summary": "fixture exited 0"}));
     // The launch's own session is closed once its attempt is released.
     assert_eq!(calls[2].0, launch.session_id.to_string());
-    assert_eq!(calls[2].1, ["session", "close"]);
+    assert_eq!(calls[2].1, ["session", "close", "--yes"]);
     drop(calls);
     assert_eq!(events(&work), ["checkpoint", "release", "session_close"]);
     let closed = &work.ledger.events()[2];

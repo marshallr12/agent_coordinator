@@ -131,6 +131,19 @@ reservation, an unreconciled job or an open subagent session is never closed thi
 way. Each closure records an `agent_session_closed` event (no project) whose data
 names `reason: "idle"`, the session's last activity and the idle period.
 
+An explicit `POST /api/v1/sessions/{id}/close` (body `{}` or `{"force": true}`) closes
+only the authenticated session itself, and refuses with `409` while the session still
+holds work: `session_close_blocked` names its active attempts (even one whose lease
+lapsed), held reservations, and live or uncertain jobs (a live reporter, or an
+unreconciled job that is not `succeeded`, `failed` or `not_started`) in
+`error.details.blockers`, each as `{ids, truncated}`. `force` never overrides it. A session named as the
+designated reviewer of a queued or claimed agent or either review is refused with
+`409 session_designated_reviewer` (`error.details.designated_reviews`) unless the body
+sends `force: true`; closing it then leaves each such review needing a human. A refusal closes
+nothing and records no receipt. A successful close records `agent_session_closed` with
+`reason: "explicit"` and the `force` flag; repeating a close of an already closed session
+under its saved key replays the receipt.
+
 A closed session, however it was closed, can never be reopened. `GET
 /api/v1/sessions/{id}` still answers it with `closed_at` set; registering its ID
 again returns `409 session_closed`; every other request that authenticates with

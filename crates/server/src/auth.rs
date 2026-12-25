@@ -1049,12 +1049,21 @@ async fn get_session(
         session_json(&mut *state.pool.acquire().await?, &row).await?,
     ))
 }
+/// The body of an explicit session close. `force` closes a session that is the
+/// designated reviewer of a queued or claimed review, which then needs a
+/// human; it never overrides the refusal for held work.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct CloseInput {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    force: bool,
+}
 async fn close_session(
     State(state): State<AppState>,
     auth: Auth,
     Path(id): Path<String>,
     headers: HeaderMap,
-    Json(input): Json<Empty>,
+    Json(input): Json<CloseInput>,
 ) -> Result<Json<Value>, AppError> {
     agent(&auth.actor)?;
     if auth.actor.session_id.as_deref() != Some(&id) {
@@ -1073,6 +1082,18 @@ async fn close_session(
     if let Some(replay) = &mutation.replay {
         return Ok(response(replay.clone()));
     }
+    let open: bool = sqlx::query_scalar(
+        "SELECT closed_at IS NULL FROM agent_sessions WHERE id=? AND credential_id=?",
+    )
+    .bind(&id)
+    .bind(&mutation.actor.credential_id)
+    .fetch_optional(&mut *mutation.tx)
+    .await?
+    .unwrap_or(false);
+    if open {
+        crate::session_close::ensure_closable(&mut mutation.tx, &id, mutation.now, input.force)
+            .await?;
+    }
     sqlx::query(
         "UPDATE agent_sessions SET closed_at=COALESCE(closed_at,?) WHERE id=? AND credential_id=?",
     )
@@ -1083,8 +1104,9 @@ async fn close_session(
     .await?;
     Ok(response(
         mutation
-            .finish(
+            .finish_with_event_data(
                 json!({"id":id,"session_id":id,"closed":true}),
+                &json!({"reason":"explicit","force":input.force}),
                 None,
                 "agent_session_closed",
                 &id,

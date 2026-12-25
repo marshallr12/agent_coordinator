@@ -116,7 +116,7 @@ fn build_catalog() -> Vec<Operation> {
         ),
         write::<Empty>(
             "coordinator_session_close",
-            "Close this harness session. Save evidence and release work first; physical holds are not automatically cleared. Retry the saved key to resolve an uncertain closure.",
+            "Close this harness session. Save evidence and release work first: the service refuses while the session holds an active attempt, a live or uncertain job or a held reservation. Retry the saved key to resolve an uncertain closure.",
             "POST",
             "/api/v1/sessions/{session}/close",
         ),
