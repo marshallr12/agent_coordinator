@@ -744,10 +744,12 @@ mod tests {
     #[tokio::test]
     async fn the_journal_line_names_the_class_and_nothing_else() {
         use tokio::io::AsyncReadExt;
-        use tokio::net::TcpListener;
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        drop(listener);
+        use tokio::net::{TcpListener, TcpSocket};
+        // Bound without listening: the port refuses connections and cannot be
+        // given to anyone else, as a freed port could.
+        let held = TcpSocket::new_v4().unwrap();
+        held.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let address = held.local_addr().unwrap();
         let refused =
             CoordinatorClient::new(&format!("http://{address}"), "tok-secret", true).unwrap();
         let error = refused.get("/api/v1/info", None).await.unwrap_err();
@@ -756,6 +758,7 @@ mod tests {
             line,
             "coordinator request failed: service request failed (connect)"
         );
+        drop(held);
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
