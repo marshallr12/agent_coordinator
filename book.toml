@@ -11,6 +11,7 @@ create-missing = false
 [output.html]
 git-repository-url = "https://github.com/marshallr12/agent_coordinator"
 edit-url-template = "https://github.com/marshallr12/agent_coordinator/edit/main/{path}"
+additional-js = ["book/external-links.js"]
 
 [output.html.search]
 enable = true
