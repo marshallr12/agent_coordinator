@@ -47,6 +47,24 @@ pub struct CheckRun {
     /// RFC 3339 time the job completed; `None` while it is going.
     #[serde(default)]
     pub completed_at: Option<String>,
+    /// The id of the runner the job was given, 0 when it was given none;
+    /// `None` when the source does not say.
+    #[serde(default)]
+    pub runner_id: Option<i64>,
+    /// How many steps the job has; `None` when the source does not say.
+    #[serde(default)]
+    pub steps: Option<usize>,
+}
+
+impl CheckRun {
+    /// True for a job CI never started (a billing or spending limit, no
+    /// runner): GitHub completes it as `failure` with no runner and no
+    /// steps. It says nothing about the commit, so it is no result.
+    pub fn never_started(&self) -> bool {
+        self.conclusion.as_deref() == Some("failure")
+            && self.runner_id == Some(0)
+            && self.steps == Some(0)
+    }
 }
 
 /// Source of check runs and branch rules for one forge.
@@ -59,6 +77,14 @@ pub trait ChecksSource {
         sha: &str,
         wanted: &[RosterCheck],
     ) -> impl Future<Output = Result<Vec<CheckRun>>> + Send;
+
+    /// What the forge's annotations on `run`'s job say (GitHub explains
+    /// there why it did not start one); `None` when it has none.
+    fn annotation(
+        &self,
+        repo: Option<&RepoId>,
+        run: &CheckRun,
+    ) -> impl Future<Output = Result<Option<String>>> + Send;
 
     /// Rule types active on `branch` (e.g. `non_fast_forward`).
     fn branch_rules(
@@ -106,6 +132,18 @@ impl ChecksSource for GithubChecks<'_> {
             out.extend(self.run_jobs(repo, &run, sha).await?);
         }
         Ok(out)
+    }
+
+    /// `GET …/check-runs/{id}/annotations` (an Actions job's id is its
+    /// check run's); the App needs the `checks: read` permission for it.
+    async fn annotation(&self, repo: Option<&RepoId>, run: &CheckRun) -> Result<Option<String>> {
+        let repo = repo.context("GitHub annotations need a github.com repository URL")?;
+        let job_id = run.job_id.context("the check run has no job id")?;
+        let path = format!(
+            "/repos/{}/{}/check-runs/{job_id}/annotations",
+            repo.owner, repo.name
+        );
+        Ok(failure_annotations(&self.app.get(&path).await?))
     }
 
     async fn branch_rules(&self, repo: Option<&RepoId>, branch: &str) -> Result<Vec<String>> {
@@ -199,8 +237,28 @@ fn job_run(job: &Value, run_id: i64, workflow_path: &str, sha: &str) -> Option<C
         completed_at: completed
             .then(|| job["completed_at"].as_str().map(str::to_owned))
             .flatten(),
+        // A `null` runner id means no runner, like GitHub's 0.
+        runner_id: job.get("runner_id").map(|id| id.as_i64().unwrap_or(0)),
+        steps: job["steps"].as_array().map(Vec::len),
     })
 }
+
+/// The messages of a check run's `failure` annotations, joined and cut to
+/// [`MAX_ANNOTATION_CHARS`]; `None` when there is none.
+fn failure_annotations(reply: &Value) -> Option<String> {
+    let messages: Vec<&str> = reply
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|a| a["annotation_level"] == "failure")
+        .filter_map(|a| a["message"].as_str())
+        .collect();
+    let joined = messages.join("; ");
+    (!joined.is_empty()).then(|| joined.chars().take(MAX_ANNOTATION_CHARS).collect())
+}
+
+/// Characters kept of a job's annotations.
+const MAX_ANNOTATION_CHARS: usize = 500;
 
 /// Workflow runs or jobs requested per GitHub page.
 const PER_PAGE: usize = 100;
@@ -211,7 +269,11 @@ const MAX_PAGES: usize = 100;
 /// call so a soak script can change outcomes while the integrator runs:
 /// `{"rules": {"main": ["non_fast_forward"]}, "runs": {"<sha>": [CheckRun]},
 ///   "scripts": {"<sha>": {"<check name>": ["failure", "success"]}},
-///   "reruns": {"<run id>": 1}, "default_conclusion": "success"}`.
+///   "reruns": {"<run id>": 1}, "annotations": {"<job id>": "why"},
+///   "default_conclusion": "success"}`.
+/// The script entry `not_started` is a job CI never started (`failure` with
+/// no runner and no steps); `annotation_error` makes reading an annotation
+/// fail.
 /// Explicit `runs` win. Otherwise every scripted check, and with a default
 /// conclusion every other wanted check, is a job of one synthetic run per
 /// SHA (its id derives from the SHA) that models `rerun-failed-jobs`: each
@@ -247,6 +309,10 @@ pub struct FakeFile {
     pub started: BTreeMap<String, i64>,
     /// When set, every rerun request fails with this message.
     pub rerun_error: Option<String>,
+    /// The annotation text per job id.
+    pub annotations: BTreeMap<i64, String>,
+    /// When set, every annotation read fails with this message.
+    pub annotation_error: Option<String>,
     pub default_conclusion: Option<String>,
 }
 
@@ -295,6 +361,14 @@ impl ChecksSource for FakeChecks {
             runs.extend(job.into_iter().flat_map(|job| job.runs(check, sha, base)));
         }
         Ok(runs)
+    }
+
+    async fn annotation(&self, _repo: Option<&RepoId>, run: &CheckRun) -> Result<Option<String>> {
+        let file = self.load()?;
+        if let Some(error) = &file.annotation_error {
+            bail!("annotation unreadable: {error}");
+        }
+        Ok(run.job_id.and_then(|id| file.annotations.get(&id).cloned()))
     }
 
     async fn branch_rules(&self, _repo: Option<&RepoId>, branch: &str) -> Result<Vec<String>> {
@@ -484,6 +558,11 @@ fn synthetic_run(
     base: i64,
 ) -> CheckRun {
     let started = base + (run_attempt - 1) * ATTEMPT_GAP;
+    let unstarted = conclusion.as_deref() == Some(NOT_STARTED);
+    let conclusion = match unstarted {
+        true => Some("failure".to_owned()),
+        false => conclusion,
+    };
     let completed = conclusion
         .as_ref()
         .map(|_| rfc3339(started + ATTEMPT_SECONDS));
@@ -498,8 +577,13 @@ fn synthetic_run(
         job_id: Some(synthetic_run_id(sha)),
         started_at: Some(rfc3339(started)),
         completed_at: completed,
+        runner_id: unstarted.then_some(0),
+        steps: unstarted.then_some(0),
     }
 }
+
+/// The fake script entry for a job CI never started.
+const NOT_STARTED: &str = "not_started";
 
 #[cfg(test)]
 mod tests {
@@ -598,6 +682,47 @@ mod tests {
                 .is_empty()
         );
         assert!(fake.branch_rules(None, "main").await.unwrap().is_empty());
+    }
+
+    /// A completed, failed job as the jobs API returns it.
+    fn failed_job(runner_id: i64, runner_name: &str, steps: Value) -> CheckRun {
+        let job = json!({"id": 9, "name": "Linux tests", "status": "completed",
+            "conclusion": "failure", "run_attempt": 1, "runner_id": runner_id,
+            "runner_name": runner_name, "steps": steps});
+        job_run(&job, 7, ".github/workflows/ci.yml", "ab").unwrap()
+    }
+
+    #[test]
+    fn a_failed_job_without_a_runner_and_steps_never_started() {
+        // As GitHub returned a job it refused to start for billing.
+        let refused = failed_job(0, "", json!([]));
+        assert!(refused.never_started(), "{refused:?}");
+        let step = json!([{"name": "Run tests", "conclusion": "failure", "number": 1}]);
+        let ran = failed_job(21, "GitHub Actions 21", step.clone());
+        assert!(!ran.never_started(), "{ran:?}");
+        assert!(!failed_job(21, "GitHub Actions 21", json!([])).never_started());
+        assert!(!failed_job(0, "", step).never_started());
+    }
+
+    #[test]
+    fn a_job_that_does_not_say_who_ran_it_counts_as_run() {
+        let text = json!({"check_name": "Linux tests", "run_id": 7, "run_attempt": 1,
+            "app_id": ACTIONS_APP_ID, "head_sha": "ab",
+            "workflow_path": ".github/workflows/ci.yml", "conclusion": "failure"});
+        let run: CheckRun = serde_json::from_value(text).unwrap();
+        assert_eq!((run.runner_id, run.steps), (None, None));
+        assert!(!run.never_started());
+    }
+
+    #[test]
+    fn only_failure_annotations_explain_a_job() {
+        let reply = json!([
+            {"annotation_level": "warning", "message": "Node is deprecated"},
+            {"annotation_level": "failure", "message": "The job was not started"},
+        ]);
+        let text = failure_annotations(&reply);
+        assert_eq!(text.as_deref(), Some("The job was not started"));
+        assert_eq!(failure_annotations(&json!([])), None);
     }
 
     #[test]

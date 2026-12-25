@@ -6158,6 +6158,36 @@ async fn a_later_rerun_resolves_its_rerun_refused_report() {
     assert_eq!(open.len(), 2, "{queue}");
 }
 
+// A job CI never started gets no receipt, so a receipt for a newer attempt
+// of its run means the check ran: only that check's receipt closes the
+// `ci_not_started` report, and until then the task says what to look at.
+#[tokio::test]
+async fn a_started_job_resolves_its_ci_not_started_report() {
+    let f = Fixture::new().await;
+    let (p, t, integration, i) = integrator_task(&f, "integrator-not-started").await;
+    let result = pinned_result(&f, &i, &p, &integration["submission_id"], T0).await;
+    let not_started = |check: &str| {
+        json!({"verdict":"ci_not_started","run_id":900,"run_attempt":1,"check_name":check,
+            "annotation":"spending limit","blocks_subject":true})
+    };
+    let other = not_started("Another check");
+    let (_, other) = report(&f, &i, &p, "flaky", "k-other", Some(&result), other).await;
+    let named = not_started(CHECK);
+    let (status, v) = report(&f, &i, &p, "flaky", "k-named", Some(&result), named).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["data"]["requires_human"], true, "{v}");
+    let workflow = shown_workflow(&f, &p, &t).await;
+    let action = workflow["integration_blocked"]["action"].as_str().unwrap();
+    assert!(
+        action.contains(&format!("CI did not start check {CHECK} (spending limit)")),
+        "{action}"
+    );
+    receipt_attempt(&f, &i, &p, &result, (2, BLOB, "success")).await;
+    let note = resolution_note(&f, &v["data"]["id"]).await.unwrap();
+    assert!(note.contains("later rerun"), "{note}");
+    assert_eq!(resolution_note(&f, &other["data"]["id"]).await, None);
+}
+
 // The same report also closes when its result is integrated, without any
 // rerun.
 #[tokio::test]

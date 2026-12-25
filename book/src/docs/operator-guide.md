@@ -253,6 +253,47 @@ leaves no result, the report's verdict is `target_unverified`.
 The `fix_target` report's `target_result` and the `check_failed` evidence name the
 tip's run, attempt and completion time that the decision relied on.
 
+### CI did not start the job
+
+GitHub can refuse to start Actions jobs, for example when a payment failed or the
+spending limit is reached, or when it can give a job no runner. It then shows the
+job as completed with conclusion `failure`, with no runner and no steps, and says
+why only in the job's annotation. Such a job says nothing about the commit, so the
+integrator does not count it as a failure of the check, on the result or on the
+target tip: it never asks an author to revise or raises `target_failing` because
+of it, and posts no receipt for it. A job that did start and failed counts as
+before.
+
+The task is skipped while its latest job is one of these. The integrator's log
+line and block reason read `ci_not_started: CI did not start <check> on R <commit>
+(run N attempt M): <annotation>` (or `on target <commit>`), and it raises a
+`flaky` report with verdict `ci_not_started`, which requires a human and carries
+the annotation. The annotation is left out when it cannot be read (the GitHub App
+needs `checks: read`). When you see it, check:
+
+- **Billing:** a failed payment on the account or organization that owns the
+  repository.
+- **Spending limit:** the Actions budget, and the included minutes of a private
+  repository.
+- **Runner availability:** that a runner matching the job's `runs-on` labels is
+  online and allowed for the repository, and GitHub's status page. A job that is
+  still queued for a runner is simply pending and raises nothing.
+
+You do not need to rerun anything. The integrator asks for the job again itself:
+at once the first time, then after `unstarted_rerun_wait_seconds` (default 300),
+doubling up to two hours, for as long as the job does not start. These reruns do
+not count toward the two reruns a check gets for a failure or a missing result.
+Once CI runs jobs again the task proceeds at its next request, so allow up to two
+hours. The report resolves itself when a later attempt on the result is recorded
+or the submission is integrated or superseded; a report about a job on the target
+tip resolves only with the submission.
+
+GitHub limits how many times, and for how long after it started, one workflow run
+can be rerun. After a very long outage it refuses, which the block reason shows
+(`rerun refused: …`; for a result a `rerun_refused` report is raised too). Such a
+run needs a new one: the next move of the target tip gives the task a new result,
+or a person reopens it.
+
 ### A candidate that does not descend from its recorded base
 
 `agent-coordinator submissions code` refuses a candidate whose commit does not

@@ -3,7 +3,8 @@
 //! what a check's attempts on R decide, and whom a reproduced failure is
 //! attributed to given the same check on the target tip X, whose pass only
 //! counts when it started after R's first failure (an older pass may predate
-//! a change outside the commit). The loop that
+//! a change outside the commit). A job CI never started is no result,
+//! however GitHub concludes it. The loop that
 //! acts on these verdicts is in `attribution.rs`.
 use crate::checks::{ACTIONS_APP_ID, CheckRun, RosterCheck};
 use chrono::{DateTime, Utc};
@@ -33,8 +34,11 @@ pub(crate) fn outcome(conclusion: &str) -> Outcome {
     }
 }
 
-/// The outcome of a run (`NoResult` for one still running).
+/// The outcome of a run (`NoResult` for one still running or never started).
 pub(crate) fn run_outcome(run: &CheckRun) -> Outcome {
+    if run.never_started() {
+        return Outcome::NoResult;
+    }
     run.conclusion.as_deref().map_or(Outcome::NoResult, outcome)
 }
 
@@ -51,6 +55,16 @@ impl CheckAttempts {
         self.attempts
             .last()
             .expect("a check has at least one attempt")
+    }
+
+    /// The verdict on this check, given the reruns requested for its
+    /// deciding run. While the latest attempt never started, no number of
+    /// reruns gives up on it.
+    pub(crate) fn verdict(&self, reruns: u32) -> Verdict {
+        if self.deciding().never_started() {
+            return Verdict::Unstarted;
+        }
+        verdict(&self.outcomes(), reruns)
     }
 
     /// Each attempt's outcome, oldest first.
@@ -93,6 +107,8 @@ pub(crate) enum Verdict {
     Reproduced,
     /// Reruns are used up and the latest attempt still decides nothing.
     Undecided,
+    /// CI never started the latest attempt's job; ask again later.
+    Unstarted,
 }
 
 /// The verdict over one check's attempt outcomes on R, oldest first, given
@@ -122,9 +138,15 @@ pub(crate) enum OnTarget {
     /// before R's first failure (or at an unknown time): data outside the
     /// commit may have changed since, so the pass proves nothing yet.
     /// `latest` is the newest attempt, which is no longer running.
-    Stale { passed: CheckRun, latest: CheckRun },
+    Stale {
+        passed: CheckRun,
+        latest: Box<CheckRun>,
+    },
     /// Its latest attempt with a pass or fail result failed.
     Failed(CheckRun),
+    /// CI never started the latest attempt's job, and no earlier result
+    /// started after R's first failure.
+    Unstarted(CheckRun),
     /// No attempt has a result yet, but one is still running.
     Running,
     /// No attempt exists, or none ended with a result.
@@ -144,6 +166,8 @@ pub(crate) enum Blame {
     Wait,
     /// X has no result for the check.
     Unverified,
+    /// CI never started X's latest job; ask again later.
+    Unstarted,
 }
 
 /// Attributes a reproduced failure from the same check on X.
@@ -154,6 +178,7 @@ pub(crate) fn blame(on_target: &OnTarget) -> Blame {
         OnTarget::Failed(_) => Blame::Target,
         OnTarget::Running => Blame::Wait,
         OnTarget::Unknown => Blame::Unverified,
+        OnTarget::Unstarted(_) => Blame::Unstarted,
     }
 }
 
@@ -213,7 +238,9 @@ pub(crate) fn attempts_by_check(
 /// `check` on `sha`: its latest attempt with a pass or fail result, else
 /// whether one is still running. A pass counts only when it started after
 /// `failed_since`, the start of R's first failure of the check; an older
-/// pass is `Stale`, or `Running` while a newer attempt is going.
+/// pass is `Stale`, or `Running` while a newer attempt is going. A latest
+/// attempt CI never started is `Unstarted` unless an earlier result is that
+/// fresh.
 pub(crate) fn on_target(
     runs: &[CheckRun],
     check: &RosterCheck,
@@ -226,6 +253,11 @@ pub(crate) fn on_target(
         .rev()
         .find(|run| run.conclusion.is_some() && run_outcome(run) != Outcome::NoResult);
     let fresh = |run: &CheckRun| started_after(run, failed_since);
+    if let Some(latest) = mine.last().filter(|run| run.never_started())
+        && !decided.is_some_and(fresh)
+    {
+        return OnTarget::Unstarted(latest.clone());
+    }
     match decided {
         Some(run) if run_outcome(run) == Outcome::Pass && fresh(run) => {
             OnTarget::Passed(run.clone())
@@ -233,7 +265,7 @@ pub(crate) fn on_target(
         Some(run) if run_outcome(run) == Outcome::Pass => match mine.last() {
             Some(latest) if latest.conclusion.is_some() => OnTarget::Stale {
                 passed: run.clone(),
-                latest: latest.clone(),
+                latest: Box::new(latest.clone()),
             },
             _ => OnTarget::Running,
         },
@@ -281,7 +313,62 @@ mod tests {
             job_id: None,
             started_at: None,
             completed_at: None,
+            runner_id: None,
+            steps: None,
         }
+    }
+
+    /// Attempt `attempt` of run 1 of check "a" that CI never started.
+    fn unstarted(attempt: i64) -> CheckRun {
+        CheckRun {
+            runner_id: Some(0),
+            steps: Some(0),
+            ..run("a", CI, 1, attempt, Some("failure"))
+        }
+    }
+
+    /// The attempts of check "a".
+    fn check_of(attempts: Vec<CheckRun>) -> CheckAttempts {
+        CheckAttempts {
+            check: wanted("a"),
+            attempts,
+        }
+    }
+
+    #[test]
+    fn a_job_that_never_started_is_not_a_failure() {
+        let failed = run("a", CI, 1, 1, Some("failure"));
+        let attempts = check_of(vec![unstarted(1), unstarted(2)]);
+        assert_eq!(attempts.outcomes(), [NoResult, NoResult]);
+        assert_eq!(attempts.failures().count(), 0);
+        assert_eq!(attempts.verdict(MAX_RERUNS), Verdict::Unstarted);
+        let mixed = check_of(vec![failed.clone(), unstarted(2)]);
+        assert_eq!(mixed.failures().count(), 1);
+        assert_eq!(mixed.verdict(1), Verdict::Unstarted);
+        let real = run("a", CI, 1, 3, Some("failure"));
+        let after = check_of(vec![unstarted(1), unstarted(2), real]);
+        assert_eq!(after.verdict(0), Verdict::Rerun, "one real failure");
+        let twice = check_of(vec![failed, run("a", CI, 1, 2, Some("failure"))]);
+        assert_eq!(twice.verdict(1), Verdict::Reproduced, "a job that ran");
+    }
+
+    #[test]
+    fn a_job_the_target_never_started_is_neither_a_failure_nor_a_pass() {
+        let check = wanted("a");
+        let since = at("2026-10-14T08:00:00Z");
+        let target = on_target(&[unstarted(1)], &check, "r", since);
+        assert_eq!(target, OnTarget::Unstarted(unstarted(1)));
+        assert_eq!(blame(&target), Blame::Unstarted);
+        for conclusion in ["success", "failure"] {
+            let old = run("a", CI, 1, 1, Some(conclusion));
+            let old = started(old, "2026-10-14T07:00:00Z");
+            let target = on_target(&[old, unstarted(2)], &check, "r", since);
+            assert_eq!(target, OnTarget::Unstarted(unstarted(2)), "{conclusion}");
+        }
+        let failed = run("a", CI, 1, 1, Some("failure"));
+        let failed = started(failed, "2026-10-14T09:00:00Z");
+        let target = on_target(&[failed.clone(), unstarted(2)], &check, "r", since);
+        assert_eq!(target, OnTarget::Failed(failed), "it ran and failed");
     }
 
     /// A roster check named `name` in `ci.yml`.
@@ -333,7 +420,7 @@ mod tests {
         assert_eq!(blame(&OnTarget::Running), Blame::Wait);
         let stale = OnTarget::Stale {
             passed: run("a", CI, 1, 1, Some("success")),
-            latest: run("a", CI, 1, 1, Some("success")),
+            latest: Box::new(run("a", CI, 1, 1, Some("success"))),
         };
         assert_eq!(blame(&stale), Blame::Refresh);
         assert_eq!(blame(&OnTarget::Unknown), Blame::Unverified);
@@ -402,7 +489,7 @@ mod tests {
         let target = on_target(std::slice::from_ref(&old), &check, "r", since);
         let stale = OnTarget::Stale {
             passed: old.clone(),
-            latest: old.clone(),
+            latest: Box::new(old.clone()),
         };
         assert_eq!(target, stale, "a pass before the failure is stale");
         let fresh = started(run("a", CI, 1, 2, Some("success")), "2026-10-14T09:00:00Z");

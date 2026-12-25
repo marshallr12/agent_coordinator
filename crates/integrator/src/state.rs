@@ -49,9 +49,21 @@ pub struct PushRefusal {
 /// itself when that is longer). The single formula behind both the wait the
 /// integrator enforces and the retry time it tells the service.
 pub fn refusal_wait_seconds(attempts: u32, base_seconds: u64) -> u64 {
+    doubling_wait(attempts, base_seconds, MAX_REFUSAL_WAIT_SECONDS)
+}
+
+/// The longest wait between rerun requests for a job CI never started,
+/// unless the configured base wait is longer. GitHub limits how often one
+/// run can be rerun, so a long outage must not use that up in hours.
+const MAX_UNSTARTED_WAIT_SECONDS: u64 = 7200;
+
+/// `base_seconds` doubled for every attempt after the first, up to `cap` (or
+/// the base itself when that is longer).
+fn doubling_wait(attempts: u32, base_seconds: u64, cap: u64) -> u64 {
     let doublings = attempts.saturating_sub(1).min(16);
-    let cap = MAX_REFUSAL_WAIT_SECONDS.max(base_seconds);
-    base_seconds.saturating_mul(1 << doublings).min(cap)
+    base_seconds
+        .saturating_mul(1 << doublings)
+        .min(cap.max(base_seconds))
 }
 
 /// A result granted push authority to this integrator: R, its tip T0 and
@@ -146,6 +158,39 @@ pub struct RerunRecord {
     pub attempt: i64,
     /// Requests made so far.
     pub count: u32,
+    /// How many of `count` were for a job CI never started.
+    #[serde(default)]
+    pub unstarted: u32,
+    /// Requests for a job CI never started, refused ones included, and when
+    /// the last was made (milliseconds since the epoch); they pace the next.
+    #[serde(default)]
+    pub unstarted_requests: u32,
+    #[serde(default)]
+    pub unstarted_millis: i64,
+}
+
+impl RerunRecord {
+    /// The requests that count against the cap on reruns: those for a job
+    /// that did run. An outage must not use them up.
+    pub fn counted(&self) -> u32 {
+        self.count.saturating_sub(self.unstarted)
+    }
+
+    /// Seconds left before a job CI never started may be asked for again:
+    /// none for the first request, then `base_seconds` doubling up to two
+    /// hours.
+    pub fn unstarted_wait(&self, base_seconds: u64, now: i64) -> u64 {
+        if self.unstarted_requests == 0 {
+            return 0;
+        }
+        let wait = doubling_wait(
+            self.unstarted_requests,
+            base_seconds,
+            MAX_UNSTARTED_WAIT_SECONDS,
+        );
+        let waited = u64::try_from(now.saturating_sub(self.unstarted_millis) / 1000).unwrap_or(0);
+        wait.saturating_sub(waited)
+    }
 }
 
 impl LoopState {
@@ -233,6 +278,35 @@ impl LoopState {
         record.attempt = attempt;
         record.count += 1;
         self.save()
+    }
+
+    /// Records a request at `now` to rerun a job of `run_id` that CI never
+    /// started; `accepted` is the attempt it reran, `None` when refused.
+    pub fn record_unstarted(
+        &mut self,
+        result: &str,
+        run_id: i64,
+        accepted: Option<i64>,
+        now: i64,
+    ) -> Result<()> {
+        let record = self.reruns.entry(format!("{result}:{run_id}")).or_default();
+        record.unstarted_requests += 1;
+        record.unstarted_millis = now;
+        if let Some(attempt) = accepted {
+            record.attempt = attempt;
+            record.count += 1;
+            record.unstarted += 1;
+        }
+        self.save()
+    }
+
+    /// Moves every request for a never-started job `seconds` into the past,
+    /// so a test can end a wait without sleeping through it.
+    #[cfg(test)]
+    pub fn age_unstarted(&mut self, seconds: i64) {
+        for record in self.reruns.values_mut() {
+            record.unstarted_millis -= seconds * 1000;
+        }
     }
 
     /// The key a refused push is remembered under: the target, the service's
@@ -396,9 +470,34 @@ mod tests {
         let record = RerunRecord {
             attempt: 2,
             count: 2,
+            ..RerunRecord::default()
         };
         assert_eq!(reloaded.rerun_of("res1", 7), record);
         assert_eq!(reloaded.rerun_of("res2", 7).count, 0);
+    }
+
+    #[test]
+    fn reruns_of_a_never_started_job_are_paced_and_do_not_use_up_the_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let mut state = LoopState::load(&path).unwrap();
+        let t = 1_000_000;
+        assert_eq!(state.rerun_of("res", 7).unstarted_wait(300, t), 0);
+        state.record_unstarted("res", 7, Some(1), t).unwrap();
+        let first = state.rerun_of("res", 7);
+        assert_eq!((first.attempt, first.count, first.counted()), (1, 1, 0));
+        assert_eq!(first.unstarted_wait(300, t), 300);
+        assert_eq!(first.unstarted_wait(300, t + 300_000), 0);
+        state.record_unstarted("res", 7, None, t).unwrap();
+        let refused = state.rerun_of("res", 7);
+        assert_eq!((refused.attempt, refused.count), (1, 1), "no new attempt");
+        assert_eq!(refused.unstarted_wait(300, t), 600, "it still paces");
+        for attempt in 2..40 {
+            state.record_unstarted("res", 7, Some(attempt), t).unwrap();
+        }
+        let many = LoopState::load(&path).unwrap().rerun_of("res", 7);
+        assert_eq!(many.unstarted_wait(300, t), 7200, "capped at two hours");
+        assert_eq!(many.counted(), 0);
     }
 
     #[test]

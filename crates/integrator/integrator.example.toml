@@ -16,6 +16,10 @@
 # Seconds a result whose push the remote refused waits before the next push
 # while the target tip is unchanged; doubles per refusal up to an hour.
 # refused_push_wait_seconds = 120
+# Seconds before a second rerun is requested for a check whose job CI never
+# started (billing, spending limit, no runner); doubles per request up to two
+# hours.
+# unstarted_rerun_wait_seconds = 300
 # result_branch_prefix = "ac/results/"
 # Delete a result branch once its commit is contained in the target tip, and
 # sweep such branches left by earlier runs. Branches whose result is not

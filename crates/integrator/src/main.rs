@@ -27,6 +27,7 @@ mod roster;
 mod service;
 mod shadow;
 mod state;
+mod unstarted;
 mod watch;
 
 use agentc_integrator::{askpass, config, github};

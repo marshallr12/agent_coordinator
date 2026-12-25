@@ -839,7 +839,8 @@ reports and only a human resolves one.
   for `privilege_gate`, `target_rewritten` and `ruleset_missing`, and for any
   report whose `details.blocks_subject` is `true` (the integrator sets it on
   `fix_target` reports and on `flaky` reports that leave a subject blocked:
-  `no_result` and `rerun_refused`), so a subject never waits unseen. The one
+  `no_result`, `rerun_refused` and `ci_not_started`), so a subject never waits
+  unseen. The one
   exception is a `fix_target` report for which the service opened its own fix
   task (below): its `requires_human` is `false` while an agent can still do that
   task, and `true` again when it cannot. A
@@ -932,7 +933,17 @@ reports and only a human resolves one.
   reruns of its run leave undecided (its latest attempt has no result, or is
   its only failure), or a rerun request GitHub refuses, is a `flaky` report with `verdict` `no_result` or `rerun_refused`
   and skips the subject; `flaky` reports are keyed by result, check and
-  verdict (a refused rerun by result and run). A failure is reproduced once
+  verdict (a refused rerun by result and run). A job CI never started (GitHub
+  shows it `failure` with `runner_id` 0 and no steps) has no result, on `r` and
+  on the tip: it gets no receipt, the integrator asks for it again with a wait
+  that doubles up to two hours and no limit on the count, and skips the subject
+  with a `flaky` report, `verdict` `ci_not_started`, whose details carry `r`,
+  `x` (only for a job on the tip), `check_name`, `run_id`, `run_attempt`,
+  `annotation` (`null` when unread) and `blocks_subject`. The service resolves
+  an open `ci_not_started` or `rerun_refused` report when the result is
+  integrated or superseded, or when it records a receipt for a newer attempt of
+  the report's run (of the report's `check_name`, when it names one). A failure
+  is reproduced once
   the deciding attempt and at least one earlier attempt failed; it revises
   the author with `check_failed` only when the same check's latest attempt
   with a result on the target tip passed and started after the check's first
@@ -1100,7 +1111,7 @@ reports and only a human resolves one.
   was recorded more than N days ago, and whose `details.check_name` has no
   `flaky` report of any state recorded in the project within the last N days.
   A flaky report the integrator marked as blocking (`no_result`,
-  `rerun_refused`) is stored with `requires_human=1` and is never touched. The
+  `rerun_refused`, `ci_not_started`) is stored with `requires_human=1` and is never touched. The
   report is resolved with `resolution_kind` `automatic`, `resolved_by` the
   principal that recorded it (the same rule the `resolution_kind` backfill
   uses), a note saying that no newer flaky report for the check was seen in N

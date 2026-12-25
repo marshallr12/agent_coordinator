@@ -48,7 +48,7 @@ impl<C: ChecksSource> Integrator<C> {
 
     /// Polls the roster's checks on R once; once every latest attempt
     /// completed and no requested rerun is outstanding, posts a receipt per
-    /// attempt and attributes failures. `None` when R may proceed.
+    /// attempt that started and attributes failures. `None` when R may proceed.
     async fn checks_gate(
         &mut self,
         job: &Job,
@@ -66,7 +66,10 @@ impl<C: ChecksSource> Integrator<C> {
         if self.rerun_in_flight(result, &checks) {
             return Ok(Some(Step::ChecksPending));
         }
-        for run in checks.iter().flat_map(|check| &check.attempts) {
+        // A job CI never started gets no receipt: the service counts a
+        // `failure` receipt as the check failing.
+        let attempts = checks.iter().flat_map(|check| &check.attempts);
+        for run in attempts.filter(|run| !run.never_started()) {
             self.post_receipt(job, result, run).await?;
         }
         self.attribute(job, result, &checks).await

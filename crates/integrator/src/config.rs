@@ -40,6 +40,10 @@ pub struct Config {
     /// wait doubles with every refusal up to an hour. A new tip or a new
     /// result is attempted at once. 0 retries on every cycle.
     pub refused_push_wait_seconds: u64,
+    /// Seconds before a second rerun is requested for a check whose job CI
+    /// never started (a billing or spending limit, no runner); the wait
+    /// doubles with every request up to two hours. 0 requests on every cycle.
+    pub unstarted_rerun_wait_seconds: u64,
     /// Prefix of the branches result commits are pushed to for checks.
     pub result_branch_prefix: String,
     /// Delete a result branch once its commit is contained in the target
@@ -82,6 +86,7 @@ impl Default for Config {
             state_dir: PathBuf::from("/var/lib/agentc/integrator"),
             poll_seconds: 30,
             refused_push_wait_seconds: 120,
+            unstarted_rerun_wait_seconds: 300,
             result_branch_prefix: "ac/results/".into(),
             prune_result_branches: true,
             checks: ChecksKind::Fake,

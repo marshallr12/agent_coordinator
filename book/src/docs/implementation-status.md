@@ -341,6 +341,14 @@ defined by [PLAN.md](../PLAN.md); this document records current behavior.
   No roster entry declares inputs until the owner applies the documented roster
   change, and production deployment is a separate owner-directed step.
 
+- A required check whose job CI never started (billing, spending limit, no
+  runner) is no result for the integrator, not a failure: it revises no author
+  and raises no `target_failing` report, asks for the job again at a paced rate
+  until it runs, and says so in the block reason and a `ci_not_started` report
+  with GitHub's annotation (see the
+  [operator guide](operator-guide.md#ci-did-not-start-the-job)). Production
+  deployment is a separate owner-directed step.
+
 - When the hosting service refuses the integrator's push (for example a ruleset
   that requires the status check on the pushed commit, which an exemption cannot
   satisfy), the integrator records a bounded, credential-free reason in its

@@ -698,6 +698,7 @@ fn test_config(state: &std::path::Path) -> Config {
         fake_checks_file: state.join("fake.json"),
         // Tests that exercise the backoff set their own wait.
         refused_push_wait_seconds: 0,
+        unstarted_rerun_wait_seconds: 0,
         ..Config::default()
     }
 }
@@ -2710,4 +2711,180 @@ async fn pruning_can_be_switched_off_and_never_touches_the_target() {
     assert_eq!(h.cycle().await, Step::Idle);
     assert_eq!(remote_ref(&remote, RESULT_BRANCH), landed, "no prefix");
     assert_eq!(remote_ref(&remote, "refs/heads/main"), landed);
+}
+
+/// A job CI never started: `failure` with no runner and no steps.
+const NOT_STARTED: Option<&str> = Some("not_started");
+const BILLING: &str = "The job was not started because recent account payments have failed or \
+    your spending limit needs to be increased";
+
+/// Gives the job of the synthetic run on `sha` the annotation `text`.
+fn annotate(h: &Harness, sha: &str, text: &str) {
+    let job_id = i64::from_str_radix(&sha[..8], 16).unwrap().max(1);
+    h.edit_fake(|file| {
+        file.annotations.insert(job_id, text.to_owned());
+    });
+}
+
+/// One cycle that must skip the item because CI did not start a job; the
+/// block reason.
+async fn not_started_cycle(h: &mut Harness) -> String {
+    match h.cycle().await {
+        Step::Blocked(reason) if reason.starts_with("ci_not_started: CI did not start") => reason,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The verdict of every report, in order.
+fn report_verdicts(h: &Harness) -> Vec<Value> {
+    h.peek(|m| {
+        m.reports
+            .iter()
+            .map(|r| r["details"]["verdict"].clone())
+            .collect()
+    })
+}
+
+/// The (check, attempt, conclusion) of every receipt of "Linux tests".
+fn test_receipts(h: &Harness) -> Vec<(i64, String)> {
+    h.peek(|m| {
+        m.receipts
+            .iter()
+            .filter(|r| r["check_name"] == "Linux tests")
+            .map(|r| {
+                let conclusion = r["conclusion"].as_str().unwrap().to_owned();
+                (r["run_attempt"].as_i64().unwrap(), conclusion)
+            })
+            .collect()
+    })
+}
+
+#[tokio::test]
+async fn a_candidate_ci_never_started_is_asked_again_until_it_runs_and_lands() {
+    let (mut h, remote) = pinned_harness().await;
+    let outage = [NOT_STARTED; 5];
+    let on_r: Vec<_> = outage.into_iter().chain([PASS]).collect();
+    script_attempts(&h, &remote, &on_r, &[PASS]);
+    annotate(&h, &h.latest_r(), BILLING);
+    for asked in 1..=5 {
+        let reason = not_started_cycle(&mut h).await;
+        assert!(reason.contains(BILLING), "{reason}");
+        assert!(reason.ends_with("rerun requested"), "{reason}");
+        assert_eq!(h.reruns(), asked, "more than MAX_RERUNS");
+    }
+    assert_eq!(h.cycle().await, Step::Observed("published".into()));
+    assert!(h.peek(|m| m.revises.is_empty()));
+    assert_eq!(report_kinds(&h), ["flaky"], "one report for the outage");
+    let details = h.peek(|m| m.reports[0]["details"].clone());
+    assert_eq!(details["verdict"], "ci_not_started");
+    assert_eq!(details["annotation"], BILLING);
+    assert_eq!(details["blocks_subject"], true);
+    assert!(
+        details["reason"]
+            .as_str()
+            .unwrap()
+            .contains("did not start")
+    );
+    let receipts = test_receipts(&h);
+    assert_eq!(
+        receipts,
+        [(6, "success".to_owned())],
+        "no receipt for a job that never started"
+    );
+}
+
+#[tokio::test]
+async fn rerun_requests_during_an_outage_are_paced() {
+    let (mut h, remote) = pinned_harness().await;
+    h.integrator.config.unstarted_rerun_wait_seconds = 300;
+    script_attempts(&h, &remote, &[NOT_STARTED; 8], &[PASS]);
+    not_started_cycle(&mut h).await;
+    assert_eq!(h.reruns(), 1, "the first request is immediate");
+    for (age, reruns) in [(0, 1), (300, 2), (300, 2), (300, 3), (600, 3), (600, 4)] {
+        h.integrator.state.age_unstarted(age);
+        let reason = not_started_cycle(&mut h).await;
+        assert_eq!(h.reruns(), reruns, "{reason}");
+    }
+}
+
+#[tokio::test]
+async fn a_refused_rerun_of_a_never_started_job_is_paced_too() {
+    let (mut h, remote) = pinned_harness().await;
+    h.integrator.config.unstarted_rerun_wait_seconds = 300;
+    script_attempts(&h, &remote, &[NOT_STARTED, PASS], &[]);
+    h.edit_fake(|file| file.rerun_error = Some("403 actions: write".into()));
+    let reason = not_started_cycle(&mut h).await;
+    assert!(reason.contains("rerun refused"), "{reason}");
+    h.edit_fake(|file| file.rerun_error = None);
+    let reason = not_started_cycle(&mut h).await;
+    assert!(reason.contains("next rerun request in"), "{reason}");
+    assert_eq!(h.reruns(), 0);
+    h.integrator.state.age_unstarted(300);
+    not_started_cycle(&mut h).await;
+    assert_eq!(h.cycle().await, Step::Observed("published".into()));
+    let verdicts = report_verdicts(&h);
+    assert!(verdicts.contains(&json!("rerun_refused")), "{verdicts:?}");
+}
+
+#[tokio::test]
+async fn an_unreadable_annotation_does_not_fail_the_cycle() {
+    let (mut h, remote) = pinned_harness().await;
+    script_attempts(&h, &remote, &[NOT_STARTED, PASS], &[]);
+    h.edit_fake(|file| file.annotation_error = Some("403 checks: read".into()));
+    let reason = not_started_cycle(&mut h).await;
+    assert!(
+        reason.contains("attempt 1); rerun requested"),
+        "no annotation: {reason}"
+    );
+    let annotation = h.peek(|m| m.reports[0]["details"]["annotation"].clone());
+    assert_eq!(annotation, Value::Null);
+    assert_eq!(h.cycle().await, Step::Observed("published".into()));
+}
+
+#[tokio::test]
+async fn only_jobs_that_ran_reproduce_a_failure_after_an_outage() {
+    let (mut h, remote) = pinned_harness().await;
+    let on_r = [NOT_STARTED, NOT_STARTED, NOT_STARTED, FAIL, FAIL];
+    script_attempts_at(&h, &remote, &on_r, (&[PASS], 1_000_000));
+    for _ in 0..3 {
+        not_started_cycle(&mut h).await;
+    }
+    assert_eq!(h.cycle().await, Step::ChecksPending, "first real failure");
+    assert_eq!(h.cycle().await, Step::Revised("check_failed".into()));
+    assert_eq!(h.reruns(), 4);
+    let evidence = h.peek(|m| m.revises[0]["evidence"].as_str().unwrap().to_owned());
+    assert!(
+        evidence.contains("attempt 4, run") && !evidence.contains("attempt 1, run"),
+        "only the runs that ran are cited: {evidence}"
+    );
+}
+
+#[tokio::test]
+async fn a_job_the_target_never_started_is_asked_again_and_is_not_target_failing() {
+    let (mut h, remote) = pinned_harness().await;
+    let on_x = [NOT_STARTED, NOT_STARTED, NOT_STARTED, PASS];
+    script_attempts(&h, &remote, &[FAIL, FAIL], &on_x);
+    annotate(&h, &remote_main(&remote), BILLING);
+    assert_eq!(h.cycle().await, Step::ChecksPending, "R's rerun");
+    for _ in 0..3 {
+        let reason = not_started_cycle(&mut h).await;
+        assert!(reason.contains("on target"), "{reason}");
+        assert!(reason.contains(BILLING), "{reason}");
+    }
+    assert_eq!(h.cycle().await, Step::Revised("check_failed".into()));
+    assert_eq!(report_verdicts(&h), ["ci_not_started"]);
+    let x = h.peek(|m| m.reports[0]["details"]["x"].clone());
+    assert_eq!(x, json!(remote_main(&remote)));
+}
+
+#[tokio::test]
+async fn a_stale_target_pass_whose_rerun_never_starts_is_asked_again() {
+    let on_x = [PASS, NOT_STARTED, NOT_STARTED, PASS];
+    let (mut h, _remote) = stale_target_rerun(&on_x).await;
+    for _ in 0..2 {
+        let reason = not_started_cycle(&mut h).await;
+        assert!(reason.contains("on target"), "{reason}");
+    }
+    assert_eq!(h.cycle().await, Step::Revised("check_failed".into()));
+    assert_eq!(report_verdicts(&h), ["ci_not_started"]);
 }

@@ -275,28 +275,30 @@ async fn record_report(
     ))
 }
 
-/// Why an open `rerun_refused` report no longer needs a human: its result's
-/// submission was superseded or its subject is integrated, or a newer attempt
-/// of the refused run was recorded (a later rerun went through).
+/// Why an open `rerun_refused` or `ci_not_started` report no longer needs a
+/// human: its result's submission was superseded or its subject is
+/// integrated, or a newer attempt of its run was recorded (for the named
+/// check, when the report names one; a later rerun went through).
 macro_rules! close_stale_sql {
     ($reason:literal) => {
         concat!(
             "UPDATE integrator_reports SET resolved_at=?,resolved_by=?,resolution_note=?,\
              resolution_kind='automatic' \
              WHERE project_id=? AND kind='flaky' AND resolved_at IS NULL \
-             AND result_id IS NOT NULL AND json_extract(details_json,'$.verdict')='rerun_refused' \
+             AND result_id IS NOT NULL \
+             AND json_extract(details_json,'$.verdict') IN ('rerun_refused','ci_not_started') \
              AND ",
             $reason
         )
     };
 }
 
-/// Resolves the project's open `rerun_refused` reports that went stale, with
-/// a note saying why. The service owns this (the integrator cannot resolve its
-/// own reports): it runs inside the mutations that make a report stale, a
-/// receipt for a newer attempt of the refused run, the integration of the
-/// subject, and the supersession of the submission, so the digest never pages
-/// for work that went through.
+/// Resolves the project's open `rerun_refused` and `ci_not_started` reports
+/// that went stale, with a note saying why. The service owns this (the
+/// integrator cannot resolve its own reports): it runs inside the mutations
+/// that make a report stale, a receipt for a newer attempt of the report's
+/// run, the integration of the subject, and the supersession of the
+/// submission, so the digest never pages for work that went through.
 pub(crate) async fn close_stale_rerun_reports(
     c: &mut SqliteConnection,
     p: &str,
@@ -313,7 +315,8 @@ pub(crate) async fn close_stale_rerun_reports(
         "EXISTS(SELECT 1 FROM integrator_receipts rc \
          WHERE rc.result_id=integrator_reports.result_id \
          AND rc.run_id=json_extract(details_json,'$.run_id') \
-         AND rc.run_attempt>json_extract(details_json,'$.run_attempt'))"
+         AND rc.run_attempt>json_extract(details_json,'$.run_attempt') \
+         AND rc.check_name=coalesce(json_extract(details_json,'$.check_name'),rc.check_name))"
     );
     for (sql, note) in [
         (
@@ -686,6 +689,15 @@ fn blocked_action(kind: &Value, id: &Value, details: &Value, fix_task: &Value) -
             text("check_name", "(unnamed)"),
             text("x", "(unknown revision)"),
             text("target_branch", "the target branch"),
+        );
+    }
+    if details["verdict"] == "ci_not_started" {
+        return format!(
+            "Integration is blocked: CI did not start check {} ({}). Check billing, the \
+             spending limit and runner availability. The integrator asks for the job again on \
+             its own, so nothing needs a manual rerun; integrator report {id} resolves itself.",
+            text("check_name", "(unnamed)"),
+            text("annotation", "no annotation"),
         );
     }
     format!(

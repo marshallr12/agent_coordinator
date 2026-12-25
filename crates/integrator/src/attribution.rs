@@ -21,17 +21,20 @@
 //! A failure that is `target_failing` on a fresh X result is still exempt
 //! when the service roster declares the check's inputs and they are
 //! identical in R and X (`exempt.rs`): R then proceeds.
+//! A job CI never started is neither a failure nor a pass, on R or on X: it
+//! is asked for again until CI runs it (`unstarted.rs`).
 //! A cycle polls R's checks once (and X's only for a reproduced failure)
 //! and never waits for a rerun: a requested rerun keeps the gate at
 //! `ChecksPending` until a newer attempt of its run appears and completes.
 use crate::checks::{CheckRun, ChecksSource};
 use crate::exempt::Exempt;
 use crate::flake::{
-    Blame, CheckAttempts, MAX_RERUNS, OnTarget, Verdict, blame, latest_attempts, on_target, verdict,
+    Blame, CheckAttempts, MAX_RERUNS, OnTarget, Verdict, blame, latest_attempts, on_target,
 };
 use crate::gates::{short_digest, target_report};
 use crate::integrate::{Integrator, Job, Step};
 use crate::service::{Cite, NewReport, ResultRecord};
+use crate::unstarted::still_running;
 use anyhow::Result;
 use serde_json::{Value, json};
 
@@ -86,6 +89,11 @@ impl<C: ChecksSource> Integrator<C> {
         {
             return Ok(Some(step));
         }
+        let unstarted = pick(&judged, Verdict::Unstarted);
+        if !unstarted.is_empty() {
+            let reason = self.unstarted_result(job, result, &unstarted).await?;
+            return Ok(Some(Step::Blocked(reason)));
+        }
         Ok((!undecided.is_empty()).then(|| Step::Blocked(undecided_reason(result, &undecided))))
     }
 
@@ -93,7 +101,7 @@ impl<C: ChecksSource> Integrator<C> {
     fn judge<'a>(&self, result: &ResultRecord, checks: &'a [CheckAttempts]) -> Judged<'a> {
         let judge = |check: &'a CheckAttempts| {
             let reruns = self.state.rerun_of(&result.id, check.deciding().run_id);
-            (check, verdict(&check.outcomes(), reruns.count))
+            (check, check.verdict(reruns.counted()))
         };
         checks.iter().map(judge).collect()
     }
@@ -143,7 +151,7 @@ impl<C: ChecksSource> Integrator<C> {
 
     /// Logs and reports a refused rerun request and skips the subject for
     /// this cycle; the next cycle asks again.
-    async fn rerun_refused(
+    pub(crate) async fn rerun_refused(
         &self,
         job: &Job,
         result: &ResultRecord,
@@ -214,6 +222,13 @@ impl<C: ChecksSource> Integrator<C> {
         Ok(match blamed {
             Blame::Author => Found::Author(author_evidence(job, result, check, &x)),
             Blame::Wait => Found::Wait,
+            Blame::Unstarted => match &x {
+                OnTarget::Unstarted(latest) => {
+                    let asked = self.unstarted_target(job, result, check, latest).await?;
+                    asked.map_or(Found::Wait, Found::Target)
+                }
+                _ => Found::Wait,
+            },
             Blame::Target => match self.exempt_failure(job, result, check, &x).await? {
                 Exempt::Yes => Found::Exempt,
                 Exempt::Wait => Found::Wait,
@@ -285,7 +300,7 @@ impl<C: ChecksSource> Integrator<C> {
         if rerun.count > 0 && rerun.attempt >= latest.run_attempt {
             return Ok(Blame::Wait);
         }
-        if rerun.count >= MAX_RERUNS {
+        if rerun.counted() >= MAX_RERUNS {
             return Ok(Blame::Unverified);
         }
         if let Err(error) = self.checks.rerun_job(job.repo.as_ref(), latest).await {
@@ -322,16 +337,6 @@ impl<C: ChecksSource> Integrator<C> {
             check.check.check_name, result.r, job.x
         )
     }
-}
-
-/// True when a refused rerun only means the run still has jobs going (GitHub
-/// answers `403 This workflow is already running`, or says the run is not
-/// completed), so asking again once it finishes is expected to work.
-fn still_running(error: &anyhow::Error) -> bool {
-    let message = format!("{error:#}").to_lowercase();
-    ["already running", "not completed", "still in progress"]
-        .iter()
-        .any(|phrase| message.contains(phrase))
 }
 
 /// The checks with verdict `wanted`.
@@ -377,7 +382,7 @@ pub(crate) fn target_result(x: &OnTarget) -> Value {
     let (run, stale) = match x {
         OnTarget::Passed(run) | OnTarget::Failed(run) => (run, false),
         OnTarget::Stale { passed, .. } => (passed, true),
-        OnTarget::Running | OnTarget::Unknown => return Value::Null,
+        OnTarget::Running | OnTarget::Unknown | OnTarget::Unstarted(_) => return Value::Null,
     };
     json!({"run_id": run.run_id, "run_attempt": run.run_attempt,
         "conclusion": run.conclusion, "started_at": run.started_at,
