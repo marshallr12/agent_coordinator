@@ -234,6 +234,13 @@ enum Command {
     /// clear (`--clear`). A supervisor may do neither. The task's revision does
     /// not change, so a submission under review stays current.
     HumanDelivery(lifecycle::HumanDeliveryArgs),
+    /// Release a task the revise limit parked, so agents may claim it again.
+    ///
+    /// Who may: a human only; agent credentials are refused. The task must be
+    /// open and parked now (`revise_limit_reached`). Revises made before this
+    /// action stop counting toward the limit; later ones count as usual. The
+    /// task's revision does not change.
+    Unpark(lifecycle::UnparkArgs),
     /// Record an explicit recovery inspection and disposition.
     Recovery {
         #[command(subcommand)]
@@ -1343,6 +1350,7 @@ async fn run(cli: &Cli) -> std::result::Result<Value, Failure> {
         Command::Archive(args) => lifecycle::archive(cli, &context, args).await,
         Command::Restore(args) => lifecycle::restore(cli, &context, args).await,
         Command::HumanDelivery(args) => lifecycle::human_delivery(cli, &context, args).await,
+        Command::Unpark(args) => lifecycle::unpark(cli, &context, args).await,
         Command::Delete(args) => lifecycle::delete(cli, &context, args).await,
         Command::Recovery { command } => match command {
             RecoveryCommand::Inspect(args) => {

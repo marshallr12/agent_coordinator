@@ -45,6 +45,7 @@ pub mod session_idle;
 pub mod state;
 pub mod state_wait;
 pub mod telemetry;
+mod unpark;
 pub mod workflow;
 
 use axum::{
@@ -87,6 +88,7 @@ pub(crate) fn rest_router(state: AppState) -> Router {
         .merge(integrator_reverts::routes())
         .merge(telemetry::routes())
         .merge(reverts::routes())
+        .merge(unpark::routes())
         .merge(jobs::routes())
         .merge(auth::routes())
         .merge(artifacts::routes())

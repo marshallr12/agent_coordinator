@@ -1511,12 +1511,12 @@ async fn set_human_delivery(
     ))
 }
 
-/// The task's recorded lifecycle changes (cancel, archive, restore, delete, external
+/// The task's recorded lifecycle changes (cancel, archive, restore, delete, unpark, external
 /// completion, canceled integration activity), newest first,
 /// and the tasks it replaced. Events recorded before reasons were kept carry no data; their
 /// `reason` is null rather than reconstructed.
 async fn lifecycle_history(c: &mut SqliteConnection, p: &str, id: &str) -> Result<Value, AppError> {
-    let rows = sqlx::query("SELECT e.seq,e.kind,e.actor_id,e.data_json,e.created_at,pr.name AS actor_name FROM events e LEFT JOIN principals pr ON pr.id=e.actor_id WHERE e.project_id=? AND e.record_id=? AND e.kind IN ('task.canceled','task.archived','task.restored','task.deleted','task.completed_externally','workflow.activity_canceled') ORDER BY e.seq DESC LIMIT 20")
+    let rows = sqlx::query("SELECT e.seq,e.kind,e.actor_id,e.data_json,e.created_at,pr.name AS actor_name FROM events e LEFT JOIN principals pr ON pr.id=e.actor_id WHERE e.project_id=? AND e.record_id=? AND e.kind IN ('task.canceled','task.archived','task.restored','task.deleted','task.completed_externally','task.unparked','workflow.activity_canceled') ORDER BY e.seq DESC LIMIT 20")
         .bind(p).bind(id).fetch_all(&mut *c).await?;
     let mut events = Vec::new();
     for r in &rows {

@@ -682,6 +682,12 @@ defined by [PLAN.md](../PLAN.md); this document records current behavior.
   360), and a resolved report sends one recovered note instead of a page. The
   digest still lists the report. `deploy/agentc/attention-test.py` covers it with
   a fake clock.
+- Unparking: a human releases a task the revise limit parked with
+  `POST .../tasks/{task}/unpark`, `agent-coordinator unpark` or the task page's
+  *Unpark task* button. Agent credentials are refused with the `unpark` human gate; a
+  task that is not parked is refused with `task_not_parked`. Revises recorded before
+  the action stop counting (`tasks.unparked_at`), so the task is claimable at once; a
+  `task.unparked` event records the actor and reason.
 - Human-delivered tasks: a task carries `human_delivered` (set at creation or with
   `POST .../tasks/{task}/human-delivery`, `agent-coordinator human-delivery` or the
   console). `GET .../next` never offers it to a supervised or read-only credential, a

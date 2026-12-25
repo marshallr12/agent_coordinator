@@ -1,4 +1,4 @@
-//! Thin agent lifecycle commands: `revise`, `unblock`, `cancel`, `archive`, `restore`
+//! Thin agent lifecycle commands: `revise`, `unblock`, `cancel`, `unpark`, `archive`, `restore`
 //! and `delete`. Each maps to one
 //! service mutation and uses the shared durable mutation journal, so an interrupted
 //! call is retried with the same idempotency key.
@@ -61,6 +61,16 @@ pub(crate) struct HumanDeliveryArgs {
     clear: bool,
 }
 
+/// Release a task the revise limit parked, so agents may claim it again.
+#[derive(Args)]
+pub(crate) struct UnparkArgs {
+    /// Task ID, or a unique prefix of at least 8 characters.
+    #[arg(long)]
+    task: String,
+    #[arg(long)]
+    reason: String,
+}
+
 /// POST `workflow/reopen` with the agent revise reason.
 pub(crate) async fn revise(
     cli: &crate::Cli,
@@ -115,6 +125,17 @@ pub(crate) async fn human_delivery(
     let mut body = lifecycle_body(&args.lifecycle);
     body["human_delivered"] = json!(!args.clear);
     mutate(cli, context, &path, body, true).await
+}
+
+/// POST `unpark`, releasing a parked task to agents (human only).
+pub(crate) async fn unpark(
+    cli: &crate::Cli,
+    context: &ContextData,
+    args: &UnparkArgs,
+) -> Result<Value, Failure> {
+    let task = resolve_id(cli, context, IdKind::Task, &args.task).await?;
+    let path = task_path(context, &task, "unpark")?;
+    mutate(cli, context, &path, json!({"reason":args.reason}), true).await
 }
 
 /// POST `archive`, hiding the task from the queue while keeping its records.
@@ -182,6 +203,9 @@ pub(crate) fn refusal_hint(code: &str) -> Option<&'static str> {
         "human_delivery_required" => {
             "a human delivers this task; claim it from an interactive CLI session or the manager, or leave it for its owner"
         }
+        "task_not_parked" => {
+            "the revise limit does not park this task now; run `tasks show` to see its preconditions"
+        }
         "revert_author_conflict" => {
             "you contributed to the change this revert undoes, or share a launch with a contributor; an independent agent or a human must cancel or archive it"
         }
@@ -239,6 +263,19 @@ mod tests {
             "--reason",
             "r"
         ]));
+    }
+
+    #[test]
+    fn unpark_requires_a_task_and_a_reason() {
+        assert!(parses(&[
+            "unpark",
+            "--task",
+            "t",
+            "--reason",
+            "looked at it"
+        ]));
+        assert!(!parses(&["unpark", "--task", "t"]));
+        assert!(!parses(&["unpark", "--reason", "r"]));
     }
 
     #[test]

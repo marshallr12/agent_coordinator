@@ -382,8 +382,8 @@ pub(crate) async fn agent_revise_count(
     task: &str,
     now: i64,
 ) -> Result<i64, AppError> {
-    Ok(sqlx::query_scalar("SELECT count(*) FROM events e JOIN principals pr ON pr.id=e.actor_id JOIN submissions s ON s.id=e.record_id WHERE e.kind='submission.reopened' AND pr.kind='agent' AND s.task_id=? AND e.created_at>?")
-        .bind(task).bind(now - DAY_MS).fetch_one(&mut *c).await?)
+    Ok(sqlx::query_scalar("SELECT count(*) FROM events e JOIN principals pr ON pr.id=e.actor_id JOIN submissions s ON s.id=e.record_id WHERE e.kind='submission.reopened' AND pr.kind='agent' AND s.task_id=? AND e.created_at>max(?,COALESCE((SELECT unparked_at FROM tasks WHERE id=?),0))")
+        .bind(task).bind(now - DAY_MS).bind(task).fetch_one(&mut *c).await?)
 }
 
 /// Number of agent revises of a task's submissions in the last 24 hours that
@@ -394,8 +394,8 @@ pub(crate) async fn park_revise_count(
     task: &str,
     now: i64,
 ) -> Result<i64, AppError> {
-    Ok(sqlx::query_scalar("SELECT count(*) FROM events e JOIN principals pr ON pr.id=e.actor_id JOIN submissions s ON s.id=e.record_id WHERE e.kind='submission.reopened' AND pr.kind='agent' AND s.task_id=? AND e.created_at>? AND NOT EXISTS(SELECT 1 FROM integrator_revises ir WHERE ir.submission_id=e.record_id AND ir.serialized_after IS NOT NULL)")
-        .bind(task).bind(now - DAY_MS).fetch_one(&mut *c).await?)
+    Ok(sqlx::query_scalar("SELECT count(*) FROM events e JOIN principals pr ON pr.id=e.actor_id JOIN submissions s ON s.id=e.record_id WHERE e.kind='submission.reopened' AND pr.kind='agent' AND s.task_id=? AND e.created_at>max(?,COALESCE((SELECT unparked_at FROM tasks WHERE id=?),0)) AND NOT EXISTS(SELECT 1 FROM integrator_revises ir WHERE ir.submission_id=e.record_id AND ir.serialized_after IS NOT NULL)")
+        .bind(task).bind(now - DAY_MS).bind(task).fetch_one(&mut *c).await?)
 }
 
 /// True when the task is parked for agents (no agent revise or claim until
@@ -453,8 +453,8 @@ async fn parked_item(
 ) -> Result<Value, AppError> {
     // Every agent revise in the window, oldest first, with whether the
     // integrator recorded it as serialized after a landing.
-    let revises: Vec<(i64, i64)> = sqlx::query_as("SELECT e.created_at,EXISTS(SELECT 1 FROM integrator_revises ir WHERE ir.submission_id=e.record_id AND ir.serialized_after IS NOT NULL) FROM events e JOIN principals pr ON pr.id=e.actor_id JOIN submissions s ON s.id=e.record_id WHERE e.kind='submission.reopened' AND pr.kind='agent' AND s.task_id=? AND e.created_at>? ORDER BY e.created_at,e.seq")
-        .bind(task).bind(now - DAY_MS).fetch_all(&mut *c).await?;
+    let revises: Vec<(i64, i64)> = sqlx::query_as("SELECT e.created_at,EXISTS(SELECT 1 FROM integrator_revises ir WHERE ir.submission_id=e.record_id AND ir.serialized_after IS NOT NULL) FROM events e JOIN principals pr ON pr.id=e.actor_id JOIN submissions s ON s.id=e.record_id WHERE e.kind='submission.reopened' AND pr.kind='agent' AND s.task_id=? AND e.created_at>max(?,COALESCE((SELECT unparked_at FROM tasks WHERE id=?),0)) ORDER BY e.created_at,e.seq")
+        .bind(task).bind(now - DAY_MS).bind(task).fetch_all(&mut *c).await?;
     let counted: Vec<i64> = revises
         .iter()
         .filter(|(_, serialized)| *serialized == 0)
