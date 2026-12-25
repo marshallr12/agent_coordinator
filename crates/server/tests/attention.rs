@@ -2384,6 +2384,33 @@ async fn a_scheduled_task_with_unmet_dependencies_or_a_pending_decision_opens_bu
 }
 
 #[tokio::test]
+async fn a_scheduled_opening_does_not_block_a_task_whose_decision_was_allowed() {
+    let f = Fixture::new().await;
+    let p = f.project("schedule-allowed-decision").await;
+    let at = f.now() + HOUR;
+    let scheduled = f.scheduled(&p, "Allowed before it opens", at).await;
+    let decision = f.reversible_decision(&p, &scheduled, false).await;
+    f.answer_decision(&p, &decision, "allow").await;
+    let before = f.read_task(&f.admin, &p, &scheduled).await;
+    assert_eq!(before["decisions_ready"], true, "{before}");
+
+    // The service opens the task, which advances its revision past the decision's pin.
+    f.clock.0.fetch_add(HOUR, Ordering::SeqCst);
+    let task = f.read_task(&f.a, &p, &scheduled).await;
+    assert_eq!(task["lifecycle"], "open", "{task}");
+    assert_ne!(task["revision"], scheduled["revision"], "{task}");
+    let path = format!(
+        "/api/v1/projects/{p}/decisions/{}",
+        decision["id"].as_str().unwrap()
+    );
+    let read = f.ok(&f.a, "GET", &path, Value::Null).await;
+    assert_eq!(read["status"], "allowed", "{read}");
+    assert_eq!(task["decisions_ready"], true, "{task}");
+    let attempt = f.claim_offered(&f.a, &p).await;
+    assert_eq!(attempt["task_id"], scheduled["id"]);
+}
+
+#[tokio::test]
 async fn a_scheduled_agent_task_over_the_weekly_budget_is_held_until_the_week_rolls_over() {
     let f = Fixture::new().await;
     let p = f.project("schedule-budget").await;

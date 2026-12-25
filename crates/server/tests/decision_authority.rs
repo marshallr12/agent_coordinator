@@ -1048,15 +1048,16 @@ async fn reconfirm_after_a_priority_only_edit_reopens_with_the_previous_answer()
     assert_eq!(current["status"], "allowed");
     assert_eq!(current["work_allowed"], true);
     assert_eq!(current["reconfirmable"], true);
-    let blocked = get_task(&fixture, &project, task["id"].as_str().unwrap()).await;
-    assert_eq!(blocked["decisions_ready"], false);
+    // The task follows the decision's status: a priority edit does not block it.
+    let unblocked = get_task(&fixture, &project, task["id"].as_str().unwrap()).await;
+    assert_eq!(unblocked["decisions_ready"], true, "{unblocked}");
     assert!(
-        blocked["unmet_preconditions"]
+        !unblocked["unmet_preconditions"]
             .as_array()
             .unwrap()
             .iter()
             .any(|p| p["code"] == "scoped_decisions_pending"),
-        "{blocked}"
+        "{unblocked}"
     );
 
     // Refusals change nothing.
@@ -1158,7 +1159,7 @@ async fn reconfirm_after_a_priority_only_edit_reopens_with_the_previous_answer()
         vec![json!({"from_generation":1,"generation":2})]
     );
 
-    // The task is claimable again; pins that are already current are refused.
+    // The task stays claimable; pins that are already current are refused.
     let ready = get_task(&fixture, &project, task["id"].as_str().unwrap()).await;
     assert_eq!(ready["decisions_ready"], true, "{ready}");
     assert!(
@@ -1191,6 +1192,65 @@ async fn reconfirm_after_a_priority_only_edit_reopens_with_the_previous_answer()
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{claimed}");
+}
+
+#[tokio::test]
+async fn a_priority_edit_leaves_a_decision_gated_task_claimable_but_a_judged_edit_blocks_it() {
+    let fixture = Fixture::new().await;
+    let project = fixture.project("ready-follows-status").await;
+    let task = fixture
+        .task(&project, "general", "Ready follows decision status")
+        .await;
+    let decision = fixture
+        .decision(&project, vec![task.clone()], 1, None)
+        .await;
+    fixture.allow(&project, &decision).await;
+    let task_id = task["id"].as_str().unwrap();
+
+    // The revision pin moved, yet the decision is allowed and the task is ready.
+    let edited = fixture.edit_priority(&project, &task, 1).await;
+    assert_ne!(edited["revision"], task["revision"]);
+    assert_eq!(
+        fixture.read_decision(&project, &decision).await["status"],
+        "allowed"
+    );
+    let ready = get_task(&fixture, &project, task_id).await;
+    assert_eq!(ready["decisions_ready"], true, "{ready}");
+    let (status, claimed, _) = fixture
+        .claim(
+            &fixture.a,
+            &project,
+            &ready,
+            "work",
+            1,
+            &Uuid::new_v4().to_string(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{claimed}");
+
+    // A judged-field edit still stales the decision and blocks the task.
+    let other = fixture
+        .task(&project, "general", "Judged edit still blocks")
+        .await;
+    let gated = fixture
+        .decision(&project, vec![other.clone()], 1, None)
+        .await;
+    fixture.allow(&project, &gated).await;
+    fixture
+        .edit_task(
+            &project,
+            &other,
+            json!({"title":"Judged edit still blocks, retitled","description":other["description"],
+                "acceptance_criteria":other["acceptance_criteria"],"priority":2,
+                "depends_on":[],"planned":false}),
+        )
+        .await;
+    assert_eq!(
+        fixture.read_decision(&project, &gated).await["status"],
+        "stale"
+    );
+    let blocked = get_task(&fixture, &project, other["id"].as_str().unwrap()).await;
+    assert_eq!(blocked["decisions_ready"], false, "{blocked}");
 }
 
 #[tokio::test]
@@ -1235,7 +1295,8 @@ async fn reconfirm_after_a_judged_edit_or_policy_revision_keeps_both_generations
         edited["revision"]
     );
 
-    // A project policy revision leaves the task pins alone but moves the policy pin.
+    // A project policy revision that leaves the rules text alone moves the policy pin but
+    // not the decision's status, so the task stays ready.
     let (status, policy) = fixture
         .set_policy(&fixture.admin, &project, policy_body(1, None, false))
         .await;
@@ -1244,7 +1305,7 @@ async fn reconfirm_after_a_judged_edit_or_policy_revision_keeps_both_generations
     assert_eq!(after_policy["reconfirmable"], true);
     assert_eq!(
         get_task(&fixture, &project, task["id"].as_str().unwrap()).await["decisions_ready"],
-        false
+        true
     );
     let (status, third) = fixture
         .reconfirm(
