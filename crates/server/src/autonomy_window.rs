@@ -306,7 +306,7 @@ fn value_and_push(done: &[Completion], width_ms: i64) -> (Value, Value, usize) {
         }
     }
     let denominator = code.len() as i64;
-    let ratio = |n: i64| (denominator > 0).then(|| n as f64 / denominator as f64);
+    let ratio = |n: i64| (denominator > 0).then_some(n as f64 / denominator as f64);
     let push = json!({
         "status": if none == 0 { "complete" } else { "partial" },
         "denominator": {

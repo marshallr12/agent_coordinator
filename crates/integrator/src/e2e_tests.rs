@@ -1181,12 +1181,14 @@ async fn a_refused_push_records_its_reason_and_is_not_retried_every_cycle() {
     );
 }
 
+/// The wait is far longer than a cycle takes, and is ended by ageing the
+/// refusal: a short real wait runs out before the next cycle on a slow host.
 #[tokio::test]
 async fn a_refused_push_backs_off_and_is_tried_again_when_the_wait_is_over() {
-    let (mut h, _remote, _) = refused_everywhere(1).await;
+    let (mut h, _remote, _) = refused_everywhere(600).await;
     assert_eq!(h.cycle().await, Step::Observed("not_published".into()));
     assert!(matches!(h.cycle().await, Step::Blocked(_)));
-    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    h.integrator.state.age_refusals(600);
     assert_eq!(h.cycle().await, Step::Observed("not_published".into()));
     assert_eq!(h.peek(|m| m.observations.len()), 2);
     let note = h.integrator.state.take_note().unwrap();
@@ -1196,7 +1198,7 @@ async fn a_refused_push_backs_off_and_is_tried_again_when_the_wait_is_over() {
     assert_eq!(second["attempts"], 2);
     assert_eq!(
         second["retry_after_seconds"],
-        crate::state::refusal_wait_seconds(2, 1)
+        crate::state::refusal_wait_seconds(2, 600)
     );
 }
 

@@ -282,6 +282,15 @@ impl LoopState {
         (left > 0).then_some((left, refusal))
     }
 
+    /// Moves every remembered refusal `seconds` into the past, so a test can
+    /// end a wait without sleeping through it.
+    #[cfg(test)]
+    pub fn age_refusals(&mut self, seconds: i64) {
+        for refusal in self.refusals.values_mut() {
+            refusal.last_millis -= seconds * 1000;
+        }
+    }
+
     /// Forgets the refusals of `key` (its result landed).
     pub fn clear_refusal(&mut self, key: &str) -> Result<()> {
         if self.refusals.remove(key).is_none() {

@@ -955,7 +955,7 @@ async fn read_autonomy(
          GROUP BY day ORDER BY day", &p, since).await?;
     let human_days = merge_days(&[&reports, &parks]);
     let (finished_total, human_total) = (total(&finished), total(&human_days));
-    let per_finished = (finished_total > 0).then(|| human_total as f64 / finished_total as f64);
+    let per_finished = (finished_total > 0).then_some(human_total as f64 / finished_total as f64);
     let (mut reviewed, mut first_pass, mut revised, mut disagreements, mut decisions) =
         (0_i64, 0_i64, 0_i64, 0_i64, 0_i64);
     let review_rows = sqlx::query(
