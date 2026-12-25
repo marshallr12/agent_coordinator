@@ -11,6 +11,7 @@ pub mod git_workflow;
 mod persist;
 mod private_directory;
 mod process;
+mod replace;
 pub mod secret_scan;
 
 use std::collections::BTreeMap;
