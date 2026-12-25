@@ -7,6 +7,7 @@ Runs without root or systemd: it sources the script (which then defines its
 functions and does nothing else) and checks the unit files it would write, the
 environment file and the --uninstall list.
 """
+import contextlib
 import os
 import shutil
 import subprocess
@@ -661,9 +662,10 @@ class SysvEgressScript(unittest.TestCase):
 
     def kill_proxy(self, pid):
         """Cleanup: kills fake proxy `pid` if it still runs, even when a failed
-        test lost its pidfile."""
+        test lost its pidfile. It may end by itself after the check."""
         if pid is not None and self.alive(pid):
-            os.kill(pid, 9)
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, 9)
 
 
 class SysvinitCheck(unittest.TestCase):
