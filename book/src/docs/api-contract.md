@@ -835,7 +835,8 @@ reports and only a human resolves one.
   `unreviewed_landing`, `target_rewritten` or `ruleset_missing`; a
   `privilege_gate` report must name its `result_id`. The first report per kind
   and `dedupe_key` wins: sending it again returns the stored report, whatever
-  its `details`, including any resolution. The service sets `requires_human`
+  its `details`, including any resolution (the one exception, a `target_failing`
+  report that resolved itself and fails again, is described below). The service sets `requires_human`
   for `privilege_gate`, `target_rewritten` and `ruleset_missing`, and for any
   report whose `details.blocks_subject` is `true` (the integrator sets it on
   `fix_target` reports and on `flaky` reports that leave a subject blocked:
@@ -996,8 +997,25 @@ reports and only a human resolves one.
   `target_failing` report because its check passed on the target tip `x` in a
   run that started after the report was created (otherwise `pass_not_fresh`),
   with a resolution note naming the run, `resolution_kind` `automatic`, and the
-  `requires_human` it was frozen with. Another kind or verdict is
+  `requires_human` it was frozen with. In the same transaction the fix task this
+  report opened is canceled and archived when it is `planned` or `open`, holds
+  no attempt (an expired one awaiting recovery counts as held) and has no review
+  or integration in progress; its `task.canceled` event's reason names the
+  report and the passing run, and the reply's `closed_fix_task_id` is its id,
+  otherwise `null`. A task being worked on is left alone and stays open; if it is
+  still unfinished and idle when a new `target_failing` report is stored for the
+  same repository, branch and check, it is canceled then and that report opens a
+  new one. Another kind or verdict is
   `report_not_resolvable`; a resolved report is `report_already_resolved`.
+- A `target_failing` report that resolved automatically is reopened when a report
+  with its `dedupe_key` (the same target, tip and check) attests another
+  `target_result` run (`run_id`, `run_attempt`) than the one it holds: the check
+  failed again on that tip. It keeps its id, takes the new `details`, reads as
+  created now and unresolved, records `integrator.report_reopened`, and opens a
+  fix task under the rule above (the reply carries `fix_task_id`), unless an
+  unfinished one still covers the check, including one left open at the
+  resolution. Sending the run it holds, or resending after a human resolved the
+  report, changes nothing.
 - `POST /api/v1/projects/{project_id}/integrator/exemptions` with
   `{result_id, identity, check_name, r, x, report_id, inputs:[{path, r_blob,
   x_blob}]}` (integrator only) records that a failing check on `r` is exempt

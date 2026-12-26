@@ -1163,6 +1163,51 @@ async fn has_retained_history(c: &mut SqliteConnection, id: &str) -> Result<bool
     Ok(linked > 0)
 }
 
+/// True while review or integration work of a task is unfinished, or when the task is
+/// itself a workflow activity, so its lifecycle must not change.
+async fn workflow_protected(c: &mut SqliteConnection, id: &str) -> Result<bool, AppError> {
+    let protected: i64 = sqlx::query_scalar("SELECT (SELECT count(*) FROM workflow_activities wa WHERE wa.subject_task_id=? AND wa.state IN ('queued','active','recovery_required')) + (SELECT count(*) FROM workflow_subjects ws WHERE ws.task_id=? AND ws.phase IN ('review','integration')) + (SELECT count(*) FROM workflow_activities wa WHERE wa.activity_task_id=?)")
+        .bind(id).bind(id).bind(id).fetch_one(&mut *c).await?;
+    Ok(protected > 0)
+}
+
+/// True when nobody is working on an unfinished task: it holds no attempt (an expired one
+/// awaiting recovery counts as held) and no review or integration of it is in progress.
+async fn unfinished_and_idle(c: &mut SqliteConnection, id: &str) -> Result<bool, AppError> {
+    let free: i64 = sqlx::query_scalar("SELECT count(*) FROM tasks WHERE id=? AND lifecycle IN ('planned','open') AND current_attempt_id IS NULL AND archived_at IS NULL AND deleted_at IS NULL")
+        .bind(id).fetch_one(&mut *c).await?;
+    Ok(free > 0 && !workflow_protected(c, id).await?)
+}
+
+/// Cancels and archives an idle unfinished task on the service's own behalf, inside the
+/// caller's transaction, under the same protections as `cancel`. It is always archived,
+/// never deleted, so the recorded reason stays readable. False (and no change) when the
+/// task is finished or someone is working on it.
+pub(crate) async fn cancel_idle_by_service(
+    m: &mut Mutation,
+    p: &str,
+    id: &str,
+    reason: &str,
+) -> Result<bool, AppError> {
+    if !unfinished_and_idle(&mut m.tx, id).await? {
+        return Ok(false);
+    }
+    sqlx::query(
+        "UPDATE tasks SET lifecycle='canceled',archived_at=?,revision=revision+1 WHERE id=?",
+    )
+    .bind(m.now)
+    .bind(id)
+    .execute(&mut *m.tx)
+    .await?;
+    save_task_revision(m, p, id).await?;
+    sqlx::query("INSERT INTO events(project_id,actor_id,kind,record_id,data_json,created_at,credential_class) VALUES(?,?,'task.canceled',?,?,?,?)")
+        .bind(p).bind(&m.actor.id).bind(id)
+        .bind(json!({"reason": reason, "actor_id": m.actor.id}).to_string()).bind(m.now)
+        .bind(crate::credential_attributes::event_class(&m.actor))
+        .execute(&mut *m.tx).await?;
+    Ok(true)
+}
+
 async fn lifecycle_change(
     s: AppState,
     auth: Auth,
@@ -1218,9 +1263,7 @@ async fn lifecycle_change(
             "Release or resolve the current attempt before changing task lifecycle.",
         ));
     }
-    let protected: i64 = sqlx::query_scalar("SELECT (SELECT count(*) FROM workflow_activities wa WHERE wa.subject_task_id=? AND wa.state IN ('queued','active','recovery_required')) + (SELECT count(*) FROM workflow_subjects ws WHERE ws.task_id=? AND ws.phase IN ('review','integration')) + (SELECT count(*) FROM workflow_activities wa WHERE wa.activity_task_id=?)")
-        .bind(&id).bind(&id).bind(&id).fetch_one(&mut *m.tx).await?;
-    if protected > 0 {
+    if workflow_protected(&mut m.tx, &id).await? {
         return Err(AppError::conflict(
             "task_workflow_protected",
             "Resolve active review or integration work before changing task lifecycle.",

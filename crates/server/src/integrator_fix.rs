@@ -10,7 +10,11 @@
 //!   started after the report was created, the integrator says so
 //!   (`POST …/integrator/reports/{id}/target-passed`) and the service resolves
 //!   the report with a note naming the passing run, so it neither blocks
-//!   subjects nor waits for a human.
+//!   subjects nor waits for a human. The report's own fix task is canceled in
+//!   the same transaction unless someone is working on it; one left open that
+//!   way is replaced when the check fails again ([`retire_leftover`]). Another
+//!   failing run on the same tip reopens the resolved report
+//!   ([`reopen_for_new_failure`]).
 //! * A result whose check fails only because the target fails it too may
 //!   proceed when every input path the roster declares for the check is
 //!   identical in R and in the target tip X. The integrator records that
@@ -148,10 +152,100 @@ async fn insert_fix_task(
     Ok(id)
 }
 
-/// Opens the fix task for a report this call just stored, when it is a
-/// `target_failing` report naming its repository, branch and check and no
-/// unfinished fix task covers them. Returns the new task's id. A report that
-/// was already stored (a deduplicated replay) never reaches this function.
+/// The run a report's details attest as failing on the target, as
+/// `(run_id, run_attempt)`.
+fn failing_run(details: &Value) -> Option<(i64, i64)> {
+    let run = &details["target_result"];
+    Some((run["run_id"].as_i64()?, run["run_attempt"].as_i64()?))
+}
+
+/// Reopens `report` when it is a `target_failing` report that resolved itself
+/// and `details`, sent under its dedupe key, attest another failing run: the
+/// check failed again on the same tip after it passed there. The report then
+/// reads as recorded now with the new details, so only a pass that starts later
+/// resolves it, and [`open_for_report`] applies to it again. Returns the
+/// reopened row, or `None` (and changes nothing) for a replay of the run the
+/// report holds, a human's resolution and every other report.
+pub(crate) async fn reopen_for_new_failure(
+    m: &mut Mutation,
+    report: &SqliteRow,
+    details: &Value,
+) -> Result<Option<SqliteRow>, AppError> {
+    let held: Value = serde_json::from_str(report.get("details_json"))?;
+    let resolved_itself = is_target_failing(report.get("kind"), &held)
+        && report.get::<Option<&str>, _>("resolution_kind") == Some("automatic");
+    let another_run = failing_run(details).is_some_and(|run| Some(run) != failing_run(&held));
+    if !(resolved_itself && is_target_failing(report.get("kind"), details) && another_run) {
+        return Ok(None);
+    }
+    let id: String = report.get("id");
+    sqlx::query(
+        "UPDATE integrator_reports SET details_json=?,requires_human=?,created_at=?,\
+         resolved_at=NULL,resolved_by=NULL,resolution_note=NULL,resolution_kind=NULL WHERE id=?",
+    )
+    .bind(details.to_string())
+    .bind(details["blocks_subject"] == true)
+    .bind(m.now)
+    .bind(&id)
+    .execute(&mut *m.tx)
+    .await?;
+    Ok(Some(
+        sqlx::query("SELECT * FROM integrator_reports WHERE id=?")
+            .bind(&id)
+            .fetch_one(&mut *m.tx)
+            .await?,
+    ))
+}
+
+/// Cancels `task`, which covers a new failure's target and check, when its own
+/// report already resolved itself and nobody is working on it: it describes an
+/// earlier failure, and a supervisor may hold it. True when it was canceled.
+async fn retire_leftover(m: &mut Mutation, p: &str, task: &str) -> Result<bool, AppError> {
+    let report: Option<String> = sqlx::query_scalar(
+        "SELECT r.id FROM integrator_fix_tasks f JOIN integrator_reports r ON r.id=f.report_id \
+         WHERE f.task_id=? AND r.resolution_kind='automatic'",
+    )
+    .bind(task)
+    .fetch_optional(&mut *m.tx)
+    .await?;
+    let Some(report) = report else {
+        return Ok(false);
+    };
+    let reason = format!(
+        "Canceled automatically: integrator report {report} was resolved while this task was \
+         being worked on, and a new failure of the same check opens a new fix task."
+    );
+    crate::coordination::cancel_idle_by_service(m, p, task, &reason).await
+}
+
+/// Cancels the fix task that `report` opened, when it is unfinished and nobody
+/// is working on it; `note` names the passing run. Returns its id if canceled.
+async fn close_own_fix_task(
+    m: &mut Mutation,
+    p: &str,
+    report: &str,
+    note: &str,
+) -> Result<Option<String>, AppError> {
+    // A reopened report may have an earlier, canceled task besides the current one.
+    let task: Option<String> = sqlx::query_scalar(
+        "SELECT f.task_id FROM integrator_fix_tasks f JOIN tasks t ON t.id=f.task_id \
+         WHERE f.project_id=? AND f.report_id=? AND t.lifecycle IN ('planned','open') \
+         AND t.archived_at IS NULL",
+    )
+    .bind(p)
+    .bind(report)
+    .fetch_optional(&mut *m.tx)
+    .await?;
+    let Some(task) = task else { return Ok(None) };
+    let reason = format!("Nothing left to fix. Integrator report {report}: {note}");
+    let closed = crate::coordination::cancel_idle_by_service(m, p, &task, &reason).await?;
+    Ok(closed.then_some(task))
+}
+
+/// Opens the fix task for a report this call just stored or reopened, when it
+/// is a `target_failing` report naming its repository, branch and check and no
+/// unfinished fix task covers them. Returns the new task's id. A deduplicated
+/// replay of a stored report never reaches this function.
 pub(crate) async fn open_for_report(
     m: &mut Mutation,
     p: &str,
@@ -169,7 +263,9 @@ pub(crate) async fn open_for_report(
     if [target.0, target.1, target.2].contains(&"") {
         return Ok(None);
     }
-    if unfinished_fix_task(&mut m.tx, p, target).await?.is_some() {
+    if let Some(covering) = unfinished_fix_task(&mut m.tx, p, target).await?
+        && !retire_leftover(m, p, &covering).await?
+    {
         return Ok(None);
     }
     let id: String = report.get("id");
@@ -346,8 +442,10 @@ async fn target_passed(
             .bind(&id)
             .fetch_one(&mut *m.tx)
             .await?;
+    let closed = close_own_fix_task(&mut m, &p, &id, &note).await?;
     let value = json!({"id": id, "resolved": true, "resolution_note": note,
-        "resolution_kind": "automatic", "requires_human": requires_human == 1});
+        "resolution_kind": "automatic", "requires_human": requires_human == 1,
+        "closed_fix_task_id": closed});
     Ok(response(
         m.finish(value, Some(&p), "integrator.report_auto_resolved", &id)
             .await?,

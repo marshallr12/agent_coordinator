@@ -241,7 +241,9 @@ async fn insert_report(
 
 /// `POST …/integrator/reports`: records a finding once per dedupe key. A
 /// replay returns the stored row (including any resolution) and changes
-/// nothing, so it neither emits an event nor stores a mutation receipt.
+/// nothing, so it neither emits an event nor stores a mutation receipt. A new
+/// failing run under the key of a `target_failing` report that resolved itself
+/// is no replay: it reopens that report.
 async fn record_report(
     State(s): State<AppState>,
     auth: Auth,
@@ -258,10 +260,17 @@ async fn record_report(
     }
     require_integrator_project(&mut m.tx, &p).await?;
     require_references(&mut m.tx, &p, &input).await?;
-    let (row, created) = insert_report(&mut m, &p, &input).await?;
+    let (mut row, created) = insert_report(&mut m, &p, &input).await?;
+    let mut event = "integrator.report_recorded";
+    if !created
+        && let Some(reopened) =
+            crate::integrator_fix::reopen_for_new_failure(&mut m, &row, &input.details).await?
+    {
+        (row, event) = (reopened, "integrator.report_reopened");
+    }
     let automatic = crate::integrator_fix::automatic_report_ids(&mut m.tx, &p, m.now).await?;
     let (mut value, record) = (report_value(&row, &automatic)?, row.get::<String, _>("id"));
-    if !created {
+    if !created && event == "integrator.report_recorded" {
         return Ok(response(value));
     }
     if let Some(task) = crate::integrator_fix::open_for_report(&mut m, &p, &row).await? {
@@ -269,10 +278,7 @@ async fn record_report(
         value["fix_task_id"] = json!(task);
         value["requires_human"] = json!(false);
     }
-    Ok(response(
-        m.finish(value, Some(&p), "integrator.report_recorded", &record)
-            .await?,
-    ))
+    Ok(response(m.finish(value, Some(&p), event, &record).await?))
 }
 
 /// Why an open `rerun_refused` or `ci_not_started` report no longer needs a
