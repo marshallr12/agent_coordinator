@@ -996,7 +996,15 @@ reports and only a human resolves one.
   `target_failing` report because its check passed on the target tip `x` in a
   run that started after the report was created (otherwise `pass_not_fresh`),
   with a resolution note naming the run, `resolution_kind` `automatic`, and the
-  `requires_human` it was frozen with. Another kind or verdict is
+  `requires_human` it was frozen with. In the same transaction the fix task this
+  report opened is canceled and archived when it is `planned` or `open`, holds
+  no attempt (an expired one awaiting recovery counts as held) and has no review
+  or integration in progress; its `task.canceled` event's reason names the
+  report and the passing run, and the reply's `closed_fix_task_id` is its id,
+  otherwise `null`. A task being worked on is left alone; if it is still
+  unfinished and idle when a new `target_failing` report is stored for the same
+  repository, branch and check, it is canceled then and the report opens a new
+  one. Another kind or verdict is
   `report_not_resolvable`; a resolved report is `report_already_resolved`.
 - `POST /api/v1/projects/{project_id}/integrator/exemptions` with
   `{result_id, identity, check_name, r, x, report_id, inputs:[{path, r_blob,

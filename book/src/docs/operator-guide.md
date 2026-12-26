@@ -382,6 +382,13 @@ report, with a note naming the passing run (`POST …/integrator/reports/{id}/ta
 It then neither blocks subjects nor counts as requiring a human. `target_unverified`
 reports and every other report kind keep their human resolution.
 
+**Its fix task closes with it.** If nobody is working on the fix task that report
+opened, the service cancels and archives it in the same transaction, with a reason
+naming the report and the passing run, so no agent is launched with nothing to fix.
+A task with a current attempt, or with a review or integration in progress, is left
+to finish. If that work ends without landing, the task stays open: cancel it, or let
+the next failure of the same check on that branch replace it with a new fix task.
+
 **Candidates whose audit inputs did not change may land.** A required-check entry
 may declare the repository paths that are the check's **only** inputs:
 

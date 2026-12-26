@@ -8784,6 +8784,111 @@ async fn a_target_failing_report_resolves_itself_when_the_check_passes_later() {
     );
 }
 
+/// Stores a `target_failing` report for `check` failing on `x`.
+async fn failing_report(
+    f: &Fixture,
+    i: &Caller,
+    p: &str,
+    key: &str,
+    (check, x): (&str, &str),
+) -> Value {
+    fix_report(f, i, p, key, target_details("target_failing", check, x)).await
+}
+
+/// The lifecycle of task `id` and whether it is archived.
+async fn task_end(f: &Fixture, id: &Value) -> (String, bool) {
+    sqlx::query_as("SELECT lifecycle,archived_at IS NOT NULL FROM tasks WHERE id=?")
+        .bind(id.as_str().unwrap())
+        .fetch_one(&f.state.pool)
+        .await
+        .unwrap()
+}
+
+/// The reasons of task `id`'s cancellation events.
+async fn cancel_reasons(f: &Fixture, id: &Value) -> Vec<String> {
+    sqlx::query_scalar("SELECT json_extract(data_json,'$.reason') FROM events WHERE kind='task.canceled' AND record_id=?")
+        .bind(id.as_str().unwrap())
+        .fetch_all(&f.state.pool)
+        .await
+        .unwrap()
+}
+
+/// Moves the clock on a minute and returns a passing run's start time then.
+fn later(f: &Fixture) -> String {
+    f.clock.0.fetch_add(60_000, Ordering::SeqCst);
+    coordinator_core::timestamp(f.state.now())
+}
+
+#[tokio::test]
+async fn a_report_that_resolves_itself_closes_its_idle_fix_task() {
+    let f = Fixture::new().await;
+    let (p, _, _, i) = integrator_task(&f, "target-fix-close").await;
+    let failing = failing_report(&f, &i, &p, "k1", (CHECK, T0)).await;
+    let docs = failing_report(&f, &i, &p, "k2", ("Docs", T0)).await;
+    let (id, fix) = (failing["id"].as_str().unwrap(), &failing["fix_task_id"]);
+    let path = format!("/api/v1/projects/{p}/integrator/reports/{id}/target-passed");
+    let body = json!({"x": T0, "run_id": 5151, "run_attempt": 2, "conclusion": "success",
+        "started_at": later(&f)});
+    let first = call(f.app.clone(), &i, "POST", &path, "same-key", body.clone()).await;
+    assert_eq!(first.0, StatusCode::OK, "{}", first.1);
+    assert_eq!(&first.1["data"]["closed_fix_task_id"], fix);
+    let replay = call(f.app.clone(), &i, "POST", &path, "same-key", body).await;
+    assert_eq!(replay.1["data"]["closed_fix_task_id"], *fix, "{}", replay.1);
+    assert_eq!(task_end(&f, fix).await, ("canceled".into(), true));
+    let reasons = cancel_reasons(&f, fix).await;
+    assert_eq!(reasons.len(), 1, "a replay cancels nothing: {reasons:?}");
+    assert!(reasons[0].contains(id) && reasons[0].contains("run 5151 attempt 2"));
+    // Another check's task is untouched, and the next failure opens a new one.
+    let other = task_end(&f, &docs["fix_task_id"]).await;
+    assert_eq!(other, ("open".into(), false));
+    let again = failing_report(&f, &i, &p, "k3", (CHECK, R)).await;
+    assert!(again["fix_task_id"].is_string(), "{again}");
+    assert_ne!(again["fix_task_id"], *fix);
+}
+
+#[tokio::test]
+async fn a_claimed_fix_task_survives_the_resolution_until_the_next_failure() {
+    let f = Fixture::new().await;
+    let (p, _, _, i) = integrator_task(&f, "target-fix-claimed").await;
+    let failing = failing_report(&f, &i, &p, "k1", (CHECK, T0)).await;
+    let fix = failing["fix_task_id"].clone();
+    let task = fresh_task(&f, &p, &json!({"id": fix})).await;
+    let owner = f.claim(&f.a, &p, &task, 3).await;
+    let (status, v) = target_passed(&f, &i, &p, &failing["id"], &later(&f)).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["data"]["closed_fix_task_id"], Value::Null, "{v}");
+    assert_eq!(task_end(&f, &fix).await, ("open".into(), false));
+    // While it is claimed it still covers its target.
+    let covered = failing_report(&f, &i, &p, "k2", (CHECK, R)).await;
+    assert!(covered.get("fix_task_id").is_none(), "{covered}");
+    let attempt = owner["id"].as_str().unwrap();
+    let release = format!("/api/v1/projects/{p}/attempts/{attempt}/release");
+    let body =
+        json!({"generation": owner["generation"], "summary": "Nothing to fix.", "blocked": false});
+    let (status, v) = f.call(&f.a, "POST", &release, body).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    // Left over and idle, it is replaced by the next failure's task.
+    let next = failing_report(&f, &i, &p, "k3", (CHECK, &candidate(8))).await;
+    assert!(next["fix_task_id"].is_string(), "{next}");
+    assert_eq!(task_end(&f, &fix).await, ("canceled".into(), true));
+}
+
+#[tokio::test]
+async fn a_submitted_fix_task_is_not_disturbed_by_the_resolution() {
+    let f = Fixture::new().await;
+    let (p, _, _, i) = integrator_task(&f, "target-fix-submitted").await;
+    let failing = failing_report(&f, &i, &p, "k1", (CHECK, T0)).await;
+    let fix = failing["fix_task_id"].clone();
+    submit_fix_task(&f, &p, fix.as_str().unwrap()).await;
+    let (status, v) = target_passed(&f, &i, &p, &failing["id"], &later(&f)).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["data"]["closed_fix_task_id"], Value::Null, "{v}");
+    assert_eq!(task_end(&f, &fix).await, ("open".into(), false));
+    let covered = failing_report(&f, &i, &p, "k2", (CHECK, R)).await;
+    assert!(covered.get("fix_task_id").is_none(), "{covered}");
+    assert!(cancel_reasons(&f, &fix).await.is_empty());
+}
+
 #[tokio::test]
 async fn the_resolution_kind_migration_keeps_stored_flags_and_derives_only_what_is_certain() {
     let dir = tempfile::tempdir().unwrap();

@@ -340,6 +340,8 @@ defined by [PLAN.md](../PLAN.md); this document records current behavior.
   [operator guide](operator-guide.md#a-failing-target-must-not-stall-every-landing)).
   No roster entry declares inputs until the owner applies the documented roster
   change, and production deployment is a separate owner-directed step.
+  When a report resolves itself, its own fix task is canceled in the same
+  transaction unless someone is working on it.
 
 - A required check whose job CI never started (billing, spending limit, no
   runner) is no result for the integrator, not a failure: it revises no author
