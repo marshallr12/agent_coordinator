@@ -3886,7 +3886,7 @@ earlier commit's run or a run made as the owner is never counted as shown.
 | `check_egress` | In part | Through the installed broker the allowed route worked, and another host, port 22, loopback, an absolute URL and a forged version were each answered 403 (`run5/evidence/broker`). No launch could start a socket, and the candidate's connections were refused with 10013 (`run5/evidence/roles`; real launches in `run2/evidence/judge.txt`). With the policy removed or one filter gone, neither role gets a launch (`run9`: `policy-removed`, `policy-filter`) | **The policy's own effect: not shown**, since a launch without a network capability is refused either way. **The firewall service stopped: not repeated at this commit**; step 8e recorded that no launch is made then, and the owner accepted that as a refusal on 2026-12-09 |
 | `check_claude_launch`, `check_relay_probe`, shell execution | Demonstrated | Both roles worked through the brokers with a real provider (`run2`); a missing broker refuses the launch, both roles (`run9/evidence/no-egress`) | The launch shell refuses every Bash here-document, a finding below |
 | `check_claude_token`, `check_candidate_token`, reviewer isolation | In part | With the real token in the reviewer's harness, its candidate found none in its environment, files, processes or handles (`run2/evidence/judge.txt`). The registry rows used a synthetic value, with a control (`run5/evidence/roles`) | **The positive control on the reviewer's own harness: not taken.** It is an administrator's read of a live token, which the owner's approval did not name. The implementer's control was taken |
-| `check_push_kill`, `check_push_launch`, `check_live_helper` | In part | The right launch pushed its own ref; a wrong tree was refused; what a broker crash left was removed at the next start (`run5/evidence/broker`). A launch without current authority was refused (`run3/evidence/supervisor-crash`). Another launch's push pipe was refused (`run5/evidence/attack`) | **A reviewer launch refused by the installed broker: not probed.** A reviewer is given no push pipe, so it has nothing to ask |
+| `check_push_kill`, `check_push_launch`, `check_live_helper` | In part | The right launch pushed its own ref; a wrong tree was refused; what a broker crash left was removed at the next start (`run5/evidence/broker`, a launch of stand-in work without a harness). A launch without current authority was refused (`run3/evidence/supervisor-crash`). Another launch's push pipe was refused (`run5/evidence/attack`) | **A reviewer launch refused by the installed broker: not probed.** A reviewer is given no push pipe, so it has nothing to ask |
 | `check_push_key`, `check_attention_token` | In part | An implementer's launch could not read the key, the coordinator credentials or the provider tokens (`run5/evidence/attack`), and neither role could change the key or the credentials (`run6`). The egress service was refused the key (`run2/evidence/round-logs/egress-service.log`) | Reads by a reviewer's launch, and by the runners' accounts, rest on access lists only. No attention token exists on Windows |
 | `check_apparmor_bwrap`, group/tool access | Demonstrated for an implementer's launch | 18 process rows, the start of a service, the scheduler and the token routes refused (`run5/evidence/attack`); no launch without the boundary (`run9/evidence/policy-removed`) | The same attempts from a reviewer's launch: not probed |
 | `check_browser_install`, `check_pinned_shell`, `check_browser` | Recorded refusal | The supervisor says a browser is unsupported and stops; no launch (`run9/evidence/browser`) | No browser exists on Windows. The owner decided on 2026-12-17 that the refusal meets the row |
@@ -3924,14 +3924,19 @@ because the kit had started it in a console, so that one test program was
 stopped and run again without one.
 
 **The interruptions.** Each is one round with the real coordinator loop and a
-Claude launch, but for the rows that say otherwise. In none were there two
-launches of one task at once, a second claim before the first was released, or
-a submission from an interrupted launch.
+Claude launch, but for the rows that say otherwise. The launch interrupted was
+an implementer's in every planned round. In none were there two launches of
+one task at once, a second claim before the first was released, or a
+submission from an interrupted launch.
 
 | Event | What happened | Evidence |
 | --- | --- | --- |
 | Stop | The runner refuses to stop under a launch; the supervisor drained it, released the attempt and stopped with exit 0 | `run3` `stop` |
-| Child, runner and supervisor crash | Each interrupted launch was settled and released once; after the supervisor's crash the task was taken again, handed in and reviewed | `run3` |
+| Crash of the child, of the implementer's runner and of the supervisor | Each interrupted launch was settled and released once; after the supervisor's crash the task was taken again, handed in and reviewed | `run3` |
+| Crash of the publication broker; stand-in work, no coordinator task and no harness | Windows started it again after 60 s, and its start removed the launch's repository; the launch's next push was not accepted | `run5` `broker` |
+| **Crash of the egress broker** | **Not shown**: never run at this commit. `run9` `no-egress` stopped it before a launch, which was then refused | |
+| **Crash of the publication broker under the real loop and a harness launch** | **Not shown** | |
+| **Crash of the reviewer's runner, and any planned interruption of a reviewer's launch** | **Not shown.** Two reviewers' launches were stopped with the supervisor by faults of the kit, not as a round; each review was then taken again and decided | `run8` `restart`, `run11` `planted-attempt2` |
 | Update killed at each of its nine stages, and its undo killed; no launch | The next run finished or undid it each time and left no record | `run4` `idle-1` to `idle-9`, `undo` |
 | Update during a launch, three killed and one not | The launch was drained and released, nothing handed in; the next run undid the killed ones | `run4` `launch-*` |
 | Network lost for 150 s, and for 830 s, longer than the lease | The first launch ran on and handed in; the second lost its lease, was settled and handed in nothing | `run7` |
@@ -3968,10 +3973,10 @@ second run worked as expected after it.
 | --- | --- | --- |
 | 1. A reviewed design | Written: this chapter, each part reviewed with its task | |
 | 2. Real build and adversarial probes before unattended execution | In part | Clipboard and atoms within a role; the rename race and handle-relative operations |
-| 3. Native services without WSL that keep the coordinator's contracts, Linux kept | Demonstrated by the rounds above; the Linux gate is in the task's submission | |
+| 3. Native services without WSL that keep the coordinator's contracts, Linux kept | In part: shown by the rounds above for the interruptions that were run; the Linux gate is in the task's submission | The crashes named in criterion 6 |
 | 4. Reviewer's candidate without any credential; real command paths; unsupported combinations fail closed | In part | The positive control on the reviewer's harness |
-| 5. Brokers enforce policy; key access denied; policy loss opens nothing | In part | The policy's own effect; the firewall service stopped, at this commit; a reviewer's push request; reads of the key by a reviewer's launch |
-| 6. Host acceptance: boot, logoff, crashes, stop, reboot, drain, cleanup, caps, quiet hours | Demonstrated, with the findings below | |
+| 5. Brokers enforce policy; key access denied; policy loss opens nothing | In part | The policy's own effect; the firewall service stopped, at this commit; a reviewer's push request; reads of the key by a reviewer's launch; a crash of the egress broker, and one of the publication broker under a harness launch |
+| 6. Host acceptance: boot, logoff, crashes, stop, reboot, drain, cleanup, caps, quiet hours | In part, with the findings below | Crashes of the egress broker, of the publication broker under the real loop and a harness, and of the reviewer's runner; interruptions of a reviewer's launch. Caps and quiet hours were shown with stand-in work |
 | 7. An idempotent installer and documentation | Demonstrated, with the update finding below | Drift other than the policy's was not repeated at this commit |
 | 8. A full acceptance report | **Not met: this is a blocker report** | Every open row |
 
@@ -3987,8 +3992,14 @@ owner's decision to accept the row as it is:
    and reads of the push key tried by one and by the runners' accounts.
 6. The limits of rows classed as demonstrated: the attacks of `run5/evidence/attack`
    ran from an implementer's launch only, and not from a reviewer's; and that a
-   candidate's `CLAUDE.md` is not read has no proof from a launch.
+   candidate's `CLAUDE.md` is not read has no proof from a launch. In `run6`
+   the control that the push key is there failed, as that row says.
 7. Installer drift other than the policy's, at the commit under test.
+8. Service crashes that were not run with the real loop and a harness launch:
+   of the egress broker (not run at all), of the publication broker (run with
+   stand-in work only) and of the reviewer's runner; and the interruptions
+   above aimed at a reviewer's launch. Caps and quiet hours were shown with
+   stand-in work only.
 
 **Findings of the host.**
 
@@ -4014,8 +4025,10 @@ pinned on the parent as coordinator artifact
 `2fe00ddc-34ab-432f-bb2f-1c0de5959749`) and on this task as
 `6b3d3144-da52-44c3-b65b-8d58626f22bf` (job
 `a0dada66-5fec-41e3-baf7-9890e3b38a9c`); both were downloaded again and their
-hashes checked. `MAP.md` leads from each row to its files;
-the report in the archive is an earlier draft of this section. The archive is a
+hashes checked. `MAP.md` leads from each row to its files.
+The report in the archive is an earlier draft of this section, and where
+`MAP.md` calls the crashes "Shown", the table of interruptions above is what
+holds. The archive is a
 sanitized copy: the owner's names and private instructions are replaced, and
 the programs (their SHA-256 are in `BINARIES.txt`) and `run12`'s traces and
 process lists of the whole PC are left out (`SANITIZED.txt`). The kit and the

@@ -277,7 +277,9 @@ defined by [PLAN.md](../PLAN.md); this document records current behavior.
   parity map's 14 rows 6 are demonstrated, four of them with a stated
   limit, 2 are met by the owner's decisions and 6 are shown in part. Not shown are, among others, the
   positive control on the reviewer's harness, clipboard and atoms between
-  launches of one role, a rename race, and the network policy's own effect.
+  launches of one role, a rename race, the network policy's own effect, and crashes of the egress
+  broker, of the reviewer's runner, and of the publication broker under a
+  harness launch.
   **No Windows host is admitted**, the host was uninstalled afterwards, and
   the parent task stays incomplete. See
   [step 8h](windows-host-design.md#step-8h-host-acceptance-report-2026-12-27).
