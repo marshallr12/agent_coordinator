@@ -345,7 +345,8 @@ tasks show --json` and the MCP task tools, which return the same task object)
 carries `opened_at`: the RFC 3339 time the task became open (claimable), or `null`
 while it is planned. A task created open has `opened_at` equal to `created_at`; a
 task created `planned` takes the time of the edit that admits it (`planned: false`,
-including a human's release of a task the weekly budget held). It is set once, in
+including a human's release of a task a weekly limit held, and the service's own
+admission of one when a new week starts). It is set once, in
 the same transaction as the admission, and never changed by later edits that leave
 the task open, by an unblock, by a review that returns the task for revision, by
 dependency completion or by a claim; editing an open task back to `planned` clears
@@ -390,11 +391,13 @@ schedule in the same transaction, a restart repeats nothing. A restored service 
 due tasks only after restore reconciliation (and any clock reconciliation) completes, then
 once. An opened task is claimable only when it is otherwise ready: unmet dependencies,
 required children, a pending scoped decision or a block hold it as for any open task. The
-weekly agent-task budget still applies to an agent-origin task without an admission class:
-opening takes a place of the project's ISO-week budget, unless the task already holds one
-this week, and when the budget is spent the task stays planned, `held_by_budget` is true,
-a `task.schedule_held` event records it once and the digest lists it. The service tries it
-again when the next ISO week begins; a human can release it earlier with an edit.
+weekly agent-task limits still apply to an agent-origin task without an admission class
+(see *Task origin and admission*): opening takes a place of the limit its `human_delivered`
+mark puts it under, unless the task already holds one this week, and when that limit is
+spent the task stays planned, `held_by_budget` is true, a `task.schedule_held` event records
+it and the digest lists it. The service tries a supervisor-eligible task again when the next
+ISO week begins; a human-delivered one waits for a human. A human can release either with an
+edit.
 
 **Unparking a task.** `POST /api/v1/projects/{project_id}/tasks/{task_id}/unpark`
 with `{"reason"}` (1–4096 bytes) releases an open task the revise limit parks for
@@ -459,26 +462,63 @@ receipt fingerprint.
 **Task origin and admission.** `POST /api/v1/projects/{project_id}/tasks` accepts an optional `admission_class`
 (`revert`, `fix_target`, `deflake` or `refusal_fix`; anything else is a 400).
 Every task view carries `origin` (`human`, `agent` or `service`), `admission_class`
-(or null) and `held_by_budget` (true while a budget-held task is still planned).
-An agent-created task without a class is admitted only while fewer than N
-agent-originated tasks were admitted in the current ISO week (UTC, Monday
-through Sunday) in the task's own project (the budget is per project);
-otherwise it is created `planned`. The
-creation response then adds `admission`: `origin`, `admission_class`, `held`,
-`weekly_budget` (`limit`, `admitted_this_week`, `week_start`) and, when held,
-`reason`. The reason says that a human must release the task and that the week
-rolling over does not admit it. A task held at creation has no `not_before`, so it stays
-`planned` with `held_by_budget` true until a human edits it to `planned: false`; only a
-held task that has a `not_before` is tried again, when the next ISO week starts (see
-the scheduled opening above). Objectives are tasks and follow the same rule. Human-created tasks,
-tasks with a class and tasks created `planned` are never held and do not use
-the budget. Service-created reverts (`revert`) and the follow-up of a revise
-that lost to a landed push (`fix_target`) set their class; a re-land is
-created planned without one. An agent's task-definition edit cannot release a
-held task (`details.gate` `admission_budget`); a human's edit with
-`planned: false` can. N defaults to 14 and is set with
-`--agent-task-weekly-budget` or `COORDINATOR_AGENT_TASK_WEEKLY_BUDGET` (0
-through 10000).
+(or null), `held_by_budget` (true while a held task is still planned) and `held_by_limit`
+(`human_delivered` or `supervisor_eligible`, the limit that held it; `null` otherwise).
+
+**Weekly limits.** An agent-created task without a class counts against one of two
+limits, each per project and ISO week (UTC, Monday through Sunday), counted apart:
+
+| Limit | Tasks | Default | Service setting |
+|---|---|---|---|
+| `human_delivered` | marked `human_delivered` | 14 | `--human-task-weekly-budget`, `COORDINATOR_HUMAN_TASK_WEEKLY_BUDGET` |
+| `supervisor_eligible` | all others | 100 | `--supervisor-task-weekly-budget`, `COORDINATOR_SUPERVISOR_TASK_WEEKLY_BUDGET` |
+
+Each setting is 0 through 10000. The older `--agent-task-weekly-budget`
+(`COORDINATOR_AGENT_TASK_WEEKLY_BUDGET`) stands in for whichever of the two has no setting
+of its own, so a deployment that sets only it keeps that number as the limit of each kind
+(0 still holds every unclassed agent task). The two are counted apart, so such a
+deployment can admit up to that number of each.
+
+A task is admitted while its limit has room; otherwise it is created `planned`. The creation
+response adds `admission`: `origin`, `admission_class`, `held`, `weekly_budget` (`kind`,
+the limit that applies; `limit`; `admitted_this_week`; `week_start`) and, when held,
+`reason`, which names the limit. Objectives are tasks and follow the same rule, as
+supervisor-eligible. Human-created tasks, tasks with a class and tasks created `planned`
+are never held and take no place at creation. Service-created reverts (`revert`) and the
+follow-up of a revise that lost to a landed push (`fix_target`) set their class; a re-land
+is created planned without one.
+
+**Held tasks.** Once a new ISO week has started, the service admits the supervisor-eligible
+tasks held in an earlier week, oldest first, up to that week's limit, at the same times it
+opens scheduled tasks (before any authenticated request, at startup and every minute). Each
+gets a new revision and a `task.admitted_by_budget` event (the creator as actor,
+`opened_by: "service"`, `limit`, `held_at`, `origin` and the revisions). The admission
+clears the hold in the same transaction, so a restart admits nothing twice. Those that do
+not fit stay held until a later week; raising a limit does not admit them sooner. A held
+task with a `not_before` follows its schedule instead (above). A held human-delivered task
+stays `planned` until a human edits it to `planned: false`, or gives it a new `not_before`,
+which ends the hold and applies the limit again at that time. Cancel or archive a held
+task that should not run.
+
+**Changing the mark, and agent edits.** A place once taken is not given back. When an agent
+session marks an open task `human_delivered`, the task takes a place of the human-delivered
+limit, and when a granted agent's edit opens a planned task it takes a place of the limit it
+falls under; with no room the change is refused (403, `details.gate` `admission_budget`)
+and nothing changes. A task already holding that limit's place this week takes no second
+one. Marking a held task leaves it held. A human who
+clears the mark of a held task makes it supervisor-eligible, so the rule for those admits it:
+at once if it was held in an earlier week and the limit has room. An agent cannot release a held task or set, change
+or clear its `not_before` (same gate), and only a human can clear a mark. A human's edit or
+mark is never refused by a limit and takes no place.
+
+**Per-project limits.** `GET /api/v1/projects/{project_id}/admission-budget` (any
+authenticated reader) returns `week_start` and, under `human_delivered` and
+`supervisor_eligible`, the `limit` in force, `admitted_this_week`, the project's `override`
+(or `null`) and the `service_limit`. `PUT` on the same path with
+`{"human_delivered": 20, "supervisor_eligible": null}` sets the overrides; both fields are
+required, `null` uses the service setting, and each value is 0 through 10000. Only a human
+may (403 for every agent credential, supervised and integrator ones included). It records a
+`project.admission_budget_set` event with the previous values.
 
 A human or the service may set any class. An agent may set `revert`,
 `fix_target` or `deflake` only with `admission_evidence` that the service
@@ -553,10 +593,12 @@ longer parked. Open human-required integrator reports are the other items; each
 carries `task_title`, the title of the task its report names (`null` when it names
 none). Wherever the digest text mentions a task, the title comes first and the id
 follows in parentheses. The digest
-also carries `held_agent_tasks` (the project's agent-created tasks the weekly
-admission budget held as planned, oldest first: `task_id`, `title`, `priority`,
-`held_at` and `not_before`, which is `null` when the task is not scheduled) and `agent_task_weekly_budget` (the project's own `limit`, `admitted_this_week` and
-`week_start`), and
+also carries `held_agent_tasks` (the project's agent-created tasks a weekly
+limit held as planned, oldest first: `task_id`, `title`, `priority`,
+`held_at` (the last time a limit held it), `held_by_limit`, `human_delivered` and
+`not_before`, which is `null` when the task is not scheduled) and `agent_task_weekly_budget`
+(`week_start` and, under `human_delivered` and `supervisor_eligible`, what
+`GET …/admission-budget` returns for that limit), and
 `last_read_at`, when it was last read (`null` if never).
 Reads are recorded in two ways only. A human opening the digest in the dashboard
 sends `POST /api/v1/projects/{project_id}/digest/read` (`{}`, an idempotent
@@ -1352,9 +1394,9 @@ only what hosts report, per project, attributed to the reporting principal and
   planned, scheduled tasks (`not_before` set; not archived, deleted or canary)
   in `not_before`, then id order: `count` (all of them), `within_7_days` (those
   opening after now and no later than seven days from now), `overdue` (those
-  whose `not_before` has passed, which a weekly agent-task budget is holding),
+  whose `not_before` has passed, which a weekly agent-task limit is holding),
   `items` (up to 100, each with `task_id`, `title`, `origin`, `not_before`,
-  `not_before_by` and `held_by_budget`) and `truncated`. Stalls have no
+  `not_before_by`, `held_by_budget` and `held_by_limit`) and `truncated`. Stalls have no
   recorded start, so
   they are not part of `human_required`; the digest reports the current ones.
   Reads accept any authenticated reader.

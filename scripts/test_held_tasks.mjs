@@ -6,7 +6,7 @@
 // queue and on task detail, the digest section (title, id, held time, retry note), that Release sends one
 // detail GET and then one PATCH with the unchanged definition and planned:false (no not_before), that the
 // task then shows as open, that a 409 conflict reloads the page and shows the current state, and that an
-// agent sees no Release button. Only Node's standard library and Chrome are used.
+// agent sees no Release button. It also saves a project's weekly limits from the project settings. Only Node's standard library and Chrome are used.
 import { createServer } from 'node:http';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -29,12 +29,13 @@ const makeTask = (id, title, extra = {}) => ({
   acceptance_criteria: [`${title} works`], depends_on: [], ...extra,
 });
 const tasks = new Map([
-  ['h1', makeTask('h1', 'Held plain', { held_by_budget: true, budget_held_at: '2026-12-01T10:00:00Z', depends_on: ['n1'] })],
-  ['h2', makeTask('h2', 'Held and scheduled', { held_by_budget: true, budget_held_at: '2026-12-02T10:00:00Z', not_before: '2026-12-01T09:00:00Z' })],
-  ['h3', makeTask('h3', 'Held for the agent check', { held_by_budget: true, budget_held_at: '2026-12-03T10:00:00Z' })],
+  ['h1', makeTask('h1', 'Held plain', { held_by_budget: true, held_by_limit: 'human_delivered', human_delivered: true, budget_held_at: '2026-12-01T10:00:00Z', depends_on: ['n1'] })],
+  ['h2', makeTask('h2', 'Held and scheduled', { held_by_budget: true, held_by_limit: 'supervisor_eligible', budget_held_at: '2026-12-02T10:00:00Z', not_before: '2026-12-01T09:00:00Z' })],
+  ['h3', makeTask('h3', 'Held for the agent check', { held_by_budget: true, held_by_limit: 'supervisor_eligible', budget_held_at: '2026-12-03T10:00:00Z' })],
   ['n1', makeTask('n1', 'Ordinary open task', { lifecycle: 'open', work_status: 'ready' })],
 ]);
 const calls = [];
+const limits = { puts: [], overrides: { human_delivered: 3, supervisor_eligible: null } };
 const hits = new Map();
 const hitCount = (needle) => [...hits].filter(([key]) => key.includes(needle)).reduce((sum, [, count]) => sum + count, 0);
 // A task the next PATCH finds already changed by someone else (a conflict, after which it is open).
@@ -48,8 +49,8 @@ function json(response, data, status = 200) {
 const held = () => [...tasks.values()].filter((task) => task.held_by_budget && task.lifecycle === 'planned');
 const digest = () => ({
   window_hours: 24, last_read_at: null, hri: { items: [] }, proceeded_decisions: [], pending_reversible_decisions: [],
-  held_agent_tasks: held().map((task) => ({ task_id: task.id, title: task.title, priority: task.priority, held_at: task.budget_held_at, not_before: task.not_before })),
-  agent_task_weekly_budget: { limit: 14, admitted_this_week: 14, week_start: '2026-11-30T00:00:00Z' },
+  held_agent_tasks: held().map((task) => ({ task_id: task.id, title: task.title, priority: task.priority, held_at: task.budget_held_at, held_by_limit: task.held_by_limit, human_delivered: task.human_delivered, not_before: task.not_before })),
+  agent_task_weekly_budget: { week_start: '2026-11-30T00:00:00Z', human_delivered: { limit: 14, admitted_this_week: 14 }, supervisor_eligible: { limit: 100, admitted_this_week: 100 } },
 });
 
 async function route(request, response) {
@@ -70,6 +71,11 @@ async function route(request, response) {
   if (rest === '/tasks') return json(response, { items: [...tasks.values()].map(({ depends_on, ...row }) => row), next_cursor: null });
   if (rest === '/digest') return json(response, digest());
   if (rest === '/digest/read') return json(response, {});
+  if (rest === '/admission-budget') {
+    if (request.method === 'PUT') { const body = await readBody(request); limits.puts.push(body); limits.overrides = body; }
+    const use = (kind, service) => ({ limit: limits.overrides[kind] ?? service, override: limits.overrides[kind], service_limit: service, admitted_this_week: 2 });
+    return json(response, { week_start: '2026-11-30T00:00:00Z', human_delivered: use('human_delivered', 14), supervisor_eligible: use('supervisor_eligible', 100) });
+  }
   const match = rest.match(/^\/tasks\/([^/]+)$/);
   if (match) {
     const id = decodeURIComponent(match[1]), task = tasks.get(id);
@@ -174,8 +180,8 @@ async function main() {
     await openPage();
 
     // ---- Queue rows -------------------------------------------------------------------------------
-    assert(await rowPills('Held plain') === 'code/agent/held-by-budget', `Held row pills were ${await rowPills('Held plain')}.`);
-    assert(await rowPills('Held and scheduled') === 'code/agent/held-by-budget', 'A scheduled held task lost its badge.');
+    assert(await rowPills('Held plain') === 'code/agent/human-delivered/held: human-delivered limit', `Held row pills were ${await rowPills('Held plain')}.`);
+    assert(await rowPills('Held and scheduled') === 'code/agent/held: supervisor-eligible limit', 'A scheduled held task lost its badge.');
     assert(await rowPills('Ordinary open task') === 'code/agent', `An ordinary task showed ${await rowPills('Ordinary open task')}.`);
 
     // ---- Task detail ------------------------------------------------------------------------------
@@ -195,8 +201,9 @@ async function main() {
     await openDigest(3);
     const lines = await evaluate("[...document.querySelectorAll('#digest-content .digest-held-task')].map((line) => line.textContent.replace(/\\s+/g, ' ').trim())");
     assert(lines.length === 3, `The digest listed ${lines.length} held tasks.`);
-    assert(lines[0].startsWith('Held plain (task h1), held at ') && lines[0].includes('Not scheduled') && lines[0].includes('a human must release it'), `Unscheduled line was "${lines[0]}".`);
-    assert(lines[1].startsWith('Held and scheduled (task h2), held at ') && lines[1].includes('tries it again after each ISO week starts') && !lines[1].includes('a human must release it'), `Scheduled line was "${lines[1]}".`);
+    assert(lines[0].startsWith('Held plain (task h1), held by the weekly human-delivered agent-task limit at ') && lines[0].includes('a human must release it'), `Human-delivered line was "${lines[0]}".`);
+    assert(lines[2].includes('held by the weekly supervisor-eligible agent-task limit at ') && lines[2].includes('new ISO week') && !lines[2].includes('a human must release it'), `Unscheduled supervisor-eligible line was "${lines[2]}".`);
+    assert(lines[1].startsWith('Held and scheduled (task h2), held by the weekly supervisor-eligible agent-task limit at ') && lines[1].includes('tries it again after each ISO week starts') && !lines[1].includes('a human must release it'), `Scheduled line was "${lines[1]}".`);
     assert(await evaluate("document.querySelectorAll('#digest-content .digest-held-task time').length") === 3 + 1, 'The held times and the retry time are not <time> elements.');
     assert(await releaseButtons('#digest-content .digest-held-task button') === 3, 'A human did not get a Release button per held task.');
 
@@ -214,7 +221,7 @@ async function main() {
     assert(tasks.get('h1').lifecycle === 'open', 'The fixture task did not open.');
     await click('#digest-back');
     await openPage();
-    assert(await rowPills('Held plain') === 'code/agent', 'The released task still showed the badge.');
+    assert(await rowPills('Held plain') === 'code/agent/human-delivered', 'The released task still showed the badge.');
     const status = await evaluate("[...document.querySelectorAll('#tasks-list .task-row')].find((item) => item.textContent.includes('Held plain')).querySelector('.status-badge').textContent");
     assert(/ready|open/i.test(status), `The released task showed status "${status}".`);
 
@@ -234,6 +241,17 @@ async function main() {
     assert(hitCount('GET /api/v1/projects/p1/tasks/h2') >= detailReads + 2, 'A 409 did not reload the task.');
     assert((await alertText()).includes('changed'), `The conflict was not shown: "${await alertText()}".`);
     assert(await evaluate("document.querySelector('#detail-status').textContent.length > 0"), 'The reloaded task showed no status.');
+
+    // ---- A human's per-project limits: an empty field is the service setting -------------------------------
+    await openPage();
+    await click('#admission-budget-button');
+    await waitPage("document.querySelector('dialog[open] h2')?.textContent === 'Weekly agent-task limits'", 'the limits dialog');
+    const fields = () => evaluate("['human_delivered', 'supervisor_eligible'].map((name) => document.querySelector('dialog[open] [name=' + name + ']').value)");
+    assert(same(await fields(), ['3', '']), `The dialog showed ${JSON.stringify(await fields())}.`);
+    assert(await evaluate("document.querySelector('dialog[open]').textContent.includes('service setting 100')"), 'The dialog did not show the service setting.');
+    await evaluate("(() => { const dialog = document.querySelector('dialog[open]'); dialog.querySelector('[name=human_delivered]').value = ''; dialog.querySelector('[name=supervisor_eligible]').value = '250'; dialog.querySelector('button[type=submit]').click(); })()");
+    await waitPage("document.querySelector('#global-alert').textContent.includes('Weekly limits saved')", 'the saved limits');
+    assert(same(limits.puts, [{ human_delivered: null, supervisor_eligible: 250 }]), `The limits sent were ${JSON.stringify(limits.puts)}.`);
 
     // ---- An agent sees no Release -----------------------------------------------------------------------
     actor.kind = 'agent'; actor.role = 'agent';

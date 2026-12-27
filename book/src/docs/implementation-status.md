@@ -513,7 +513,7 @@ defined by [PLAN.md](../PLAN.md); this document records current behavior.
   `localStorage` (`agent-coordinator.task-sort`) and falls back to the default
   when storage is unavailable. `scripts/test_task_sort.mjs` covers it.
 - Scheduled openings in the dashboard: a planned task row with `not_before`
-  says "Opens <time>" (or "Scheduled, held by the weekly agent-task budget"), the
+  says "Opens <time>" (or "Scheduled, held by" the weekly limit that holds it), the
   **Next scheduled opening** sort puts scheduled planned tasks soonest first and
   the rest last, a line above the queue counts the planned tasks opening in the
   next 7 days from the loaded list and its button applies Status Planned and that
@@ -709,8 +709,8 @@ defined by [PLAN.md](../PLAN.md); this document records current behavior.
   dashboard edit dialog or `tasks edit`; migration `0050`). When the service clock passes it
   the service opens the task itself (task revision and `task.opened_by_schedule` event, the
   scheduler as actor, `opened_at` the opening time), before any authenticated request, at
-  startup and every minute; the weekly agent-task budget still holds an agent-origin task
-  (`task.schedule_held`, retried the next ISO week). See the API contract. A human can also use
+  startup and every minute; the weekly agent-task limits still hold an agent-origin task
+  (`task.schedule_held`; a supervisor-eligible one is retried the next ISO week). See the API contract. A human can also use
   the Task queue's *Schedule openings…* dialog to set, move or clear the openings of several
   planned tasks at once, by hand or from a first time plus spacing. It adds no endpoint: for each
   checked task, one at a time, it reads the task, skips it if its revision or ownership changed
@@ -727,18 +727,20 @@ defined by [PLAN.md](../PLAN.md); this document records current behavior.
 - Admission control (P6): tasks record their `origin` (`human`, `agent` or
   `service`) and may carry an `admission_class` (`revert`, `fix_target`,
   `deflake`, `refusal_fix`); service-created reverts and revise follow-ups set
-  it. An agent-created task without a class is admitted only while fewer than
-  14 (`--agent-task-weekly-budget`; raised from 5 on 2026-10-30) agent-originated tasks were admitted in the
-  task's own project in the current ISO week (the budget is per project, so one
-  project's tasks never use another's); later ones are created `planned`, the
-  response says why (a human must release the task; the week rolling over does
-  not admit it, and only a held task with a `not_before` is retried each ISO
-  week), and `GET .../digest` lists them as `held_agent_tasks`, each with its
-  `not_before` (`null` when unscheduled). The dashboard shows a held-by-budget
-  badge in the queue and on task detail, lists the held tasks in the digest and
-  gives a human a Release button that reads the task and sends the unchanged
-  definition with `planned: false` (a conflict reloads);
-  `scripts/test_held_tasks.mjs` covers it. Human tasks and classed tasks are never held. Humans and the service may set
+  it. An agent-created task without a class counts against one of two weekly limits,
+  per project and ISO week: 14 human-delivered tasks (`COORDINATOR_HUMAN_TASK_WEEKLY_BUDGET`)
+  and 100 supervisor-eligible ones (`COORDINATOR_SUPERVISOR_TASK_WEEKLY_BUDGET`); the older
+  `COORDINATOR_AGENT_TASK_WEEKLY_BUDGET` stands in for whichever is not set. A human may
+  override either for one project (`GET`/`PUT .../admission-budget`, and *Weekly limits* in
+  project settings). Later tasks are created `planned`; the response, task views
+  (`held_by_limit`), digest (`held_agent_tasks`, each with its `not_before`) and dashboard
+  name the limit. The service admits held supervisor-eligible tasks oldest first once a new
+  ISO week has started; held human-delivered ones wait for a human. An agent's
+  human-delivered mark on an open task, or a granted agent's edit opening a planned one,
+  needs a place of the limit. The dashboard shows a held badge in the queue and on task
+  detail, lists the held tasks in the digest and gives a human a Release button that reads
+  the task and sends the unchanged definition with `planned: false` (a conflict reloads);
+  `scripts/test_held_tasks.mjs` covers it and the limits dialog. Human tasks and classed tasks are never held. Humans and the service may set
   any class; an agent may set one only with `admission_evidence` the service
   verifies (a landed result for `revert`, a failed check receipt or
   `fix_target` report for `fix_target`, a `flaky` report for `deflake`) or when
@@ -749,9 +751,10 @@ defined by [PLAN.md](../PLAN.md); this document records current behavior.
   (403) unless the creator is an agent principal named in `--canary-principals`
   (`COORDINATOR_CANARY_PRINCIPALS`), and a canary task neither uses nor is held
   by the budget (`tasks.budget_exempt`). Server tests in `tests/attention.rs`
-  cover seven canary tasks in a week leaving the budget untouched, an
+  cover each limit reached while the other has room, the overrides and who may set them,
+  admission at a new week across a restart, mark changes, the migration, seven canary tasks in a week leaving the budget untouched, an
   ordinary agent being refused, each fix class refused without evidence,
-  admitted with it and set by a human, and two projects each admitting 14 tasks (the default budget) with
+  admitted with it and set by a human, and two projects each admitting 14 tasks with
   a 15th held in only one of them.
 - Artifact links and streaming uploads with exact size/SHA-256, configurable quota
   and disk reserve, bounded concurrency, explicit expiry/deletion metadata, and

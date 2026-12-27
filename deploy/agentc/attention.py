@@ -233,7 +233,11 @@ def render_digest(data, ack_url=None):
     if held:
         lines += ["", f"Agent tasks held by the weekly budget ({len(held)}):"]
         for item in held:
-            lines.append(f"  - {item['title']} (task {item['task_id']}; edit it to release it)")
+            limit = item.get("held_by_limit")
+            by = f"held by the {limit.replace('_', '-')} limit; " if limit else ""
+            when = ("admitted when a new week has room, or edit it to release it"
+                    if limit and not item.get("human_delivered") else "edit it to release it")
+            lines.append(f"  - {item['title']} (task {item['task_id']}; {by}{when})")
     lines += ["", f"Human-required interventions: {hri['count']} "
                   f"({hri['stalled_tasks']} stalled tasks)"]
     for item in hri["items"]:

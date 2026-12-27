@@ -302,6 +302,7 @@
   const mutationOperation = (path, method) => {
     if (method === 'POST' && /\/projects\/[^/]+\/(archive|restore)$/.test(path)) return 'project_archive';
     if (method === 'POST' && /\/projects\/[^/]+\/tasks\/[^/]+\/archive$/.test(path)) return 'archive_completed_task';
+    if (method === 'PUT' && /\/projects\/[^/]+\/admission-budget$/.test(path)) return 'admission_budget';
     if (['POST', 'PUT', 'PATCH'].includes(method) && /\/projects\/[^/]+\/(workflow-policy|policy|workflow-activities\/[^/]+\/[^/]+|tasks\/[^/]+\/workflow\/reopen)$/.test(path)) return 'workflow_change';
     if (['POST','PATCH'].includes(method) && /\/projects\/[^/]+\/(knowledge|decisions|artifacts|imports)(\/|$)/.test(path)) return 'shared_change';
     if (['POST','PATCH','DELETE'].includes(method) && /\/projects\/[^/]+\/(objectives|claims|attempts|tasks)(\/|$)/.test(path)) return 'operator_work';
@@ -570,6 +571,7 @@
     if (operation === 'resolve_integrator_report') return async () => { state.projectId = context.projectId || state.projectId; openReports(); setGlobalAlert('Report resolution recorded. Review the current reports.', 'success'); };
     if (operation === 'bulk_resolve_integrator_reports') return async () => { state.projectId = context.projectId || state.projectId; openReports(); setGlobalAlert('Bulk report resolution recorded. Review the current reports.', 'success'); };
     if (operation === 'create_project') return async () => { await loadProjects(); setGlobalAlert('Project created.', 'success'); };
+    if (operation === 'admission_budget') return async () => { await loadProjects(); setGlobalAlert('Weekly limits saved.', 'success'); };
     if (operation === 'project_archive') return async () => { await loadProjects(); await loadArchivedProjects(); setGlobalAlert('Project archive change recorded.', 'success'); };
     if (operation === 'create_task') return async () => { state.projectId = context.projectId || state.projectId; await loadTasks(); setGlobalAlert('Task created.', 'success'); };
     if (operation === 'archive_completed_task') return async () => { removeCompletedTask(context.projectId, context.taskId); };
@@ -781,6 +783,7 @@
   $('archive-project-button').addEventListener('click', openArchiveProject);
   $('integration-owner-button').addEventListener('click', openIntegrationOwner);
   $('integrator-reports-button').addEventListener('click', openReports);
+  $('admission-budget-button').addEventListener('click', openAdmissionBudget);
   $('back-to-project-settings').addEventListener('click', () => openProjectSettings(state.projectId));
   // Any filter change reloads page one; Enter in a text filter only commits its change.
   $('reports-filters').addEventListener('change', () => loadReports());
@@ -828,11 +831,16 @@
     return left === right ? 0 : (left < right) === !descending ? -1 : 1;
   };
   // A planned task's scheduled opening in milliseconds, or null when it is not planned or has no schedule.
-  const HELD_BY_BUDGET_NOTE = 'The weekly agent-task budget holds this task as planned. A human must release it; the week rolling over does not admit it.';
+  // Which weekly limit holds a task (`held_by_limit`), and what the holding means: the service admits a
+  // supervisor-eligible task once a new ISO week has started, and never a human-delivered one.
+  const LIMIT_NAMES = { human_delivered: 'human-delivered', supervisor_eligible: 'supervisor-eligible' };
+  const heldLimitName = (item) => LIMIT_NAMES[item.held_by_limit] ? `the weekly ${LIMIT_NAMES[item.held_by_limit]} agent-task limit` : 'the weekly agent-task budget';
+  const heldPill = (item) => LIMIT_NAMES[item.held_by_limit] ? `held: ${LIMIT_NAMES[item.held_by_limit]} limit` : 'held-by-budget';
+  const heldNote = (task) => `${heldLimitName(task).replace(/^t/, 'T')} holds this task as planned. ${task.human_delivered ? 'A human must release it; the week rolling over does not admit it.' : 'The service admits it, oldest first, once a new ISO week has started and the limit has room; a human can release it sooner.'}`;
   const scheduledOpening = (task) => task?.lifecycle === 'planned' ? taskTime(task.not_before) : null;
   const OPENING_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
   // Planned tasks of the loaded queue that open after now and within the next seven days. A task whose time has
-  // passed (held by the weekly agent-task budget, or not opened yet) is not counted: it has no opening ahead of it.
+  // passed (held by a weekly agent-task limit, or not opened yet) is not counted: it has no opening ahead of it.
   const upcomingOpenings = (tasks, now = Date.now()) => tasks.filter((task) => { const at = scheduledOpening(task); return at !== null && !task.archived_at && at > now && at <= now + OPENING_WINDOW_MS; });
   const taskPriority = (task) => Number.isFinite(task.priority) ? task.priority : null;
   const TASK_SORT_KEYS = {
@@ -1308,13 +1316,13 @@
     const progressAt = taskTime(task.last_progress_at);
     const progress = progressAt === null ? el('time', 'task-progress project-meta', 'No progress yet') : timeEl(task.last_progress_at, 'task-progress project-meta', 'Last progress ');
     add(title, progress);
-    // A planned task with a schedule says when it opens, or that the weekly agent-task budget holds it.
-    if (scheduledOpening(task) !== null) add(title, task.held_by_budget ? el('span', 'task-opening project-meta task-opening-held', 'Scheduled, held by the weekly agent-task budget') : timeEl(task.not_before, 'task-opening project-meta', 'Opens '));
+    // A planned task with a schedule says when it opens, or which weekly limit holds it.
+    if (scheduledOpening(task) !== null) add(title, task.held_by_budget ? el('span', 'task-opening project-meta task-opening-held', `Scheduled, held by ${heldLimitName(task)}`) : timeEl(task.not_before, 'task-opening project-meta', 'Opens '));
     const identity = el('span', 'task-queue-id'); add(identity, el('span', '', 'Task ID · ')); add(identity, el('span', 'task-id-value', task.id));
     const created = timeEl(task.created_at, 'task-created project-meta', 'Created ');
     const meta = el('span', 'task-meta');
     const attributes = el('span', 'task-attributes');
-    [['kind', task.kind, `Kind: ${task.kind}`], ['origin', task.origin, `Origin: ${task.origin}`], ['delivery', task.human_delivered ? 'human-delivered' : '', 'A human delivers this task. Supervisors never receive or claim it.'], ['held', task.held_by_budget ? 'held-by-budget' : '', HELD_BY_BUDGET_NOTE]].forEach(([name, value, title]) => {
+    [['kind', task.kind, `Kind: ${task.kind}`], ['origin', task.origin, `Origin: ${task.origin}`], ['delivery', task.human_delivered ? 'human-delivered' : '', 'A human delivers this task. Supervisors never receive or claim it.'], ['held', task.held_by_budget ? heldPill(task) : '', task.held_by_budget ? heldNote(task) : '']].forEach(([name, value, title]) => {
       if (value) { const pill = el('span', `meta-pill task-attribute task-${name}`, value); pill.title = title; add(attributes, pill); }
     });
     add(meta, attributes);
@@ -1482,17 +1490,17 @@
   }
 
   // Task fields that the operator action buttons read; a change to any other field leaves them alone.
-  const TASK_ACTION_FIELDS = ['id', 'title', 'description', 'acceptance_criteria', 'priority', 'kind', 'lifecycle', 'work_status', 'status', 'archived_at', 'activity_kind', 'current_attempt_id', 'human_delivered', 'revision', 'blocked_reason', 'depends_on', 'dependencies', 'objective_id', 'parent_objective_id', 'origin', 'not_before', 'held_by_budget', 'preconditions'];
+  const TASK_ACTION_FIELDS = ['id', 'title', 'description', 'acceptance_criteria', 'priority', 'kind', 'lifecycle', 'work_status', 'status', 'archived_at', 'activity_kind', 'current_attempt_id', 'human_delivered', 'revision', 'blocked_reason', 'depends_on', 'dependencies', 'objective_id', 'parent_objective_id', 'origin', 'not_before', 'held_by_budget', 'held_by_limit', 'preconditions'];
   const pick = (source, fields) => Object.fromEntries(fields.filter((field) => source && field in source).map((field) => [field, source[field]]));
 
   // Created and opened sit together: a planned task has no opened time until it is admitted.
   function renderTaskTimes(task) {
-    patchSection($('detail-task-times'), sig(task.created_at, task.opened_at, task.lifecycle, task.not_before), (target) => {
+    patchSection($('detail-task-times'), sig(task.created_at, task.opened_at, task.lifecycle, task.not_before, task.held_by_limit), (target) => {
       add(target, timedEl('span', '', 'Created ', { at: task.created_at }));
       add(target, document.createTextNode(' · '));
       add(target, task.opened_at ? timedEl('span', '', 'Opened ', { at: task.opened_at }) : el('span', '', task.lifecycle === 'planned' ? 'Not opened yet (planned)' : 'Opened time not recorded'));
-      // A scheduled task opens itself at this time; a budget-held one is retried the next ISO week.
-      if (task.not_before && task.lifecycle === 'planned') { add(target, document.createTextNode(' · ')); add(target, timedEl('span', '', task.held_by_budget ? 'Scheduled to open (held by the weekly agent-task budget) ' : 'Opens automatically ', { at: task.not_before })); }
+      // A scheduled task opens itself at this time; a held supervisor-eligible one is retried the next ISO week.
+      if (task.not_before && task.lifecycle === 'planned') { add(target, document.createTextNode(' · ')); add(target, timedEl('span', '', task.held_by_budget ? `Scheduled to open (held by ${heldLimitName(task)}) ` : 'Opens automatically ', { at: task.not_before })); }
     });
   }
   // Patches each section of the task page from `state.detail`. Sections own their signatures, so the
@@ -1504,7 +1512,7 @@
     renderTaskTimes(task);
     const status = taskStatus(task); paintStatusBadge($('detail-status'), task); setText($('detail-kind'), displayStatus(task.activity_kind || task.kind || 'general'));
     const humanDelivered = $('detail-human-delivered'); show(humanDelivered, Boolean(task.human_delivered)); setAttr(humanDelivered, 'title', 'A human delivers this task. Supervisors never receive or claim it.');
-    const heldByBudget = $('detail-held-by-budget'); show(heldByBudget, Boolean(task.held_by_budget)); setAttr(heldByBudget, 'title', HELD_BY_BUDGET_NOTE);
+    const heldByBudget = $('detail-held-by-budget'); show(heldByBudget, Boolean(task.held_by_budget)); if (task.held_by_budget) { setText(heldByBudget, heldPill(task).replace(/^h/, 'H')); setAttr(heldByBudget, 'title', heldNote(task)); }
     const readOnly = Boolean(task.archived_at || ['done', 'completed'].includes(status));
     setProp($('task-attachment-files'), 'disabled', readOnly || Boolean(state.mutation || state.attachmentBusy));
     setProp($('upload-task-attachments'), 'disabled', readOnly || Boolean(state.mutation || state.attachmentBusy));
@@ -3110,6 +3118,24 @@
       dialog.close(); startMutation(`${projectPath(projectId)}/workflow-policy`, {expected_revision:policy.revision, canonical_repository_key:key.value.trim(), required_checks:policy.required_checks}, 'repository alias', async () => { await loadProjects(); setGlobalAlert('Repository alias saved. Agents must read the updated workflow policy.', 'success'); }, 'PUT', null, {projectId});
     });
   }
+  // A human's override of the project's two weekly agent-task limits; an empty field uses the service setting.
+  async function openAdmissionBudget() {
+    const projectId = state.projectId, currentActor = actorId();
+    if (!projectId) { setGlobalAlert('Choose a project first.'); return; }
+    try {
+      const budget = (await request(`${projectPath(projectId)}/admission-budget`)).data;
+      if (projectId !== state.projectId || currentActor !== actorId()) return;
+      const view = workflowDialog('Weekly agent-task limits', 'How many tasks agents may add to this project per ISO week before further ones are held as planned. Leave a field empty to use the service setting. Held supervisor-eligible tasks are admitted when a new week starts; a new limit does not admit them sooner.');
+      for (const [kind, name] of Object.entries(LIMIT_NAMES)) {
+        const use = budget[kind], input = view.field(kind, `Limit for ${name} tasks (service setting ${use.service_limit}, ${use.admitted_this_week} admitted this week)`, use.override ?? '', 'input');
+        input.type = 'number'; input.min = '0'; input.max = '10000'; input.step = '1'; input.required = false;
+      }
+      view.finish('Save limits', (values, dialog) => {
+        const body = Object.fromEntries(Object.keys(LIMIT_NAMES).map((kind) => [kind, values.get(kind) === '' ? null : Number(values.get(kind))]));
+        dialog.close(); startMutation(`${projectPath(projectId)}/admission-budget`, body, 'weekly limits', () => setGlobalAlert('Weekly limits saved.', 'success'), 'PUT', null, {projectId});
+      });
+    } catch (error) { setGlobalAlert(errorMessage(error), 'error'); }
+  }
   async function openTaskDefinitionGrants(projectId) {
     try {
       const currentActor = actorId(), reply = await request(`${projectPath(projectId)}/task-definition-grants`);
@@ -3592,7 +3618,10 @@
     const heldSection = { key: 'held', sig: sig('held', held, human), build: () => {
       const card = el('article', 'card report-card digest-held'); add(card, el('h2', '', `Held by the weekly budget (${held.length})`));
       held.forEach(item => {
-        const line = timedEl('p', 'digest-held-task', `${digestTaskRef(item.title, item.task_id)}, held at `, { at: item.held_at }, item.not_before ? '. The service tries it again after each ISO week starts (not before ' : '. Not scheduled, so the service does not retry it: a human must release it', ...(item.not_before ? [{ at: item.not_before }, ').'] : ['.']));
+        const retry = item.human_delivered ? ['. It is human-delivered, so the service does not retry it: a human must release it.']
+          : item.not_before ? ['. The service tries it again after each ISO week starts (not before ', { at: item.not_before }, ').']
+            : ['. The service admits it once a new ISO week has started and the limit has room.'];
+        const line = timedEl('p', 'digest-held-task', `${digestTaskRef(item.title, item.task_id)}, held by ${heldLimitName(item)} at `, { at: item.held_at }, ...retry);
         if (human) { const release = actionButton('Release', () => releaseHeldTask(item.task_id, item.title, () => loadDigest())); release.classList.add('digest-release'); add(line, document.createTextNode(' ')); add(line, release); }
         add(card, line);
       });
@@ -3887,7 +3916,7 @@
       }, ['Reported canary results', 'canaries']),
       autonomyCard('scheduled', 'Scheduled openings', ['autonomy'], autonomy.scheduled_openings, sources, card => renderScheduledOpenings(card, projectId, autonomy.scheduled_openings), ['Planned tasks with a schedule', 'autonomy']),
       autonomyCard('digest', 'Digest status', ['digest'], [digest.last_read_at, digest.digest_sender, digest.held_agent_tasks, digest.agent_task_weekly_budget], sources, card => {
-        add(card, factList([['Last read', digest.last_read_at ? timeEl(digest.last_read_at) : 'Never read'], ['Designated sender', digest.digest_sender || 'None designated'], ['Last sent', 'Not recorded: the service sees when the digest is read, not when it is sent'], ['Held agent tasks', text((digest.held_agent_tasks || []).length)], ['Weekly agent-task budget', digest.agent_task_weekly_budget ? `${text(digest.agent_task_weekly_budget.admitted_this_week)} of ${text(digest.agent_task_weekly_budget.limit)} admitted this week` : '']]));
+        add(card, factList([['Last read', digest.last_read_at ? timeEl(digest.last_read_at) : 'Never read'], ['Designated sender', digest.digest_sender || 'None designated'], ['Last sent', 'Not recorded: the service sees when the digest is read, not when it is sent'], ['Held agent tasks', text((digest.held_agent_tasks || []).length)], ...Object.entries(LIMIT_NAMES).map(([kind, name]) => { const use = digest.agent_task_weekly_budget?.[kind]; return [`Weekly ${name} agent tasks`, use ? `${text(use.admitted_this_week)} of ${text(use.limit)} admitted this week` : '']; })]));
         const open = el('button', 'button subtle', 'Open the attention digest'); open.type = 'button'; open.addEventListener('click', openDigest); add(card, open);
       }, ['Attention digest', 'digest']),
     ]);
@@ -3905,7 +3934,7 @@
     add(card, el('p', '', `${countFormat.format(within)} ${within === 1 ? 'task opens' : 'tasks open'} in the next 7 days.`));
     if (due.length) {
       add(card, el('h3', '', `Due now or held (${countFormat.format(overdue)})`));
-      add(card, dataTable(['Task', 'Scheduled for', 'Status'], due.map(item => [taskButton(projectId, item.task_id, item.title), timeEl(item.not_before), item.held_by_budget ? 'Held by the weekly agent-task budget' : 'Opens at the next sweep'])));
+      add(card, dataTable(['Task', 'Scheduled for', 'Status'], due.map(item => [taskButton(projectId, item.task_id, item.title), timeEl(item.not_before), item.held_by_budget ? `Held by ${heldLimitName(item)}` : 'Opens at the next sweep'])));
     }
     const dayFormat = new Intl.DateTimeFormat([], { weekday: 'short', month: 'short', day: 'numeric', ...(timeZone === 'utc' ? { timeZone: 'UTC' } : {}) }), days = new Map();
     soon.forEach(item => { const key = dayFormat.format(new Date(item.not_before)); days.set(key, [...(days.get(key) || []), item]); });
@@ -4329,7 +4358,7 @@
     if (task.parent_objective_id) push('parent-objective', () => actionButton('View parent objective', () => showObjective(task.parent_objective_id), false));
     reconcile(target, items); renderMutationState();
   }
-  // Releases a task the weekly agent-task budget holds, with the task edit PATCH: it replaces the whole definition, so
+  // Releases a task a weekly agent-task limit holds, with the task edit PATCH: it replaces the whole definition, so
   // the task is read first (list rows lack depends_on) and written back unchanged apart from planned:false. Any
   // not_before is left out, and admission ends the schedule. A conflict means the task changed, so `reload` shows it.
   async function releaseHeldTask(taskId, title, reload) {
@@ -4341,7 +4370,7 @@
     if (detail.lifecycle !== 'planned' || !detail.held_by_budget || detail.current_attempt_id || detail.activity_kind || detail.archived_at) {
       setGlobalAlert('This task is no longer held by the weekly budget. The page now shows its current state.'); reload(); return;
     }
-    const view = workflowDialog('Release held task', `Release “${text(detail.title || title || taskId)}” (task ${text(taskId)}) from the weekly agent-task budget? It will be admitted now, and the definition stays unchanged.`);
+    const view = workflowDialog('Release held task', `Release “${text(detail.title || title || taskId)}” (task ${text(taskId)}) from ${heldLimitName(detail)}? It will be admitted now, and the definition stays unchanged.`);
     view.finish('Release', (_, dialog) => {
       const body = {
         expected_revision: detail.revision, kind: detail.kind, title: detail.title, description: detail.description ?? '', acceptance_criteria: detail.acceptance_criteria || [],
@@ -4550,7 +4579,7 @@
     // A planned task may open itself at a time. Your browser's local time zone applies; leave it empty for none.
     const localTime = localInputTime;
     const notBefore = view.field('not_before','Open automatically at (not before) — optional, local time',localTime(task.not_before),'input'); notBefore.type = 'datetime-local'; notBefore.required = false;
-    view.form.appendChild(el('p', 'help-text', 'While the task is kept planned, the service opens it at this time without anyone admitting it, as a human admission would. Only a human may set it on a task a human or the service created. A task from an agent still counts against the weekly agent-task budget when it opens. Clear the field to leave the task planned.'));
+    view.form.appendChild(el('p', 'help-text', 'While the task is kept planned, the service opens it at this time without anyone admitting it, as a human admission would. Only a human may set it on a task a human or the service created. A task from an agent still counts against its weekly agent-task limit when it opens. Clear the field to leave the task planned.'));
     view.finish('Save task', (values, dialog) => {
       const body = {expected_revision:task.revision,kind:values.get('kind'),title:values.get('title'),description:values.get('description'),acceptance_criteria:lines(values.get('criteria')),depends_on:lines(values.get('depends_on')),priority:Number(values.get('priority')),planned:values.get('planned') === 'true'};
       // Omitted keeps the schedule, null clears it, a time sets it. Admitting the task ends any schedule on the service side.
