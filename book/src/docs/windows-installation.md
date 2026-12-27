@@ -10,12 +10,13 @@ and changes nothing. `update` installs a new release and goes back to the old on
 new one does not come up, `rollback` returns to the kept previous release,
 and `uninstall` removes the host.
 
-**What this is not.** No provider harness has run on an installed Windows
-host: the installed supervisor service claims nothing unless the acceptance
+**What this is not.** An installed host is not an admitted host, and the full
+acceptance of [step 8h](windows-host-design.md#step-8h-host-acceptance-report-2026-12-27)
+ended in a blocker report. The installed supervisor service claims nothing unless the acceptance
 stand-in or a coordinator is enabled, and a coordinator's launches run only
 the fixture command `install` was given unless the owner turns the harness
 driver on by hand (`[windows_supervisor.harness]`, which `install` never
-writes; see [step 8d](windows-host-design.md#step-8d-the-provider-harness-driver-2026-12-12)). An installed host is not an admitted host; see
+writes; see [step 8d](windows-host-design.md#step-8d-the-provider-harness-driver-2026-12-12)). See
 [what is not supported](#what-is-not-supported). Besides its tests, the
 installer passed one owner-attended acceptance run on MiniAir, with the
 stand-in as the workload, recorded as

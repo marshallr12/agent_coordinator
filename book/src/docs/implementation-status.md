@@ -271,6 +271,17 @@ defined by [PLAN.md](../PLAN.md); this document records current behavior.
   Windows. See
   [step 8a](windows-host-design.md#step-8a-the-coordinator-loop-on-the-installed-host-2026-11-27).
 
+- Phase 8 step 8h ran the full host acceptance on MiniAir from 2026-12-25 to
+  27, on a host installed from `f6b3724`, with the real coordinator loop and
+  native Claude Code in both roles. It is a **blocker report**: of the
+  parity map's 14 rows 6 are demonstrated, 2 are met by the owner's
+  decisions and 6 are shown in part. Not shown are, among others, the
+  positive control on the reviewer's harness, clipboard and atoms between
+  launches of one role, a rename race, and the network policy's own effect.
+  **No Windows host is admitted**, the host was uninstalled afterwards, and
+  the parent task stays incomplete. See
+  [step 8h](windows-host-design.md#step-8h-host-acceptance-report-2026-12-27).
+
 - Reviewer candidate shells accept both flat harness cwd files and the bounded
   `tmp/claude-UID/cwd-ID` layout. The nested directory is recreated inside the
   isolated tmpfs; the host harness directory stays hidden. Invalid paths,
