@@ -19,7 +19,8 @@ driver on by hand (`[windows_supervisor.harness]`, which `install` never
 writes; see [step 8d](windows-host-design.md#step-8d-the-provider-harness-driver-2026-12-12)). See
 [what is not supported](#what-is-not-supported). Besides its tests, the
 installer passed one owner-attended acceptance run on MiniAir, with the
-stand-in as the workload, recorded as
+stand-in as the workload, and step 8h installed, updated and removed it again
+with a real harness as the workload of some rounds. The first is recorded as
 [step 7c](windows-host-design.md#step-7c-owner-attended-installer-acceptance-on-miniair-2026-11-24),
 and the coordinator loop ran on the installed host in
 [step 8a](windows-host-design.md#step-8a-the-coordinator-loop-on-the-installed-host-2026-11-27).
@@ -79,7 +80,7 @@ no credentials, which only a local remote accepts.
 | `--coordinator-credential-source PATH` | The supervisor's own agent credential for that project, the `credentials.toml` the dashboard issues for the agent principal you create for the supervisor. It is the implementer's credential. It is copied, never moved, shown or logged | |
 | `--reviewer-credential-source PATH` | The reviewer's credential for that project: a supervised read credential the dashboard issues. Optional until the supervisor makes reviewer launches; only on a host with a coordinator, given with the coordinator's arguments or on a later run. It is copied, never moved, shown or logged | No reviewer credential |
 | `--coordinator-cli-source PATH` | The coordinator CLI, `agent-coordinator.exe`, of the build the service names (`agent-coordinator.exe compatibility --json`). It is copied beside the binary and known by the SHA-256 the manifest records; the installer never runs it | |
-| `--coordinator-fixture ARG...` | The command every coordinator launch runs, until a provider harness driver exists (step 8d). The installer records it and never runs it. Give it last: everything after it is the command | |
+| `--coordinator-fixture ARG...` | The command every coordinator launch runs, unless the harness driver is turned on (step 8d). The installer records it and never runs it. Give it last: everything after it is the command | |
 | `--no-coordinator` | Turns the coordinator off again, and with it the reviewer credential. The credentials, the CLI and the CLI's state stay on disk, with their access lists, until `uninstall` removes them | |
 | `--implementer-provider-token-source PATH` | A file holding the implementer role's long-lived Claude token, the one `claude setup-token` prints. It is copied, never moved, shown or logged, to `runner-implementer\provider\claude-token`, which only the implementer runner's account can read. On its own: with or without a coordinator, on the first run or a later one | No implementer token |
 | `--reviewer-provider-token-source PATH` | The same for the reviewer role, copied to `runner-reviewer\provider\claude-token`, which only the reviewer runner's account can read. A host may enroll one role only | No reviewer token |
@@ -517,6 +518,10 @@ If the update is interrupted, by a crash, a kill or a power loss, the next
 undoes it, before doing anything else; an undone update whose release had
 already been put in place is recorded as rolled back. Either way the
 services that ran before the update run again, also after a power loss.
+Another program that reads the installed binary at that moment can make its
+replacement fail ("Access is denied"), and an undo was once seen to stop with
+every service stopped, probably for the same reason: run `update` again, which finishes it
+(task `6bba4e5d`).
 The host is never left with one release's binary and the other's
 configuration. `install` and `status` refuse while an update is open.
 
@@ -563,8 +568,8 @@ single runner, `agentc-runner`, right after the supervisor, and deletes its
 account's profile. It also removes the harness launch root
 (`C:\agentc-launches`) when there is one, and refuses a link, a file or a
 directory someone else owns at that path. Launch directories a runner made
-there that it cannot remove are listed under `left`; no installed host has
-had any yet.
+there that it cannot remove are listed under `left`; in step 8h the uninstall
+removed those of one launch left behind on purpose.
 
 - It refuses, with nothing changed, a root that is a link, one someone
   else owns, or one that holds anything the installer did not make there,
@@ -641,9 +646,9 @@ agentc-supervisor.exe windows-host install ^
   To replace a token, run `install` with the new file. The token stays
   valid at the provider until you revoke it there.
 
-The services do not run a provider harness yet (see
-[what is not supported](#what-is-not-supported)), so nothing asks for an
-enrolled token so far.
+A runner asks for the token only for a launch of the harness driver, which
+is off unless the owner turns it on. No provider harness is admitted; see
+[what is not supported](#what-is-not-supported).
 
 ## What is not supported
 

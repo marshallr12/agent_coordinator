@@ -25,8 +25,8 @@ defined by [PLAN.md](../PLAN.md); this document records current behavior.
   boundary was still refused every direct TCP, UDP and DNS attempt. Phase 2
   of the design is complete; the item below records the same test run
   through the Rust launcher in phase 3. Launches of one account share a
-  window station. No Windows supervised harness exists, no Windows service is
-  installed or admitted, and the prototype cannot issue a host acceptance
+  window station. No Windows host is
+  admitted, and the prototype cannot issue a host acceptance
   receipt.
 
 - The supervisor reaches the operating system through a
@@ -44,10 +44,10 @@ defined by [PLAN.md](../PLAN.md); this document records current behavior.
   and a launch stayed refused every direct connection in a baseline network
   round and in one with the firewall profiles disabled. That is the
   [acceptance run](windows-host-design.md#role-account-run-through-the-launcher-2026-11-09)
-  of phase 3 of the Windows host; a stopped firewall service is untested. The
-  backend does
-  not switch accounts, supports no provider harness, and is not wired to a
-  Windows supervisor loop; none exists.
+  of phase 3 of the Windows host. The
+  backend does not switch accounts. In that phase it supported no provider
+  harness and no supervisor loop, and a stopped firewall service was untested;
+  steps 8a, 8d and 8e of phase 8 added or tested those.
 
 - Phase 4a of the Windows host added, in code, a platform-neutral
   [service lifecycle core](windows-host-design.md#phase-4a-service-lifecycle-core-scm-binding-and-the-runner-service)
@@ -80,8 +80,8 @@ defined by [PLAN.md](../PLAN.md); this document records current behavior.
 - The second part of phase 4b added the
   [supervisor's own service role](windows-host-design.md#phase-4b-second-part-the-supervisor-service-the-stand-in-and-the-4c-runbook):
   the existing live loop under the Service Control Manager binding, ending
-  through the loop's own drain and recovery. Without a harness, which is the
-  only supported state on Windows, it claims nothing and says why in its
+  through the loop's own drain and recovery. Without a harness, the
+  default on Windows, it claims nothing and says why in its
   heartbeat. An acceptance stand-in, off by default, replaces the coordinator
   with a queue directory and a ledger flushed before each effect, and a
   command judges that ledger for a second launch or a release without an
@@ -202,11 +202,12 @@ defined by [PLAN.md](../PLAN.md); this document records current behavior.
   2.1.326
   [ran inside a contained reviewer launch](windows-host-design.md#native-claude-code-in-a-contained-reviewer-launch-2026-11-17)
   and its Bash command went through the prefix and the shim into the
-  candidate. The capability record admits only that build. No Windows driver
-  calls the record yet, so no product Claude launch runs on Windows.
+  candidate. The capability record admits only that build. Step 8d added
+  the driver that calls the record; it is off by default.
 
 - Phase 7 step 7a of the Windows host added the installer core:
-  `agentc-supervisor windows-host install` registers the four services
+  `agentc-supervisor windows-host install` registers the services (five
+  since step 8b)
   stopped, each under its own virtual account with bounded recovery, a
   preshutdown limit and a required-privileges list, makes the state tree
   with complete access lists, writes a configuration that carries only what
@@ -216,8 +217,7 @@ defined by [PLAN.md](../PLAN.md); this document records current behavior.
   owns is refused before anything changes, and every change is journaled.
   The [design](windows-host-design.md#phase-7-steps) records it and the
   [Windows host installation](windows-installation.md) chapter is the
-  operator's view. **No Windows host is admitted, and no provider harness
-  runs on Windows.** The gap report is step 7d.
+  operator's view. **No Windows host is admitted.** The gap report is step 7d.
 
 - Phase 7 step 7b added `windows-host update`, `rollback` and `uninstall`.
   An update is run by the new release, which must be the SHA-256 and commit
@@ -267,19 +267,18 @@ defined by [PLAN.md](../PLAN.md); this document records current behavior.
   for each; `windows-host` installs and removes the credential and the CLI.
   On MiniAir the installed services ran it on 2026-11-26 and 27 through
   probe, lifecycle, supervisor-crash, runner-crash, reboot and uninstall
-  rounds. The workload is still the fixture: no provider harness runs on
-  Windows. See
+  rounds. The workload of that step was the fixture. See
   [step 8a](windows-host-design.md#step-8a-the-coordinator-loop-on-the-installed-host-2026-11-27).
 
-- Phase 8 step 8h ran the full host acceptance on MiniAir from 2026-12-25 to
+- Phase 8 step 8h ran the host acceptance rounds on MiniAir from 2026-12-25 to
   27, on a host installed from `f6b3724`, with the real coordinator loop and
   native Claude Code in both roles. It is a **blocker report**: of the
-  parity map's 14 rows 6 are demonstrated, four of them with a stated
-  limit, 2 are met by the owner's decisions and 6 are shown in part. Not shown are, among others, the
+  parity map's 14 rows 1 is demonstrated in full, 2 are met by the owner's
+  decisions and 11 are shown in part. Twelve blockers are listed, among them the
   positive control on the reviewer's harness, clipboard and atoms between
-  launches of one role, a rename race, the network policy's own effect, and crashes of the egress
-  broker, of the reviewer's runner, and of the publication broker under a
-  harness launch.
+  launches of one role, a rename race, the network policy's own effect,
+  crashes of the brokers and of the reviewer's runner under a harness launch,
+  and a lapsed attempt recovered without a person.
   **No Windows host is admitted**, the host was uninstalled afterwards, and
   the parent task stays incomplete. See
   [step 8h](windows-host-design.md#step-8h-host-acceptance-report-2026-12-27).

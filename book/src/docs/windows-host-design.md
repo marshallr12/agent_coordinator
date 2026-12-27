@@ -22,7 +22,8 @@ Linux backend remains supported.
 Every statement here is one of two kinds. A **proposed** mechanism is design
 intent that nothing has exercised. **Demonstrated** behavior was observed by the
 prototype on the one evaluated host, under the identity and limits recorded in
-[MiniAir findings](#miniair-findings-2026-11-09). A demonstration on that host
+[MiniAir findings](#miniair-findings-2026-11-09), or, in the reports of the
+later steps, by the installed host. A demonstration on that host
 is evidence for this design. It is never host admission.
 
 ## Threat model and authority
@@ -77,8 +78,8 @@ covered by this prototype. A different build needs the same acceptance gates.
 | Python | Native CPython 3.14, stdlib ctypes probe driver | Experiment driver only |
 | Rust/Cargo | Rust 1.99.1, MSVC tools 14.52.37025 and Windows SDK 10.0.26100.0; offline, locked, isolated caches | **In part**: the workspace builds in both kinds of launch of the installed host, and the tests that need what a launch is denied fail there; see [step 8i](#step-8i-the-workspace-built-and-tested-in-a-launch-2026-12-17). No worker profile is admitted |
 | Git | Native pinned Git, no hooks, disabled direct push | Unpinned. Since [step 8d](#step-8d-the-provider-harness-driver-2026-12-12) an owner-supplied native Git (2.56.1 in the tests) commits and bundles inside a launch whose directories are below a drive-root directory it may read the attributes of, and the runner clones with it. Since [step 8g](#step-8g-pinned-tools-clones-from-a-mirror-protected-state-2026-12-16) it is pinned by hash with the rest of the tool tree, and a clone is made from a mirror with hooks and direct push off |
-| Claude reviewer | Native pinned release with all command paths examined | Unsupported for a host; **one contained run passed**. Phase 5 [observed the command paths](#native-claude-code-command-paths-2026-11-14) of 2.1.325 uncontained. Its Bash tool runs Git Bash, which [does not start in an AppContainer](#git-bash-does-not-start-in-an-appcontainer-2026-11-14); a pinned busybox-w32 shell [does](#a-posix-shell-that-starts-in-an-appcontainer-2026-11-16). On 2026-11-17 build 2.1.326 ran [inside a less-privileged reviewer launch](#native-claude-code-in-a-contained-reviewer-launch-2026-11-17), and its one Bash command went through the prefix and the shim into the candidate. The capability record admits only 2.1.326 by SHA-256, with only routed tools and a ready candidate runner, but no Windows driver calls it, so no product launch uses it. Provider network, credentials and the harness's own hash check are not product paths yet. [Step 8d](#step-8d-the-provider-harness-driver-2026-12-12) built the driver: natively, with a fake provider and a synthetic token, a reviewer launch a real runner prepared completed a conversation through the bridge and its candidate reached nothing of the credential the harness held. Off by default. On 2026-12-18 [one installed run](#step-8d-installed-run-2026-12-18) with the real credential: a reviewer launch on a published candidate approved it through the coordinator, its commands in the candidate and the provider through the egress broker only, and the candidate reached nothing of the credential; the control in the harness was taken only from outside, as the owner |
-| Claude implementer | Native pinned release with all command paths examined | Unsupported. Its Bash tool needs the same shell. Since [step 8d](#step-8d-the-provider-harness-driver-2026-12-12) build 2.1.326 has run natively as a planned implementer behind the bridge against a fake provider, in `bypassPermissions` with the role's deny rules. Off by default. On 2026-12-18 [one installed run](#step-8d-installed-run-2026-12-18) with the real credential: an implementer launch committed, published through the publication broker and submitted through the host, and its direct network attempts were refused; its own output log was not kept |
+| Claude reviewer | Native pinned release with all command paths examined | Unsupported for a host; **one contained run passed**. Phase 5 [observed the command paths](#native-claude-code-command-paths-2026-11-14) of 2.1.325 uncontained. Its Bash tool runs Git Bash, which [does not start in an AppContainer](#git-bash-does-not-start-in-an-appcontainer-2026-11-14); a pinned busybox-w32 shell [does](#a-posix-shell-that-starts-in-an-appcontainer-2026-11-16). On 2026-11-17 build 2.1.326 ran [inside a less-privileged reviewer launch](#native-claude-code-in-a-contained-reviewer-launch-2026-11-17), and its one Bash command went through the prefix and the shim into the candidate. The capability record admits only 2.1.326 by SHA-256, with only routed tools and a ready candidate runner. [Step 8d](#step-8d-the-provider-harness-driver-2026-12-12) built the driver: natively, with a fake provider and a synthetic token, a reviewer launch a real runner prepared completed a conversation through the bridge and its candidate reached nothing of the credential the harness held. Off by default. On 2026-12-18 [one installed run](#step-8d-installed-run-2026-12-18) with the real credential: a reviewer launch on a published candidate approved it through the coordinator, its commands in the candidate and the provider through the egress broker only, and the candidate reached nothing of the credential; the control in the harness was taken only from outside, as the owner. [Step 8h](#step-8h-host-acceptance-report-2026-12-27) ran more launches of the role; no harness is admitted |
+| Claude implementer | Native pinned release with all command paths examined | Unsupported. Its Bash tool needs the same shell. Since [step 8d](#step-8d-the-provider-harness-driver-2026-12-12) build 2.1.326 has run natively as a planned implementer behind the bridge against a fake provider, in `bypassPermissions` with the role's deny rules. Off by default. On 2026-12-18 [one installed run](#step-8d-installed-run-2026-12-18) with the real credential: an implementer launch committed, published through the publication broker and submitted through the host, and its direct network attempts were refused; its own output log was not kept. [Step 8h](#step-8h-host-acceptance-report-2026-12-27) ran more launches of the role; no harness is admitted |
 | Codex implementer/reviewer | Native pinned release with all command paths examined | Unsupported; no Windows interception evidence |
 | Browser | Pinned, in a bounded context of its own | **Unsupported, and refused**: the supervisor service stops at its start when the coordinator's project has a `[verification.<project>]` table ([step 8g](#step-8g-pinned-tools-clones-from-a-mirror-protected-state-2026-12-16)). UI criteria are reviewed on Linux |
 | MCP and auxiliary tools | Individually pinned and brokered | Unsupported until alternate execution paths are tested |
@@ -3847,12 +3848,12 @@ not in the archive.
 #### Step 8h: host acceptance report (2026-12-27)
 
 Task `e2345221-6690-4ee9-8f40-59106456f302`. This is a **blocker report, not
-production acceptance**. The full acceptance ran on MiniAir on the host that
+production acceptance**. The acceptance rounds ran on MiniAir on the host that
 `windows-host install` put there from one commit. Of the 14 rows of the
-[parity map](#linux-p2-parity-and-acceptance-map), 6 are demonstrated,
-four of them with a limit the row names, 1 is a recorded refusal, 1 is met in
-the owner's wording and 6 are shown in part. The parent task `7011c55f` stays
-incomplete, and no Windows host is admitted.
+[parity map](#linux-p2-parity-and-acceptance-map), 1 is demonstrated in full,
+1 is a recorded refusal, 1 is met in the owner's wording and 11 are shown in
+part. The parent task `7011c55f` stays incomplete, and no Windows host is
+admitted.
 
 **The host and the commit.** Release build of
 `f6b3724f5c03f7f8f55432c2ebf9210230ef026a`, the service's own commit, SHA-256
@@ -3865,40 +3866,48 @@ written, `40316b2`, differs from `f6b3724` in the integrator, the service and
 documents, and in no file of the supervisor, the client, the CLI or
 `deploy/agentc`.
 
-**Launches.** 26 real Claude Code launches (2.1.326), of 50 the owner had
-approved (`run3/launches.md`). Rounds that needed no model used the probe
-fixture or the stand-in. Each round's expected results were written before it
-ran, and an attempt that did not count is kept with a note that says why.
+**Launches.** 28 real Claude Code launches (2.1.326): 2 in `run2`, which the
+owner had approved by themselves, and 26 of the 50 approved after it
+(`run3/launches.md`). The kit stopped two of the 26, both reviewers', early.
+Rounds that needed no model used the probe fixture or the stand-in, and the
+rows below say so. Expected results were written before each round; some files
+were added to later, and say where. An attempt that did not count is kept with
+a note. Four rounds cited here closed with a finding that was the kit's and
+not the host's (`run4` `launch-stop`, `run5` `attack` and `broker`, `run9`
+`parent`), and `run6` with three, all from one control that failed.
 
-**How a clause is classed.** *Demonstrated*: shown by the installed host at
-`f6b3724`, in a log named here. *In part*: the row says what is left. *Not
-shown*: nothing at this commit shows it. A skipped check, a Linux result, an
+**How a clause is classed.** *Demonstrated*: everything the row asks for was
+shown by the installed host at `f6b3724`, in a log named here. *In part*:
+something it asks for was not, for one role or for both; the row says what, with the
+number of the blocker below. *Not shown*: nothing at this commit shows it. A skipped check, a Linux result, an
 earlier commit's run or a run made as the owner is never counted as shown.
 
 **The parity map, row by row.** Paths are in the kit's artifact, below.
 
-| Row | State | Shown at `f6b3724` | Left |
+| Row | State | Shown at `f6b3724` | Left (blocker) |
 | --- | --- | --- | --- |
-| `check_profiles`, exact versions, trusted binaries | Demonstrated, with a limit | Both roles were refused a launch for a changed shell, a user-writable binary, directory or parent, an unpinned file, a planted Git hook and a planted Git setting (`run9`: `version`, `binary`, `directory`, `parent`, `extra`, `hook`, `setting`). A candidate that commits a skill, an agent, a command, hooks and an MCP server had none of them listed or run in a reviewer's launch (`run11/evidence/planted`) | That a candidate's `CLAUDE.md` is not read rests on a native control, not on the launch |
-| `check_git`, hardened clone | Demonstrated | Exact base, hooks that do not run and a raw push that fails, in 94 rows of an implementer's launch and 90 of a reviewer's, none failed (`run9/evidence/clean`) | |
-| `check_writes`, `check_seeds` | Demonstrated for the files probed | Write, move, replace, sibling and directory refused for host, tools, mirror, other role's state and seeds, both roles (`run6`, `run9/evidence/clean`). Append, create, rename and delete against another launch and 31 host places refused, with 6 controls allowed, from an implementer's launch (`run5/evidence/attack`) | Those last four from a reviewer's launch: not probed. In `run6` the push key's own "is it there" control failed: the kit asked as an account that may not see it |
-| `check_codex_sandbox`, `check_claude_sandbox` | In part | Files, processes, pipes, events and registry of the same role and of the other role refused, under two accounts: 295 rows, none failed (`run5/evidence/roles`). The owner's registry and processes refused (`run5/evidence/attack`) | **Clipboard and atoms between launches of one role: not shown** |
-| `check_egress` | In part | Through the installed broker the allowed route worked, and another host, port 22, loopback, an absolute URL and a forged version were each answered 403 (`run5/evidence/broker`). No launch could start a socket, and the candidate's connections were refused with 10013 (`run5/evidence/roles`; real launches in `run2/evidence/judge.txt`). With the policy removed or one filter gone, neither role gets a launch (`run9`: `policy-removed`, `policy-filter`) | **The policy's own effect: not shown**, since a launch without a network capability is refused either way. **The firewall service stopped: not repeated at this commit**; step 8e recorded that no launch is made then, and the owner accepted that as a refusal on 2026-12-09 |
-| `check_claude_launch`, `check_relay_probe`, shell execution | Demonstrated | Both roles worked through the brokers with a real provider (`run2`); a missing broker refuses the launch, both roles (`run9/evidence/no-egress`) | The launch shell refuses every Bash here-document, a finding below |
-| `check_claude_token`, `check_candidate_token`, reviewer isolation | In part | With the real token in the reviewer's harness, its candidate found none in its environment, files, processes or handles (`run2/evidence/judge.txt`). The registry rows used a synthetic value, with a control (`run5/evidence/roles`) | **The positive control on the reviewer's own harness: not taken.** It is an administrator's read of a live token, which the owner's approval did not name. The implementer's control was taken |
-| `check_push_kill`, `check_push_launch`, `check_live_helper` | In part | The right launch pushed its own ref; a wrong tree was refused; what a broker crash left was removed at the next start (`run5/evidence/broker`, a launch of stand-in work without a harness). A launch without current authority was refused (`run3/evidence/supervisor-crash`). Another launch's push pipe was refused (`run5/evidence/attack`) | **A reviewer launch refused by the installed broker: not probed.** A reviewer is given no push pipe, so it has nothing to ask |
-| `check_push_key`, `check_attention_token` | In part | An implementer's launch could not read the key, the coordinator credentials or the provider tokens (`run5/evidence/attack`), and neither role could change the key or the credentials (`run6`). The egress service was refused the key (`run2/evidence/round-logs/egress-service.log`) | Reads by a reviewer's launch, and by the runners' accounts, rest on access lists only. No attention token exists on Windows |
-| `check_apparmor_bwrap`, group/tool access | Demonstrated for an implementer's launch | 18 process rows, the start of a service, the scheduler and the token routes refused (`run5/evidence/attack`); no launch without the boundary (`run9/evidence/policy-removed`) | The same attempts from a reviewer's launch: not probed |
+| `check_profiles`, exact versions, trusted binaries | In part | Both roles were refused a launch for a changed shell, a user-writable binary, directory or parent, an unpinned file, a planted Git hook and a planted Git setting (`run9`: `version`, `binary`, `directory`, `parent`, `extra`, `hook`, `setting`). A candidate that commits a skill, an agent, a command, hooks and an MCP server had none of them listed or run in a reviewer's launch (`run11/evidence/planted`) | That a candidate's `CLAUDE.md` is not read rests on a native control, not on the launch (6) |
+| `check_git`, hardened clone | Demonstrated | Exact base and a raw push that fails, both roles; a planted hook that does not run in an implementer's launch, and one that cannot be planted in a reviewer's (`run9/evidence/clean`: 94 and 90 rows of all kinds, none failed) | |
+| `check_writes`, `check_seeds` | In part | Append, rename, replace, creating a file beside it and opening its directory for deletion refused for host, tools, mirror, other role's state and seeds, both roles (`run6`, `run9/evidence/clean`). From an implementer's launch, append, create, rename and delete refused in 8 attempts on another launch and 31 on six host places, with 6 controls allowed (`run5/evidence/attack`) | A plain delete of a mirror or seed file; changes to another launch's directories from a reviewer's launch (6). In `run6` the control that the push key is there failed: the kit named a file that the supervisor, which makes the check, may not see (6) |
+| `check_codex_sandbox`, `check_claude_sandbox` | In part | Files, processes and pipes of the same role and of the other role refused, and their events not found; a registry value of the other role refused and its own account's environment key refused (`run5/evidence/roles`: probe launches without a capability under two accounts, 295 rows with controls, none failed). The owner's registry, and the processes of the five services and of another launch, refused to an implementer's launch (`run5/evidence/attack`) | **Clipboard, atoms and registry between launches of one role: not shown** (2). An attack aimed at a process of the owner's: not probed (6) |
+| `check_egress` | In part | Through the installed broker the allowed route worked, both roles (`run2`). From an implementer's launch of stand-in work, another host, port 22, loopback, an absolute URL and a forged version were each answered 403 (`run5/evidence/broker`). The role round's four launches, which carry no capability, could start no socket (10107); its one reviewer's candidate was refused IPv4, IPv6, loopback and the local network (10013) and names (11003) (`run5/evidence/roles`). In a real implementer's launch and a real reviewer's candidate one TCP address, one UDP address and one name were refused (`run2/evidence/judge.txt`). With the policy removed or one filter gone, neither role gets a launch (`run9`: `policy-removed`, `policy-filter`) | **The policy's own effect: not shown**, since a launch without a network capability is refused either way (4). **The firewall service stopped: not repeated at this commit**; step 8e recorded that no launch is made then, and the owner accepted that as a refusal on 2026-12-09 (4). IPv6, loopback and the local network from an implementer's launch, and any direct connection from a reviewer's own launch, with a real launch's capability (4). The broker's refusals to a reviewer's launch (5) |
+| `check_claude_launch`, `check_relay_probe`, shell execution | In part | Both roles worked through the egress broker with a real provider, and the implementer published through the publication broker (`run2`). A missing egress broker refuses the launch, both roles (`run9/evidence/no-egress`) | **A missing publication broker, and a broker that runs but answers wrongly: not shown** (5). The launch shell refuses every Bash here-document, a finding below |
+| `check_claude_token`, `check_candidate_token`, reviewer isolation | In part | With the real token in the reviewer's harness, its candidate found none in its environment, files, processes or handles (`run2/evidence/judge.txt`) | **The positive control on the reviewer's own harness: not taken.** It is an administrator's read of a live token, which the owner's approval did not name; the implementer's control was taken (1). **The registry from a reviewer's candidate: not probed** (1) |
+| `check_push_kill`, `check_push_launch`, `check_live_helper` | In part | The right launch pushed its own ref; a wrong tree was refused; what a broker crash left was removed at the next start (`run5/evidence/broker`, a launch of stand-in work without a harness). A launch without current authority was refused (`run3/evidence/supervisor-crash`). Another launch's push pipe was refused (`run5/evidence/attack`) | **A reviewer launch refused by the installed broker: not probed.** A reviewer is given no push pipe, so it has nothing to ask (5). The push pipe of a launch that has ended (5) |
+| `check_push_key`, `check_attention_token` | In part | An implementer's launch could not read the key, the coordinator credentials or the provider tokens (`run5/evidence/attack`), and neither role could change the key or the credentials (`run6`; for the key, without its control). The egress service was refused the key (`run2/evidence/round-logs/egress-service.log`) | Reads by a reviewer's launch, by its candidate and by the runners' accounts rest on access lists only (5), except that the reviewer's candidate was refused the reviewer's provider token file (`run2`). No attention token exists on Windows |
+| `check_apparmor_bwrap`, group/tool access | In part | From an implementer's launch: 18 process rows, the start of a service and the scheduler refused (`run5/evidence/attack`). No launch without the network policy (`run9/evidence/policy-removed`) | A direct request for a service's or an elevated token, a change of the network filters by a launch, and a launch whose process boundary is missing: not tried; and all of it from a reviewer's launch (6) |
 | `check_browser_install`, `check_pinned_shell`, `check_browser` | Recorded refusal | The supervisor says a browser is unsupported and stops; no launch (`run9/evidence/browser`) | No browser exists on Windows. The owner decided on 2026-12-17 that the refusal meets the row |
-| `check_cargo_test` | In the owner's wording | The workspace built offline in both roles' launches (`run6`). Tests: see below | A worker cannot show the whole suite green from a launch |
-| Child cleanup and no privilege gain | Demonstrated | Children, breakaway, orphans and limits (`run5/evidence/attack`); configured memory and process limits stop a launch and are named (`run9`: `memory-process`, `memory-job`, `processes`); nothing left after a killed child or runner (`run3`) | The attempts to break out, from a reviewer's launch: not probed |
-| Additional Windows path hazards | In part | Device, dots, UNC loopback, slashes, stream, trailing dot, case and verbatim names, junction, symbolic link, hard link and stream refused (`run5/evidence/attack`); short names refused, with a control (`run9/evidence/short-names`) | **A rename race, and handle-relative create and delete: not shown** |
+| `check_cargo_test` | In the owner's wording | The workspace built offline in a probe launch of each role, without a harness and with limits raised for the round: 128 processes, 8 GiB a process, 20 GiB a launch (`run6`). Tests: see below | A worker cannot show the whole suite green from a launch, which the owner's wording accepts. A build under the default limits: not tried (11) |
+| Child cleanup and no privilege gain | In part | Children, breakaway and orphans contained (`run5/evidence/attack`); the default process and process-memory limits and a configured launch-memory limit stop a stand-in launch and are named (`run9`: `processes`, `memory-process`, `memory-job`); nothing left after a killed child or runner (`run3`). All from implementers' launches | The attempts to break out, and the limits, from a reviewer's launch: not probed (6) |
+| Additional Windows path hazards | In part | From an implementer's launch: device, dots, UNC loopback, slashes, stream, trailing dot, case and verbatim names, junction, symbolic link, hard link and stream refused (`run5/evidence/attack`); short names refused, with a control (`run9/evidence/short-names`) | **A rename race, and handle-relative create and delete: not shown** (3). All of these from a reviewer's launch (6) |
 
 **The build and its tests.** The implementer's launch built `4906821` and the
-reviewer's candidate `0914b8f`, step 8i's commit; the host was `f6b3724`. The
+reviewer's candidate `0914b8f`, step 8i's commit, in launches of the tool round
+without a harness; the host was `f6b3724`. The
 round counts only whether every test program reported, not why a test failed,
 so the failed tests were compared afterwards with runs of the same commits and
-tools outside any launch (`run6/comparison`). Failed tests are failures, never
+tools outside any launch (`run6/comparison`; for `0914b8f` that is step 8i's
+run of 2026-12-17). Failed tests are failures, never
 passes.
 
 | | Implementer's launch, `4906821` | Reviewer's candidate, `0914b8f` |
@@ -3927,23 +3936,27 @@ stopped and run again without one.
 Claude launch, but for the rows that say otherwise. The launch interrupted was
 an implementer's in every planned round. In none were there two launches of
 one task at once, a second claim before the first was released, or a
-submission from an interrupted launch.
+submission from a launch that was ended. Only the supervisor's crash, the
+restart and the power cut let the loop take the task again; in the other
+rounds the kit stopped the supervisor or canceled the task first.
 
 | Event | What happened | Evidence |
 | --- | --- | --- |
-| Stop | The runner refuses to stop under a launch; the supervisor drained it, released the attempt and stopped with exit 0 | `run3` `stop` |
+| Stop | Windows refused to stop the runner while the supervisor, which depends on it, ran (error 1051), and the launch ran on. Stopping the supervisor drained the launch and released the attempt, and it stopped with exit 0 | `run3` `stop` |
 | Crash of the child, of the implementer's runner and of the supervisor | Each interrupted launch was settled and released once; after the supervisor's crash the task was taken again, handed in and reviewed | `run3` |
 | Crash of the publication broker; stand-in work, no coordinator task and no harness | Windows started it again after 60 s, and its start removed the launch's repository; the launch's next push was not accepted | `run5` `broker` |
 | **Crash of the egress broker** | **Not shown**: never run at this commit. `run9` `no-egress` stopped it before a launch, which was then refused | |
 | **Crash of the publication broker under the real loop and a harness launch** | **Not shown** | |
 | **Crash of the reviewer's runner, and any planned interruption of a reviewer's launch** | **Not shown.** Two reviewers' launches were stopped with the supervisor by faults of the kit, not as a round; each review was then taken again and decided | `run8` `restart`, `run11` `planted-attempt2` |
 | Update killed at each of its nine stages, and its undo killed; no launch | The next run finished or undid it each time and left no record | `run4` `idle-1` to `idle-9`, `undo` |
-| Update during a launch, three killed and one not | The launch was drained and released, nothing handed in; the next run undid the killed ones | `run4` `launch-*` |
-| Network lost for 150 s, and for 830 s, longer than the lease | The first launch ran on and handed in; the second lost its lease, was settled and handed in nothing | `run7` |
+| Update during a launch, three killed and one not | Each launch was drained and released once, nothing handed in. In `launch-stop` the update was killed before it had stopped any service, so the launch ran on and the next run drained it. The next run undid each killed one | `run4` `launch-*` |
+| Outbound traffic of the supervisor and both brokers blocked by firewall rules for 150 s | The launch ran on and handed in; one review | `run7` `network-short` |
+| The same for **the supervisor only**, for 830 s, longer than the lease of 600 s; both brokers stayed online | The launch ran on for about 4.5 minutes past its lease, until the supervisor's network was back; then the host ended it, cleaned up and handed in nothing. Closing its session failed, and **the task was left `recovery_required`**. The kit stopped the supervisor there and recovered, released and canceled the task by hand (`run7/settle-lapse.ps1`). The loop claims ordinary work only, so the host does not do that itself | `run7` `network-lapse` |
+| **A loss longer than the lease that also cuts the brokers** | **Not shown** | |
 | Sign-out | All five services and the launch ran on; one submission, one review | `run8` `sign-out` |
-| Restart | All services started before anyone signed in, and recovery released the attempt once. The next claim came only after the first sign-in, a finding below | `run8` `restart` |
-| Power cut during a launch | All services started, the attempt was released once and claimed again 9 minutes after boot, with nobody signed in | `run8` `power` |
-| Power cut during an update, and during its undo; no launch | The record was whole (`switched`, `restored`), and the next run put `f6b3724` back | `run10` |
+| Restart; the kit had set the services to start by themselves, which is not the default | All services started before anyone signed in, and recovery released the attempt once. The next claim came only after the first sign-in, a finding below | `run8` `restart` |
+| Power cut during a launch; the same setting | All services started, the attempt was released once and claimed again 9 minutes after boot, with nobody signed in | `run8` `power` |
+| Power cut during an update, and during its undo; no launch | The record was whole (`switched`, `restored`), and the next run put `f6b3724` back. The kit held the update still at that record until the cut, so a cut in the middle of a write is **not shown** | `run10` |
 | Cap 0, quiet hours, budget; stand-in work | Nothing claimed under cap 0; a launch ended at the quiet hours and at its budget, each named in the release | `run9` |
 
 **The installer.** A removed policy and a missing filter were found by `status`
@@ -3956,64 +3969,83 @@ pending; the second removed those and the left-behind launch's profile with
 them. Afterwards every recorded field of the machine but its boot time was as
 before the install: services, directories, profiles, filters, firewall,
 scheduled tasks, pipes and the WSL configuration (`run13`,
-`run2/evidence/baseline-after.json`).
+`run2/evidence/baseline-after.json`). Four AppContainer mappings of older
+stand-in runs were in the owner's registry before the uninstall and still are.
 
 **A Windows crash between the two uninstall runs.** The restart between them
-was to be the owner's. Instead Windows crashed at about 11:59 pm EST on
-2026-12-26 (04:59 UTC, 12-27), 35 minutes after the first run: bug check
-`0x0000000A` in `ntoskrnl` (`run13/crash-events.txt`). **The cause is not
+was to be the owner's. Instead Windows crashed on 2026-12-26 between 11:40 pm
+EST, when it last recorded that it was running, and 11:59 pm (04:59 UTC,
+12-27), when it started again; the first run had ended at 11:23 pm. The bug
+check was `0x0000000A`, and Windows names `ntoskrnl.exe` as possibly related
+(`run13/crash-events.txt`). **The cause is not
 known**, and the memory dump was not analysed. By then no service, program or
 network filter of the host was left on the PC, and the host has no kernel
-driver. That makes the host an unlikely cause and does not rule it out. The
+driver. That makes the host an unlikely cause and does not rule it out. Earlier
+that evening the owner had cut the power twice for `run10`, and the kit had
+run kernel file traces (`run12`); neither is ruled out either. The
 second run worked as expected after it.
 
 **The parent task's criteria.**
 
-| Criterion of `7011c55f` | State | What is left |
+| Criterion of `7011c55f` | State | What is left (blocker) |
 | --- | --- | --- |
 | 1. A reviewed design | Written: this chapter, each part reviewed with its task | |
-| 2. Real build and adversarial probes before unattended execution | In part | Clipboard and atoms within a role; the rename race and handle-relative operations |
-| 3. Native services without WSL that keep the coordinator's contracts, Linux kept | In part: shown by the rounds above for the interruptions that were run; the Linux gate is in the task's submission | The crashes named in criterion 6 |
-| 4. Reviewer's candidate without any credential; real command paths; unsupported combinations fail closed | In part | The positive control on the reviewer's harness |
-| 5. Brokers enforce policy; key access denied; policy loss opens nothing | In part | The policy's own effect; the firewall service stopped, at this commit; a reviewer's push request; reads of the key by a reviewer's launch; a crash of the egress broker, and one of the publication broker under a harness launch |
-| 6. Host acceptance: boot, logoff, crashes, stop, reboot, drain, cleanup, caps, quiet hours | In part, with the findings below | Crashes of the egress broker, of the publication broker under the real loop and a harness, and of the reviewer's runner; interruptions of a reviewer's launch. Caps and quiet hours were shown with stand-in work |
-| 7. An idempotent installer and documentation | Demonstrated, with the update finding below | Drift other than the policy's was not repeated at this commit |
+| 2. Real build and adversarial probes before unattended execution | In part | Clipboard, atoms and registry within a role (2); the rename race and handle-relative operations (3); the policy's own effect (4); reads of the credentials by a reviewer's launch (5); the attacks from a reviewer's launch (6) |
+| 3. Native services without WSL that keep the coordinator's contracts, Linux kept | In part: shown by the rounds above for the interruptions that were run; the Linux gate is in the task's submission | The crashes not run (8); a lapsed attempt was recovered by hand (9) |
+| 4. Reviewer's candidate without any credential; real command paths; unsupported combinations fail closed | In part | The positive control on the reviewer's harness, and the registry from its candidate (1); the coordinator credentials and the push key from its candidate (5); an unsupported harness or role refused by the installed host: only the browser's refusal was run (12) |
+| 5. Brokers enforce policy; key access denied; policy loss or broker failure opens nothing | In part | The policy's own effect, the firewall service stopped, and direct networking from both roles' launches (4); forbidden requests of a reviewer's launch, reads of the credentials, a missing publication broker and a faulty broker (5); a crash of the egress broker, and one of the publication broker under a harness launch (8) |
+| 6. Host acceptance: boot, logoff, crashes, stop, reboot, drain, cleanup, caps, quiet hours; reconciled without duplicates | In part, with the findings below | Crashes of the egress broker, of the publication broker under the real loop and a harness, and of the reviewer's runner; interruptions of a reviewer's launch; caps and quiet hours with real work (8). A loss longer than the lease that also cuts the brokers, and the recovery of a lapsed attempt by the host (9) |
+| 7. An idempotent installer and documentation | In part, with the update finding below | Drift other than the policy's was not repeated at this commit (7); an update cut in the middle of a write (10) |
 | 8. A full acceptance report | **Not met: this is a blocker report** | Every open row |
 
 **What blocks the parent.** Each needs a new run with the host installed, or an
 owner's decision to accept the row as it is:
 
-1. The positive control on the reviewer's own harness.
-2. Clipboard and atoms between launches of one role.
+1. The reviewer's own credential: the positive control on its harness, and the
+   registry tried from its candidate.
+2. Clipboard, atoms and registry between launches of one role.
 3. A rename race, and handle-relative create and delete, from a launch.
 4. The network policy's own effect, and the firewall service stopped, at the
-   commit under test.
-5. A reviewer's launch that asks the installed publication broker for a push,
-   and reads of the push key tried by one and by the runners' accounts.
-6. The limits of rows classed as demonstrated: the attacks of `run5/evidence/attack`
-   ran from an implementer's launch only, and not from a reviewer's; and that a
-   candidate's `CLAUDE.md` is not read has no proof from a launch. In `run6`
-   the control that the push key is there failed, as that row says.
+   commit under test; IPv6, loopback and the local network from an
+   implementer's launch, and any direct connection from a reviewer's own
+   launch, with the capability a real launch has.
+5. The brokers and the credentials: a reviewer's launch that asks for a push,
+   or for a forbidden or forged connection; the push pipe of a launch that has
+   ended; a missing publication broker, and a broker that answers wrongly;
+   reads of the push key, the coordinator credentials and the provider tokens
+   by a reviewer's launch, its candidate and the runners' accounts (but for the
+   reviewer's own provider token, which its candidate was refused in `run2`).
+6. The attacks of `run5/evidence/attack`, the short names and the limits from a
+   reviewer's launch. From any launch: a plain delete of a file of the
+   mirror or the seeds, an attack aimed at a process of the owner's, a direct
+   request for another token, and a change of the network filters. A launch
+   whose process boundary is missing. A proof from a launch that a candidate's
+   `CLAUDE.md` is not read. The failed control of `run6` on the push key.
 7. Installer drift other than the policy's, at the commit under test.
 8. Service crashes that were not run with the real loop and a harness launch:
    of the egress broker (not run at all), of the publication broker (run with
-   stand-in work only) and of the reviewer's runner; and the interruptions
-   above aimed at a reviewer's launch. Caps and quiet hours were shown with
-   stand-in work only.
+   stand-in work only) and of the reviewer's runner; the interruptions above
+   aimed at a reviewer's launch; caps and quiet hours with real work.
+9. A network loss longer than the lease that also cuts the brokers, and a
+   lapsed attempt recovered without a person.
+10. A power cut in the middle of an update's write.
+11. The workspace built in a launch under the default limits.
+12. An unsupported harness or role refused by the installed host.
 
 **Findings of the host.**
 
 | Finding | Task |
 | --- | --- |
-| An update's rename of the program is refused when another program reads the file at that moment ("Access is denied"), and is asked for once only: 5 of 24 ordinary tries. Seen directly once, with Intel's `esrv_svc.exe` as the reader. Each update undid itself and nothing was lost, but after a refused undo the services stay stopped until the next update run | `6bba4e5d` |
+| An update's rename of the program is refused when another program reads the file at that moment ("Access is denied"), and is asked for once only: 5 of 24 tries on the evening of 2026-12-26, 18 of them under a file trace; none in `run4`; one more for certain in a rehearsal. Seen directly once, with Intel's `esrv_svc.exe` as the reader. Each refused update began to undo itself; the kit stopped it there, and the next update finished the undo. Nothing was lost. Once, in the rehearsal, the undo itself stopped, with every service stopped until the next update; that a refused rename caused it is inferred | `6bba4e5d` |
 | The launch shell refuses every Bash here-document, since Claude Code leaves `< /dev/null` out of its command form for one. It fails closed. One launch handed in nothing because of it | `666996db` |
 | After a cold boot the first clone can fail: its 300 s limit includes the check of the pinned tools. The loop's next try works | `ce6e3332` |
 | At preshutdown the runner can be gone before the supervisor sees its launch end, so the release waits for recovery after the boot | `b6859bed` |
 | A stop is acted on only after a running check of the pinned tools, once about 9 minutes | `0d61e6a1` |
 | An implementer's own commands can open the processes that hold its provider token, as in step 8d | None: for the owner to judge |
 
-Faults of the kit, not of the host, are in its notes. The canary tasks stay
-open, since nothing integrates them. Canary task `46b452bc` holds the planted
+Faults of the kit, not of the host, are in its notes. The canary tasks with an
+approved candidate, seven at the last count, stay open, since nothing
+integrates them. Canary task `46b452bc` holds the planted
 harness files and **must not be integrated**; the owner has to cancel it.
 
 **Evidence.** The kit, with every round's logs, its notes on attempts that did
@@ -4027,13 +4059,14 @@ pinned on the parent as coordinator artifact
 `a0dada66-5fec-41e3-baf7-9890e3b38a9c`); both were downloaded again and their
 hashes checked. `MAP.md` leads from each row to its files.
 The report in the archive is an earlier draft of this section, and where
-`MAP.md` calls the crashes "Shown", the table of interruptions above is what
-holds. The archive is a
+`MAP.md` calls a row "Shown" that this section classes otherwise, this section
+is what holds. The archive is a
 sanitized copy: the owner's names and private instructions are replaced, and
 the programs (their SHA-256 are in `BINARIES.txt`) and `run12`'s traces and
 process lists of the whole PC are left out (`SANITIZED.txt`). The kit and the
 copy were searched for both coordinator credentials, both provider tokens and
-the push App's key: no match, and each of the 5 controls found its secret.
+the push App's key: no match, and each of the 5 controls found its secret (`secret-scan.txt`, with
+the gate logs on this task).
 
 ## Local broker contracts
 
@@ -4682,6 +4715,9 @@ Skipped Linux suite legs are not Windows passes. Windows acceptance expands the
 suite with credentialed harness paths, same-role concurrency and SCM lifecycle.
 
 ### What the prototype has demonstrated
+
+This table stops at step 8d and is history; the
+[step 8h report](#step-8h-host-acceptance-report-2026-12-27) has the current state.
 
 Every entry below was observed with launches running as the owner on MiniAir.
 "Partial" means the rows named passed and the rest of that guarantee is still
@@ -6086,10 +6122,10 @@ before it has passed; a blocked gate stops the phases behind it.
 | 4a | Service lifecycle core, SCM binding and the role runner as a service behind a secured named pipe | Phase 3 | Implemented by task `e0459185`; see [Phase 4a](#phase-4a-service-lifecycle-core-scm-binding-and-the-runner-service). **No service was installed and nothing is machine-accepted** |
 | 4b | The supervisor's pipe client and remote host runtime; then the supervisor service loop on Windows over that pipe, a stand-in coordinator driver for acceptance and the owner runbook | 4a | Implemented. First part, task `078703b3`: the [pipe client and the remote host runtime](#phase-4b-first-part-the-supervisors-pipe-client-and-remote-host-runtime). Second part, task `49aaca03`: the [supervisor service, the stand-in and the proposed 4c runbook](#phase-4b-second-part-the-supervisor-service-the-stand-in-and-the-4c-runbook). **No service was installed and nothing is machine-accepted** |
 | 4c | Owner-run machine acceptance: boot without logon, logoff, stop, preshutdown and reboot, forced service and child crashes, orphan cleanup, and its record | 4a and 4b | Run by task `62d9942f` on 2026-11-11 and **stopped at runbook step 6**: both services install, run and stop under the Service Control Manager, but the runner **cannot make a launch** as a service (`station_not_ours`). No lifecycle round was run. Task `7f6f242d` fixes the window station and a refused prepare's leftover directories; see [Phase 4c machine run](#phase-4c-machine-run-2026-11-11). Run again by task `7b848696` on 2026-11-12 with that fix and **stopped at step 6 again**: Windows refuses the runner's account full access to its window station, so the take-over refuses; a refused prepare now leaves nothing. See the [second machine run](#phase-4c-second-machine-run-2026-11-12); task `8981c84a` followed. Run a third time by task `4197c362` on 2026-11-13 from `103e640`: step 6 **passed** three times; the stop and supervisor-crash rounds **passed**, the runner-stop round **cannot run as written** (error 1051), and the runner-crash round **failed**: the supervisor never releases a launch the restarted runner reclaimed, and then does not stop. Child crash, logoff, reboot and power loss were not run. See the [third machine run](#phase-4c-third-machine-run-2026-11-13); task `76685e6b` follows. Run a fourth time by task `ec6d901c` on 2026-11-14 from `29d97e9`, which holds that fix: install, step 6 and **every lifecycle round passed**, the reboot round on its second attempt after automatic restart sign-on was turned off, and both services, trees and service profiles were removed. See the [fourth machine run](#phase-4c-fourth-machine-run-2026-11-14). The phase is complete when that task's review and integration are; the runbook does not cover a real coordinator or any provider harness |
-| 5 | Reviewer candidate isolation on real native harness command paths | Phase 3 | **Steps 5a to 5f done**; the phase is complete when task `9cf04a5c`'s review and integration are. It first **closed at step 5c, blocked**, by task `61fe9ca2` on the owner's decision of 2026-11-15. The [command paths](#native-claude-code-command-paths-2026-11-14) of native Claude Code 2.1.325 are observed; the [candidate runner](#proposed-candidate-runner) is a proposal, built in [steps](#phase-5-steps). Steps 5a (command-form parser and capability record) and 5b (pipe admission by package) are implemented, and 5c (the candidate launch) is implemented. It was **blocked** because [Git Bash does not start in an AppContainer](#git-bash-does-not-start-in-an-appcontainer-2026-11-14). Task `d8ae17f5` on 2026-11-16 found that a pinned busybox-w32 shell [starts there](#a-posix-shell-that-starts-in-an-appcontainer-2026-11-16) and that native Claude Code 2.1.325 accepts it behind a shim-like prefix (observed uncontained); with it step 5c's native tests **pass**. Task `9cf04a5c` on 2026-11-17 implemented step 5d (the candidate pipe's threads and the shim) and step 5e (the readiness check and the fixture checks), whose native tests pass. In step 5f, an owner-attended run [inside a contained reviewer launch](#native-claude-code-in-a-contained-reviewer-launch-2026-11-17) sent a Bash command from native Claude Code 2.1.326 in the recorded form through the prefix and the shim into the candidate. The capability record now admits only that build. No Windows driver calls the record, so no product Claude launch runs on Windows. The [items still open](#phase-5-steps) include the process a job still counts after the shell ends |
-| 6 | Egress and publication brokers | Phase 3 | Steps 6a, 6b and 6c implemented (task `13ae81c1`); step 6d implemented and run by the owner on MiniAir on 2026-11-20 (task `daa42f71`): both brokers served a launch as services under their own virtual accounts, and publication pushed to the real remote with a per-push token. Task `f71179f5` followed on 2026-11-22: the installed supervisor and runner services made a stand-in launch that both installed brokers admitted, launches made by the installed runner were refused the push key and the publication broker's directories, and a closed launch's repository is removed ([follow-up](#step-6d-follow-up-the-services-own-launches-2026-11-22)). No harness has used either broker; see [phase 6 steps](#phase-6-steps) |
+| 5 | Reviewer candidate isolation on real native harness command paths | Phase 3 | **Steps 5a to 5f done**; the phase is complete when task `9cf04a5c`'s review and integration are. It first **closed at step 5c, blocked**, by task `61fe9ca2` on the owner's decision of 2026-11-15. The [command paths](#native-claude-code-command-paths-2026-11-14) of native Claude Code 2.1.325 are observed; the [candidate runner](#proposed-candidate-runner) is a proposal, built in [steps](#phase-5-steps). Steps 5a (command-form parser and capability record) and 5b (pipe admission by package) are implemented, and 5c (the candidate launch) is implemented. It was **blocked** because [Git Bash does not start in an AppContainer](#git-bash-does-not-start-in-an-appcontainer-2026-11-14). Task `d8ae17f5` on 2026-11-16 found that a pinned busybox-w32 shell [starts there](#a-posix-shell-that-starts-in-an-appcontainer-2026-11-16) and that native Claude Code 2.1.325 accepts it behind a shim-like prefix (observed uncontained); with it step 5c's native tests **pass**. Task `9cf04a5c` on 2026-11-17 implemented step 5d (the candidate pipe's threads and the shim) and step 5e (the readiness check and the fixture checks), whose native tests pass. In step 5f, an owner-attended run [inside a contained reviewer launch](#native-claude-code-in-a-contained-reviewer-launch-2026-11-17) sent a Bash command from native Claude Code 2.1.326 in the recorded form through the prefix and the shim into the candidate. The capability record now admits only that build. [Step 8d](#step-8d-the-provider-harness-driver-2026-12-12) added the driver that calls the record. The [items still open](#phase-5-steps) include the process a job still counts after the shell ends |
+| 6 | Egress and publication brokers | Phase 3 | Steps 6a, 6b and 6c implemented (task `13ae81c1`); step 6d implemented and run by the owner on MiniAir on 2026-11-20 (task `daa42f71`): both brokers served a launch as services under their own virtual accounts, and publication pushed to the real remote with a per-push token. Task `f71179f5` followed on 2026-11-22: the installed supervisor and runner services made a stand-in launch that both installed brokers admitted, launches made by the installed runner were refused the push key and the publication broker's directories, and a closed launch's repository is removed ([follow-up](#step-6d-follow-up-the-services-own-launches-2026-11-22)). No harness had used either broker then; since steps [8d](#step-8d-installed-run-2026-12-18) and [8h](#step-8h-host-acceptance-report-2026-12-27) real launches have used both; see [phase 6 steps](#phase-6-steps) |
 | 7 | Idempotent installer, update/rollback/uninstall, then a host acceptance gap report; the real coordinator loop, a harness driver, WFP, resource caps and quiet hours are a later phase 8 (owner decision of 2026-11-23) | Phases 4 to 6 | Step 7a implemented (task `ddeb5d76`): `agentc-supervisor windows-host install` and `status`, a desired-state model with a platform-neutral plan, and a Windows backend over the Service Control Manager. Step 7b implemented (task `2064cf54`): `update`, `rollback` and `uninstall`, each stage journaled, driven natively with the runner in the test process and once against four throwaway services Windows started. Step 7c (task `012ff9f2`) ran the owner-attended installer acceptance on MiniAir on 2026-11-24 from `1f4ecdc`: install and drift repair, a stand-in launch through both installed brokers with a candidate push, the stop, runner-stop, crash, logoff and reboot-without-logon rounds, the three updates and the uninstall **passed**, and the machine was left as the run found it; see [step 7c](#step-7c-owner-attended-installer-acceptance-on-miniair-2026-11-24). **No Windows host is admitted**: no coordinator loop or provider harness ran. Step 7d (task `748f6c3a`) wrote the [gap report](#step-7d-host-acceptance-gap-report-2026-11-25) on 2026-11-25: no parity row and no parent criterion is demonstrated in full. **Phase 7 is complete for the installer only**, when step 7d's review and integration are; see [phase 7 steps](#phase-7-steps) |
-| 8 | The real coordinator loop, the role-account question, coordinator credentials for launches, a provider harness driver, WFP, resource caps and quiet hours, pinned tool profiles with a hardened clone and the browser checks, the workspace build in a launch, and the full host acceptance | Phase 7 | **Run, not passed**: step 8a ran the coordinator loop on the installed host ([step 8a](#step-8a-the-coordinator-loop-on-the-installed-host-2026-11-27)); steps 8b to 8g and 8i followed, each with its own section, the latest [step 8i](#step-8i-the-workspace-built-and-tested-in-a-launch-2026-12-17); step 8h ran the full acceptance on MiniAir and is a **blocker report** ([step 8h](#step-8h-host-acceptance-report-2026-12-27)): of the 14 parity rows 6 are demonstrated, four of them with a stated limit, 2 are met by the owner's decisions and 6 are shown in part, and the parent stays incomplete; see [phase 8 steps](#phase-8-steps). Only step 8h's acceptance, if every row passes, can admit a host |
+| 8 | The real coordinator loop, the role-account question, coordinator credentials for launches, a provider harness driver, WFP, resource caps and quiet hours, pinned tool profiles with a hardened clone and the browser checks, the workspace build in a launch, and the full host acceptance | Phase 7 | **Run, not passed**: step 8a ran the coordinator loop on the installed host ([step 8a](#step-8a-the-coordinator-loop-on-the-installed-host-2026-11-27)); steps 8b to 8g and 8i followed, each with its own section, the latest [step 8i](#step-8i-the-workspace-built-and-tested-in-a-launch-2026-12-17); step 8h ran the acceptance rounds on MiniAir and is a **blocker report** ([step 8h](#step-8h-host-acceptance-report-2026-12-27)): of the 14 parity rows 1 is demonstrated in full, 2 are met by the owner's decisions and 11 are shown in part, with 12 blockers, and the parent stays incomplete; see [phase 8 steps](#phase-8-steps). Only a later full acceptance in which every row passes can admit a host |
 
 No intermediate phase is production acceptance. Independent review and guarded
 integration complete each task; only the final acceptance can admit a host.
