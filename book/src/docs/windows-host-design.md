@@ -4000,6 +4000,22 @@ Faults of the kit, not of the host, are in its notes. The canary tasks stay
 open, since nothing integrates them. Canary task `46b452bc` holds the planted
 harness files and **must not be integrated**; the owner has to cancel it.
 
+**Evidence.** The kit, with every round's logs, its notes on attempts that did
+not count and the comparison of the tests, is one zip of 2 447 353 bytes (1669
+files) with SHA-256
+`5c6cf0e4c4a58782f35a4ee7a8633bfda3ad2f1ec4887002acf76cca477bf7dd`. It is
+pinned on the parent as coordinator artifact
+`6fe7a348-aee3-4ab3-95e5-52f67109dbe3` (job
+`2fe00ddc-34ab-432f-bb2f-1c0de5959749`) and on this task as
+`6b3d3144-da52-44c3-b65b-8d58626f22bf` (job
+`a0dada66-5fec-41e3-baf7-9890e3b38a9c`); both were downloaded again and their
+hashes checked. `MAP.md` leads from each row to its files. The archive is a
+sanitized copy: the owner's names and private instructions are replaced, and
+the programs (their SHA-256 are in `BINARIES.txt`) and `run12`'s traces and
+process lists of the whole PC are left out (`SANITIZED.txt`). The kit and the
+copy were searched for both coordinator credentials, both provider tokens and
+the push App's key: no match, and each of the 5 controls found its secret.
+
 ## Local broker contracts
 
 Named pipes are local-only, reject remote clients, and have an explicit DACL.
