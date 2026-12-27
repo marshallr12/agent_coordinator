@@ -278,6 +278,7 @@ defined by [PLAN.md](../PLAN.md); this document records current behavior.
   positive control on the reviewer's harness, clipboard and atoms between
   launches of one role, a rename race, the network policy's own effect,
   crashes of the brokers and of the reviewer's runner under a harness launch,
+  a network loss or any other interruption during a provider request or a push,
   and a lapsed attempt recovered without a person.
   **No Windows host is admitted**, the host was uninstalled afterwards, and
   the parent task stays incomplete. See
