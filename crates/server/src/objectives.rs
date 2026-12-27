@@ -383,6 +383,7 @@ async fn create_objective(
         &state.config,
         &project,
         input.planned,
+        false,
         None,
         None,
     )

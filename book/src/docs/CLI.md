@@ -1667,8 +1667,8 @@ or claim, and records the opening as a task revision and a `task.opened_by_sched
 event. `"not_before": null` clears the schedule and leaves the task planned; omitting the
 field keeps it. `tasks show` prints `not_before` and `not_before_by`. Only a human may
 set, change or clear it on a human-origin task (an agent gets `task_schedule_human_only`);
-a scheduled agent-origin task over the weekly budget is held and retried the next ISO
-week. It cannot be combined with `"planned": false`.
+a scheduled agent-origin task over its weekly limit is held, and a supervisor-eligible
+one is retried the next ISO week while a human-delivered one waits for a human. It cannot be combined with `"planned": false`.
 
 Task-definition grants are project-scoped and default-deny. A principal grant
 contains `{"target_kind":"principal","agent_principal_id":"AGENT_ID"}`; the

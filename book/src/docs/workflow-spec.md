@@ -48,7 +48,7 @@ dependencies finish. See the task views in the [API contract](api-contract.md).
 A `planned` task may carry a `not_before` time. When the service clock passes it the
 service admits the task itself (`planned` to `open`, with a task revision and a
 `task.opened_by_schedule` event naming the human who scheduled it); dependency, decision
-and objective gates and the weekly agent-task budget apply as for any admission. See
+and objective gates and the weekly agent-task limits apply as for any admission. See
 *Scheduled opening* in the [API contract](api-contract.md).
 
 | Work status | Meaning and next action |
@@ -220,24 +220,40 @@ from the principal that created it, or `service` when the service created it
 (reverts, integrator follow-ups, re-lands and internal review/integration
 tasks). A task may carry an `admission_class` (`revert`, `fix_target`,
 `deflake` or `refusal_fix`) that marks a fix; fixes are always admitted and do
-not use the budget. An agent-created task without a class is admitted only
-while fewer than N agent-originated tasks were admitted in the current ISO week
-(UTC, Monday 00:00 to the next Monday) in the task's own project; the budget
-is per project, and tasks of other projects do not count against it. The
-6th such task in a week is still created, but as `planned`, and the creation
-response carries an `admission` object with `held: true` and the reason; the
-digest lists it under `held_agent_tasks`. A human releases it by editing it to
-`planned: false`; an agent cannot, even with a task-definition grant. Human
-tasks, tasks with a class and tasks an agent itself created as `planned` are
-never held and do not use a place. N defaults to 14 and is the service setting
-`--agent-task-weekly-budget` (`COORDINATOR_AGENT_TASK_WEEKLY_BUDGET`, 0 through
-10000; 0 holds every unclassed agent task). The week rolls over with the clock:
-the first agent task of a new ISO week is admitted again. That is true of new
-tasks only. A task the budget held at creation has no `not_before`, so nothing
-admits it when the week rolls over: it stays `planned` with `held_by_budget` true
-until a human releases it. Only a held task that carries a `not_before` is tried
-again by the service, once each time an ISO week starts, with the budget checked
-anew.
+not use the budget. There are two weekly limits, counted apart and per project:
+one for tasks marked `human_delivered`, which spend the owner's attention
+(default 14), and one for those a supervisor can claim (default 100). The second
+is a ceiling too: a supervised task can file further tasks with nobody watching,
+and the spend caps bound cost, not scope. An agent-created task without a class
+is admitted only while its limit has room in the current ISO week (UTC, Monday
+00:00 to the next Monday) in the task's own project; tasks of other projects do
+not count against it. Beyond it the task is still created, but as `planned`, and
+the creation response carries an `admission` object with `held: true` and a
+reason that names the limit; the digest lists it under `held_agent_tasks`. An
+agent cannot release it, even with a task-definition grant. Human tasks, tasks
+with a class and tasks an agent itself created as `planned` are never held and
+take no place at creation.
+
+A human may override each limit for one project; agents, supervisors and the
+integrator may not. Otherwise the service settings apply:
+`--human-task-weekly-budget` (`COORDINATOR_HUMAN_TASK_WEEKLY_BUDGET`) and
+`--supervisor-task-weekly-budget`
+(`COORDINATOR_SUPERVISOR_TASK_WEEKLY_BUDGET`), each 0 through 10000, where 0 holds
+every unclassed agent task of that kind. The older
+`COORDINATOR_AGENT_TASK_WEEKLY_BUDGET` stands in for whichever of the two is not
+set, so an upgrade never raises the limit a deployment chose for either kind.
+
+A held supervisor-eligible task is admitted by the service once a new ISO week
+has started, oldest first, up to that week's limit, and only once. A held
+human-delivered task waits for a human, who releases it (`planned: false`) or
+schedules it. A held task that carries a `not_before` follows its schedule: it is
+tried again after each ISO week starts, unless it is human-delivered.
+
+Changing `human_delivered` is no way around either limit. A place once taken is
+not given back; an agent that marks an open task human-delivered needs a place of
+that limit, as does a granted agent's edit that opens a planned task, and is
+refused without one. A held task stays held when marked, and only a human can
+clear the mark. The API contract gives the exact rules.
 
 The fix classes (`revert`, `fix_target`, `deflake`, `refusal_fix`) skip the budget,
 so an agent cannot grant one to its own task. Who may set each class:

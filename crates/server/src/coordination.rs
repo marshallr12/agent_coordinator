@@ -581,6 +581,7 @@ struct Task {
     admission_class: Option<String>,
     budget_exempt: Option<String>,
     budget_held_at: Option<i64>,
+    budget_held_limit: Option<String>,
     human_delivered: bool,
     attempt_state: Option<String>,
     attempt_expires: Option<i64>,
@@ -700,7 +701,7 @@ impl Task {
         "objective_children_ready":self.objective_children_ready,"decisions_ready":self.decisions_ready,
         "objective_id":self.objective_id,"parent_objective_id":self.parent_objective_id,"parent_objective_required":self.parent_objective_required,
         "created_at":timestamp(self.created_at),"ready_since":timestamp(self.ready_since),"opened_at":self.opened_at.map(timestamp),"not_before":self.not_before.map(timestamp),"not_before_by":self.not_before_by,"last_progress_at":self.last_progress_at.map(timestamp),"archived_at":self.archived_at.map(timestamp),"preconditions":preconditions,
-        "origin":self.origin,"admission_class":self.admission_class.as_ref().or(self.budget_exempt.as_ref()),"held_by_budget":self.budget_held_at.is_some()&&self.lifecycle=="planned","human_delivered":self.human_delivered,"processing":self.processing});
+        "origin":self.origin,"admission_class":self.admission_class.as_ref().or(self.budget_exempt.as_ref()),"held_by_budget":self.budget_held_at.is_some()&&self.lifecycle=="planned","held_by_limit":self.budget_held_limit.as_ref().filter(|_| self.budget_held_at.is_some()&&self.lifecycle=="planned"),"human_delivered":self.human_delivered,"processing":self.processing});
         if self.workflow_phase.as_deref() == Some("integration") {
             value["precondition_hints"] = json!([{
                 "code":"candidate_stale_merge_conflict_requires_preflight",
@@ -1542,6 +1543,14 @@ async fn set_human_delivery(
         .bind(&id)
         .execute(&mut *m.tx)
         .await?;
+    // An agent moving an open task under the human-delivered limit needs a place there.
+    if m.actor.kind != "human"
+        && input.human_delivered
+        && !t.human_delivered
+        && t.lifecycle == "open"
+    {
+        crate::admission::claim_place(&mut m, &s.config, &p, &id).await?;
+    }
     let value = task(&mut m.tx, &p, &id, m.now).await?.value(m.now);
     Ok(response(
         m.finish(
@@ -1755,6 +1764,7 @@ async fn create_task(
         &s.config,
         &p,
         input.planned,
+        input.human_delivered,
         input.admission_class.as_deref(),
         input.admission_evidence.as_ref(),
     )
@@ -2010,10 +2020,13 @@ async fn edit_task(
                 "A human administrator must grant this agent task-definition editing authority for this project.",
             ));
         }
-        if current.budget_held_at.is_some() && current.lifecycle == "planned" && !input.planned {
+        if current.budget_held_at.is_some()
+            && current.lifecycle == "planned"
+            && (!input.planned || schedule_changed)
+        {
             return Err(AppError::human_gate(
                 "admission_budget",
-                "The weekly agent-task budget held this task as planned. A human must release it.",
+                "The weekly agent-task budget held this task as planned. A human must release or schedule it.",
             ));
         }
         let previous_dependencies: Vec<String> = sqlx::query_scalar(
@@ -2057,11 +2070,20 @@ async fn edit_task(
     };
     sqlx::query("UPDATE tasks SET title=?,description=?,acceptance_json=?,priority=?,lifecycle=?,opened_at=CASE WHEN ? THEN NULL ELSE COALESCE(opened_at,?) END,not_before=?,not_before_by=?,kind=?,revision=revision+1 WHERE id=?")
         .bind(&input.title).bind(&input.description).bind(serde_json::to_string(&input.acceptance_criteria)?).bind(input.priority).bind(if input.planned{"planned"}else{"open"}).bind(input.planned).bind(m.now).bind(scheduled).bind(scheduled_by).bind(kind).bind(&id).execute(&mut *m.tx).await?;
-    if !input.planned {
+    // A human scheduling a held human-delivered task releases it to that schedule; the service
+    // would otherwise never try it again.
+    let rescheduled = m.actor.kind == "human"
+        && current.human_delivered
+        && schedule_changed
+        && scheduled.is_some();
+    if !input.planned || rescheduled {
         sqlx::query("UPDATE tasks SET budget_held_at=NULL WHERE id=?")
             .bind(&id)
             .execute(&mut *m.tx)
             .await?;
+    }
+    if m.actor.kind == "agent" && current.lifecycle == "planned" && !input.planned {
+        crate::admission::claim_place(&mut m, &s.config, &p, &id).await?;
     }
     let mut value = save_task_revision(&mut m, &p, &id).await?;
     if let Some(grant_id) = agent_grant {
@@ -2098,29 +2120,62 @@ fn parse_not_before(text: &str) -> Result<i64, AppError> {
         })
 }
 
-/// Opens, as the service, every planned task whose `not_before` has passed, and returns how many
-/// opened. The effect is the one a human admission has (lifecycle `open`, `opened_at` the moment
-/// of opening, a new task revision and a `task.opened_by_schedule` event, origin unchanged), with
-/// the schedule's author as the recorded actor and the service named in the event as the one who
-/// acted. The weekly budget still applies to an agent-origin task: over budget it stays planned
-/// and held, and is tried again after the ISO week rolls over.
+/// The planned tasks [`open_due_tasks`] may act on: those whose `not_before` passed, and the
+/// supervisor-eligible ones the budget held without a schedule in an earlier ISO week. A held
+/// human-delivered task waits for a human. Binds `?1` the time and `?2` the week's start.
+macro_rules! due_tasks {
+    () => {
+        "FROM tasks t JOIN projects pr ON pr.id=t.project_id WHERE t.lifecycle='planned' \
+         AND t.archived_at IS NULL AND t.deleted_at IS NULL AND pr.archived_at IS NULL AND (\
+         (t.not_before<=?1 AND t.not_before_by IS NOT NULL \
+          AND (t.budget_held_at IS NULL OR (t.budget_held_at<?2 AND t.human_delivered=0))) \
+         OR (t.not_before IS NULL AND t.budget_held_at<?2 AND t.human_delivered=0))"
+    };
+}
+
+/// Opens, as the service, every planned task whose `not_before` has passed and, once a new ISO
+/// week has started, the supervisor-eligible tasks the budget held, oldest first, and returns
+/// how many opened. The effect is the one a human admission has (lifecycle `open`, `opened_at`
+/// the moment of opening, a new task revision and an event, origin unchanged). The event is
+/// `task.opened_by_schedule` with the schedule's author as the recorded actor, or
+/// `task.admitted_by_budget` with the task's creator, and names the service as the one who
+/// acted. The weekly limit still applies to an agent-origin task: over it, the task stays
+/// planned and held, and a supervisor-eligible one is tried again after the ISO week rolls over.
 ///
 /// It needs no claim: the authentication middleware calls it before any request is served, and
 /// the service calls it at startup and on a timer, so the task is open on the next read by any
 /// client. Everything happens under SQLite's writer lock, after sampling the clock. The opening
-/// clears `not_before`, so a restart or a repeated call opens nothing twice. A restored service
-/// waits for restore reconciliation, and a clock incident for its reconciliation, first.
+/// clears the hold and `not_before`, so a restart or a repeated call opens nothing twice. A
+/// restored service waits for restore reconciliation, and a clock incident for its
+/// reconciliation, first.
 pub async fn open_due_tasks(state: &AppState) -> Result<usize, AppError> {
-    const BATCH: i64 = 100;
     let now = state.now();
-    let week_start = crate::admission::week_start(now);
     // The common case takes no writer lock. A task the budget held this week is not due again
     // before the week rolls over.
-    let due: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM tasks WHERE not_before IS NOT NULL AND not_before<=? AND lifecycle='planned' AND (budget_held_at IS NULL OR budget_held_at<?))")
-        .bind(now).bind(week_start).fetch_one(&state.pool).await?;
+    let due: bool = sqlx::query_scalar(concat!("SELECT EXISTS(SELECT 1 ", due_tasks!(), ")"))
+        .bind(now)
+        .bind(crate::admission::week_start(now))
+        .fetch_one(&state.pool)
+        .await?;
     if !due {
         return Ok(0);
     }
+    // Every due task is handled before returning, so that a request served next cannot take a
+    // place ahead of an older held task. Each batch holds the writer lock on its own.
+    let mut opened = 0;
+    loop {
+        let (handled, batch) = open_due_batch(state).await?;
+        opened += batch;
+        if handled == 0 {
+            return Ok(opened);
+        }
+    }
+}
+
+/// One batch of [`open_due_tasks`]: how many due tasks it handled and how many of them opened.
+/// Each handled task stops being due.
+async fn open_due_batch(state: &AppState) -> Result<(usize, usize), AppError> {
+    const BATCH: i64 = 100;
     let mut tx = state.pool.begin_with("BEGIN IMMEDIATE").await?;
     let clock = state.sample_clock(&mut tx).await?;
     let ready: bool = sqlx::query_scalar(
@@ -2130,56 +2185,88 @@ pub async fn open_due_tasks(state: &AppState) -> Result<usize, AppError> {
     .await?;
     if clock.incident_detected || clock.incident_active || !ready {
         tx.commit().await?;
-        return Ok(0);
+        return Ok((0, 0));
     }
     let now = clock.now;
-    let week_start = crate::admission::week_start(now);
-    let rows = sqlx::query("SELECT t.id,t.project_id,t.revision,t.origin,t.admission_class,t.budget_exempt,t.budget_admitted_at,t.not_before,t.not_before_by FROM tasks t JOIN projects pr ON pr.id=t.project_id WHERE t.not_before IS NOT NULL AND t.not_before<=? AND t.lifecycle='planned' AND t.archived_at IS NULL AND t.deleted_at IS NULL AND pr.archived_at IS NULL AND t.not_before_by IS NOT NULL AND (t.budget_held_at IS NULL OR t.budget_held_at<?) ORDER BY t.not_before,t.id LIMIT ?")
-        .bind(now).bind(week_start).bind(BATCH).fetch_all(&mut *tx).await?;
+    let rows = sqlx::query(concat!(
+        "SELECT t.id,t.project_id,t.revision,t.origin,t.admission_class,t.budget_exempt,t.human_delivered,\
+         t.budget_admitted_at,t.budget_human_admitted_at,t.budget_held_at,t.not_before,t.not_before_by,\
+         (SELECT r.actor_id FROM task_revisions r WHERE r.task_id=t.id AND r.revision=1) AS created_by ",
+        due_tasks!(),
+        " ORDER BY COALESCE(t.not_before,t.created_at),t.rowid LIMIT ?3"
+    ))
+    .bind(now)
+    .bind(crate::admission::week_start(now))
+    .bind(BATCH)
+    .fetch_all(&mut *tx)
+    .await?;
     let mut opened = 0;
-    for row in rows {
-        let (id, project, by): (String, String, String) = (
-            row.get("id"),
-            row.get("project_id"),
-            row.get("not_before_by"),
-        );
-        let (revision, not_before): (i64, i64) = (row.get("revision"), row.get("not_before"));
+    for row in &rows {
+        let (id, project): (String, String) = (row.get("id"), row.get("project_id"));
+        let revision: i64 = row.get("revision");
+        let not_before: Option<i64> = row.get("not_before");
+        let by: String = match not_before {
+            Some(_) => row.get("not_before_by"),
+            None => row.get("created_by"),
+        };
+        let limit = crate::admission::Limit::of(row.get("human_delivered")).as_str();
         let admission =
-            crate::admission::admit_scheduled(&mut tx, &state.config, &project, &row, now).await?;
+            crate::admission::admit_scheduled(&mut tx, &state.config, &project, row, now).await?;
         let counted = match admission {
             crate::admission::ScheduledAdmission::Open { counted } => counted,
             crate::admission::ScheduledAdmission::Hold => {
-                sqlx::query("UPDATE tasks SET budget_held_at=? WHERE id=?")
+                sqlx::query("UPDATE tasks SET budget_held_at=?,budget_held_limit=? WHERE id=?")
                     .bind(now)
+                    .bind(limit)
                     .bind(&id)
                     .execute(&mut *tx)
                     .await?;
-                sqlx::query("INSERT INTO events(project_id,actor_id,kind,record_id,data_json,created_at) VALUES(?,?,'task.schedule_held',?,?,?)")
-                    .bind(&project).bind(&by).bind(&id)
-                    .bind(json!({"opened_by":"service","scheduled_by":by,"not_before":timestamp(not_before),"reason":"weekly_agent_task_budget"}).to_string())
-                    .bind(now).execute(&mut *tx).await?;
+                // A task held without a schedule was reported when it was created.
+                if let Some(not_before) = not_before {
+                    sqlx::query("INSERT INTO events(project_id,actor_id,kind,record_id,data_json,created_at) VALUES(?,?,'task.schedule_held',?,?,?)")
+                        .bind(&project).bind(&by).bind(&id)
+                        .bind(json!({"opened_by":"service","scheduled_by":by,"not_before":timestamp(not_before),"reason":"weekly_agent_task_budget","limit":limit}).to_string())
+                        .bind(now).execute(&mut *tx).await?;
+                }
                 continue;
             }
         };
-        sqlx::query("UPDATE tasks SET lifecycle='open',opened_at=?,not_before=NULL,not_before_by=NULL,budget_held_at=NULL,budget_admitted_at=CASE WHEN ? THEN ? ELSE budget_admitted_at END,revision=revision+1 WHERE id=?")
-            .bind(now).bind(counted).bind(now).bind(&id).execute(&mut *tx).await?;
+        if counted {
+            crate::admission::take_place(&mut tx, &id, now).await?;
+        }
+        sqlx::query("UPDATE tasks SET lifecycle='open',opened_at=?,not_before=NULL,not_before_by=NULL,budget_held_at=NULL,revision=revision+1 WHERE id=?")
+            .bind(now).bind(&id).execute(&mut *tx).await?;
         let mut value = save_task_revision_as(&mut tx, &project, &id, now, &by).await?;
-        value["scheduled_opening"] =
-            json!({"opened_by":"service","scheduled_by":by,"not_before":timestamp(not_before)});
+        let (kind, key, mut data) = match not_before {
+            Some(not_before) => (
+                "task.opened_by_schedule",
+                "scheduled_opening",
+                json!({"opened_by":"service","scheduled_by":by,"not_before":timestamp(not_before)}),
+            ),
+            None => (
+                "task.admitted_by_budget",
+                "budget_admission",
+                json!({"opened_by":"service","limit":limit,"held_at":timestamp(row.get("budget_held_at"))}),
+            ),
+        };
+        value[key] = data.clone();
         sqlx::query("UPDATE task_revisions SET data_json=? WHERE task_id=? AND revision=?")
             .bind(value.to_string())
             .bind(&id)
             .bind(revision + 1)
             .execute(&mut *tx)
             .await?;
-        sqlx::query("INSERT INTO events(project_id,actor_id,kind,record_id,data_json,created_at) VALUES(?,?,'task.opened_by_schedule',?,?,?)")
-            .bind(&project).bind(&by).bind(&id)
-            .bind(json!({"opened_by":"service","scheduled_by":by,"not_before":timestamp(not_before),"origin":row.get::<String, _>("origin"),"previous_revision":revision,"revision":revision + 1}).to_string())
+        data["origin"] = json!(row.get::<String, _>("origin"));
+        data["previous_revision"] = json!(revision);
+        data["revision"] = json!(revision + 1);
+        sqlx::query("INSERT INTO events(project_id,actor_id,kind,record_id,data_json,created_at) VALUES(?,?,?,?,?,?)")
+            .bind(&project).bind(&by).bind(kind).bind(&id)
+            .bind(data.to_string())
             .bind(now).execute(&mut *tx).await?;
         opened += 1;
     }
     tx.commit().await?;
-    Ok(opened)
+    Ok((rows.len(), opened))
 }
 
 async fn unblock_task(

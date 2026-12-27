@@ -38,7 +38,7 @@ const rows = [
 const makeTask = ([id, lifecycle, offset, held], index) => ({
   id, title: `Task ${id}`, description: `Description ${id}`, revision: 1, kind: 'code', priority: 1, lifecycle,
   work_status: lifecycle === 'planned' ? 'planned' : 'ready', created_at: iso(-(index + 1) * DAY), ready_since: iso(-(index + 1) * DAY), last_progress_at: null,
-  not_before: offset === null ? null : iso(offset), not_before_by: offset === null ? null : 'op-1', held_by_budget: held, acceptance_criteria: [],
+  not_before: offset === null ? null : iso(offset), not_before_by: offset === null ? null : 'op-1', held_by_budget: held, held_by_limit: held ? 'supervisor_eligible' : null, acceptance_criteria: [],
 });
 let tasks = rows.map(makeTask).reverse();
 const scheduled = () => tasks.filter((task) => task.lifecycle === 'planned' && task.not_before).sort((a, b) => Date.parse(a.not_before) - Date.parse(b.not_before) || (a.id < b.id ? -1 : 1));
@@ -47,7 +47,7 @@ const openingsSection = () => {
   return {
     count: list.length, within_7_days: list.filter((t) => Date.parse(t.not_before) > now && Date.parse(t.not_before) <= now + 7 * DAY).length,
     overdue: list.filter((t) => Date.parse(t.not_before) <= now).length, truncated: false,
-    items: list.map((t) => ({ task_id: t.id, title: t.title, origin: 'human', not_before: t.not_before, not_before_by: 'op-1', held_by_budget: t.held_by_budget })),
+    items: list.map((t) => ({ task_id: t.id, title: t.title, origin: 'human', not_before: t.not_before, not_before_by: 'op-1', held_by_budget: t.held_by_budget, held_by_limit: t.held_by_limit })),
   };
 };
 let autonomyMode = 'section';
@@ -177,7 +177,7 @@ async function main() {
       const task = tasks.find((item) => item.id === id);
       assert(opening[id] && opening[id][0].startsWith('Opens ') && opening[id][1] === new Date(task.not_before).toISOString() && opening[id][2] === 'TIME', `${id} should show when it opens: ${JSON.stringify(opening[id])}`);
     }
-    assert(opening['p-held'] && opening['p-held'][0] === 'Scheduled, held by the weekly agent-task budget', `The held task should say so: ${JSON.stringify(opening['p-held'])}`);
+    assert(opening['p-held'] && opening['p-held'][0] === 'Scheduled, held by the weekly supervisor-eligible agent-task limit', `The held task should say so: ${JSON.stringify(opening['p-held'])}`);
     for (const id of ['p-unscheduled', 'r-ready', 'r-open-with-time']) assert(opening[id] === null, `${id} must not show an opening: ${JSON.stringify(opening[id])}`);
 
     // ---- 2. The 7-day line and its button ------------------------------------------------------------
@@ -231,7 +231,7 @@ async function main() {
     assert(read.text.includes('2 tasks open in the next 7 days.'), `The card should count the next 7 days: ${read.text}`);
     assert(same(read.buttons, ['Task p-held', 'Task p-soon-a', 'Task p-soon-b']), `The card should link the held task and the next 7 days in order: ${JSON.stringify(read.buttons)}`);
     assert(read.headings.length === 3 && read.headings[0] === 'Due now or held (1)' && read.headings[1] !== read.headings[2], `The card groups by day: ${JSON.stringify(read.headings)}`);
-    assert(read.text.includes('Held by the weekly agent-task budget') && read.text.includes('2 more tasks open later than 7 days from now.'), `The card should explain the held task and count later ones: ${read.text}`);
+    assert(read.text.includes('Held by the weekly supervisor-eligible agent-task limit') && read.text.includes('2 more tasks open later than 7 days from now.'), `The card should explain the held task and count later ones: ${read.text}`);
     assert(!read.text.includes('p-later') && !read.text.includes('p-unscheduled') && !read.text.includes('r-open'), 'Later, unscheduled and open tasks are not listed.');
     await evaluate(`${card}.querySelectorAll('button.text-button')[1].click()`);
     await waitPage("!document.querySelector('#task-detail-view').hidden", 'task detail');
