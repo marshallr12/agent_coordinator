@@ -274,8 +274,8 @@ defined by [PLAN.md](../PLAN.md); this document records current behavior.
 - Phase 8 step 8h ran the full host acceptance on MiniAir from 2026-12-25 to
   27, on a host installed from `f6b3724`, with the real coordinator loop and
   native Claude Code in both roles. It is a **blocker report**: of the
-  parity map's 14 rows 6 are demonstrated, 2 are met by the owner's
-  decisions and 6 are shown in part. Not shown are, among others, the
+  parity map's 14 rows 6 are demonstrated, four of them with a stated
+  limit, 2 are met by the owner's decisions and 6 are shown in part. Not shown are, among others, the
   positive control on the reviewer's harness, clipboard and atoms between
   launches of one role, a rename race, and the network policy's own effect.
   **No Windows host is admitted**, the host was uninstalled afterwards, and
