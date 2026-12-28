@@ -147,6 +147,27 @@ fn a_stop_in_the_middle_of_the_tool_check_ends_the_preparation() {
 }
 
 #[test]
+fn a_stop_while_the_harness_itself_is_read_ends_the_preparation() {
+    let root = tempfile::tempdir().unwrap();
+    let harness = root
+        .path()
+        .join(crate::host_runtime::windows::harness::HARNESS);
+    let large = std::fs::File::create(harness).unwrap();
+    large.set_len(3 << 30).unwrap();
+    let signal = Arc::new(Signal::default());
+    let limits = Fixed.plan(&launch()).unwrap().0.limits;
+    let role = crate::profile::Role::Implementer;
+    // Without pins only the tools a launch runs are read.
+    let planner = Harnessed::new(role, root.path(), root.path(), limits)
+        .interrupted_by(Interrupt::by(signal.clone()));
+    let asked = stop_soon(&signal);
+    let refused = format!("{:#}", planner.admit(&launch()).unwrap_err());
+    let took = asked.join().unwrap().elapsed();
+    assert!(refused.contains(STOPPING), "{refused}");
+    assert!(took < SOON, "the reading went on for {took:?}");
+}
+
+#[test]
 fn once_the_stop_was_asked_for_nothing_is_prepared_or_started() {
     let (signal, link) = (Arc::new(Signal::default()), Endless::default());
     let interrupt = Interrupt::by(signal.clone());

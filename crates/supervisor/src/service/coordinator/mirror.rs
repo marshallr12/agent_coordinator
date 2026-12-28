@@ -55,7 +55,7 @@ impl Mirror {
         self
     }
 
-    /// This mirror, whose Git is killed once `interrupt` says to stop.
+    /// This mirror, whose fetches are killed once `interrupt` says to stop.
     pub fn interrupted_by(mut self, interrupt: Interrupt) -> Self {
         self.store = self.store.interrupted_by(interrupt);
         self
@@ -94,7 +94,7 @@ impl Mirror {
         self.prepare()?;
         let incoming = format!("refs/agentc/incoming/{}", Uuid::new_v4().simple());
         let kept = self.keep(reference, &incoming);
-        let _ = self.store.git(&["update-ref", "-d", &incoming]);
+        self.store.drop_ref(&incoming);
         kept
     }
 
@@ -102,9 +102,9 @@ impl Mirror {
     fn keep(&self, reference: &str, incoming: &str) -> Result<String> {
         self.store.fetch(reference, incoming)?;
         let named = format!("{incoming}^{{commit}}");
-        let commit = self.store.git(&["rev-parse", "--verify", &named])?;
+        let commit = self.store.local(&["rev-parse", "--verify", &named])?;
         let kept = commit_ref(&commit);
-        self.store.git(&["update-ref", &kept, &commit])?;
+        self.store.local(&["update-ref", &kept, &commit])?;
         Ok(commit)
     }
 
@@ -115,7 +115,7 @@ impl Mirror {
     fn prepare(&self) -> Result<()> {
         self.store.prepare()?;
         for (key, value) in [("gc.auto", "0"), ("maintenance.auto", "false")] {
-            self.store.git(&["config", "--local", key, value])?;
+            self.store.local(&["config", "--local", key, value])?;
         }
         Ok(())
     }

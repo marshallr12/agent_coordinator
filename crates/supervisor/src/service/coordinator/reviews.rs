@@ -154,7 +154,9 @@ impl<H: HostRuntime, C: Cli> HostReviewer<H, C> {
     }
 
     /// Releases `attempt` of `activity` in `session` with the handoff
-    /// `summary`. After a stop it has [`super::LATE_RELEASE`].
+    /// `summary`. After a stop it has [`super::LATE_RELEASE`]. A decision
+    /// that got no answer is sent again first ([`super::pending`]); once it
+    /// stands, the service refuses the release.
     fn release(
         &self,
         session: Uuid,
@@ -166,7 +168,16 @@ impl<H: HostRuntime, C: Cli> HostReviewer<H, C> {
         args.push("--input=-".into());
         let body = serde_json::to_vec(&json!({"summary": summary}))?;
         let limit = self.parts.interrupt.closing(super::LATE_RELEASE);
-        self.call(&limit, session, &args, &body).map(drop)
+        let session = session.to_string();
+        let note = |ok: bool, exit: Option<i32>| {
+            eprintln!(
+                "agentc-supervisor windows-service: sent the review session's earlier request \
+                 again: ok={ok} exit={exit:?}"
+            );
+            Ok(())
+        };
+        let output = super::pending::change(&self.cli, &limit, &session, &args, &body, note)?;
+        super::reply("reviews release", &output).map(drop)
     }
 
     /// The attempt a claim `reply` names. A reply that names none may

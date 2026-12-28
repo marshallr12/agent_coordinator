@@ -5450,8 +5450,9 @@ Each of these steps now asks whether the service is to end:
 | Staging a file and asking for the clone | Before each | It is not asked for |
 | Connecting the session of a claim | Every 50 ms | The CLI is ended |
 | Claiming a task or a review | Right before the claim, once its session is connected, then every 50 ms | No claim is sent. One the CLI is already sending has 10 seconds left |
-| The supervisor's check of the pinned tools | Before each file and each 64 KiB of one | The check ends as a refusal; it can never admit a tree |
-| Git for the mirror and for a review's clean clone | Every 50 ms | Git is ended. What an ended fetch had written stays in the mirror as a file no ref names |
+| The supervisor's check of the pinned tools, and of the ones a launch runs | Before each file and each 64 KiB of one | The check ends as a refusal; it can never admit a tree |
+| Git fetching into the mirror or making a review's clean clone | Every 50 ms | Git is ended. What an ended fetch had written stays in the mirror as a file no ref names |
+| Git's short steps inside the mirror: a setting, a ref, reading a commit | Every 50 ms | The one that runs has 5 seconds left, since a Git killed while it writes leaves a lock file that stops every later write. No other begins, but for removing the ref of the fetch, which has 5 seconds too |
 | The wait for the runner's clone | Every 250 ms | The launch is cleaned up |
 
 Ending Git or the CLI ends everything it started too: Git downloads and
@@ -5473,8 +5474,10 @@ client had prepared and not started, with its clone process, and logs each.
 One it cannot remove stays in its journal and is tried again when the next
 client leaves or the runner next starts. A runner that is itself to end does
 not begin such a removal; its next start does it. A launch that was started,
-or whose start is still being carried out, is not touched; one whose start was
-refused or failed counts as not started. A launch that had claimed something
+or whose start is still being carried out, is not touched. One whose start was
+refused or failed is removed too, unless the supervisor had asked for its end
+and not for its removal: a task's is then removed after the supervisor's next
+start, through its record, and a review's when its runner next starts. A launch that had claimed something
 keeps its record when its removal was not confirmed, and the supervisor's next
 start asks the runner about it. A connection that breaks before a start therefore costs the
 launch: the runner refuses the start, and the attempt is released.
@@ -5489,12 +5492,13 @@ stop.** An update waits 150 seconds for the service and preshutdown allows
 | The checkpoint, the release and the close of the session, together | 15 seconds, and 5 for the processes to be gone |
 | Every request to the runner about the launch, together | 15 seconds |
 
-That is 50 seconds. The code gives up each part at its limit. A review whose
-claim named no attempt has 5 seconds more to read it. The attempt it reads is
-released within the second part of the table, with no checkpoint and no
-session to close. The other 10 seconds are for what has no limit of its own:
-starting the processes and removing a review's clean clone from the local
-disk. Without a claim there are the 5 seconds for a program to be gone and the 15 for the
+That is 50 seconds. The code gives up each part at its limit, and does not wait
+for a process that is still not gone then. A review is released without a
+checkpoint, and its session stays open at the service. One whose claim named no
+attempt has 5 seconds more to read it. The other 10 seconds are for what has
+no limit of its own: starting the processes, removing a review's clean clone
+from the local disk, and a look-up of the service's name that Windows has not answered. Without a
+claim there are at most 20 seconds for Git in the mirror and the 15 for the
 runner. A stop after the claim, while the prompt is staged or the start is
 asked for, takes the last two parts of the table, 35 seconds.
 
@@ -5516,18 +5520,27 @@ the new one with a conflict, which counts as released. While the service cannot
 be reached the record stays. It counts as the host's one launch, so no new
 work is taken, and the release is tried again at each poll, five times in all
 until the next start. The ledger notes each such step as `settle_pending`.
-The same is done for an answer that was lost without a stop.
+The same is done for an answer that was lost without a stop. A review's release
+sends an unanswered decision again first; if that then stands, the release is
+refused, and nothing is left to release. When the supervisor ended between
+closing the session and noting the release, the CLI refuses the closed session,
+which counts as released too.
 
 A session that was connected for a claim that was not sent is not closed.
 
 A start that the runner confirms after the stop has made a launch that runs,
 and it is drained like any other. One whose answer is given up may have too:
-its record stays, the attempt is released, and the supervisor's next start
-takes no work while the runner says that the launch may still run.
+a task's record stays, the attempt is released, and the supervisor's next start
+takes no work while the runner says that the launch may still run. A review has
+no such record: its review is released, but its launch may run on, with nobody
+to end it, until it ends by itself or its runner next starts. Its directories
+are removed then.
 
 When a launch that ran is drained, its release has the same limit, and the
 runner has 15 seconds for each answer, since ending a launch takes as many
-requests as it takes. Renewing its attempt has no limit.
+requests as it takes. Renewing its attempt has no limit, nor has a coordinator
+call that the launch itself is making. Reading the state of an attempt that
+ended has 30 seconds, twice.
 
 The reports to the Service Control Manager come from a thread of their own
 (`service::stop_reports`), since the loop's thread may be inside one of those
@@ -5535,8 +5548,8 @@ steps: `STOP_PENDING` at once and then every `status_interval_seconds`, each
 with a higher checkpoint. They say that the service has seen the request, not
 how far it has come. No report extends the time Windows gives at preshutdown.
 
-Tests stop the loop during a clone that never ends, during the check of a
-3 GiB tool and while a claim's session connects, and find nothing claimed.
+Tests stop the loop during a clone that never ends and while a claim's session
+connects, and find nothing claimed. Others stop the check of a 3 GiB tool.
 One runs a CLI that takes half a minute to connect, one a read that is never
 answered, one a runner that never answers, and one a program whose helper
 would go on without it. With a runner that answers slowly but within its

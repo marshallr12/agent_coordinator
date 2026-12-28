@@ -250,12 +250,12 @@ impl Clones {
         making.result().map(Going::Made)
     }
 
-    /// Ends the clone being made for `launch`, if one is, with its Git.
+    /// Ends the clone being made for `launch`, if one is, with its Git. A
+    /// process that is not gone within [`GONE`] is not waited for further.
     pub fn forget(&mut self, launch: &str) {
         if let Some(mut making) = self.running.remove(launch) {
             making.job.terminate(GONE);
             let _ = making.child.kill();
-            let _ = making.child.wait();
         }
     }
 }

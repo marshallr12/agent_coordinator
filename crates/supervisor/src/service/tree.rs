@@ -49,10 +49,13 @@ impl Tree {
         Ok(Self { child })
     }
 
-    /// Kills the program and everything it started.
+    /// Kills the program and everything it started. On Windows nothing
+    /// waits for it beyond [`GONE`]: a process the system cannot end must
+    /// not hold up a stop, and none has to be reaped there.
     pub(super) fn end(&mut self) {
         self.end_started();
         let _ = self.child.kill();
+        #[cfg(not(windows))]
         let _ = self.child.wait();
     }
 

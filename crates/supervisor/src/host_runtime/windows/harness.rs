@@ -442,16 +442,19 @@ fn flags(role: Role, launch: &Launch, control: &Path) -> Vec<String> {
     flags
 }
 
+/// What reading a tool asks before each piece; its error ends the reading.
+type Step<'a> = &'a dyn Fn() -> Result<()>;
+
 /// The SHA-256, in hex, of the tool `name` in `tools`.
-fn tool_hash(tools: &Path, name: &str) -> Result<String> {
+fn tool_hash(tools: &Path, name: &str, step: Step) -> Result<String> {
     let path = tools.join(name);
-    file_hash(&path)?.ok_or_else(|| anyhow!("the tool directory has no {name}"))
+    file_hash(&path, step)?.ok_or_else(|| anyhow!("the tool directory has no {name}"))
 }
 
 /// The SHA-256, in hex, of the file at `path`, when there is one.
-fn file_hash(path: &Path) -> Result<Option<String>> {
+fn file_hash(path: &Path, step: Step) -> Result<Option<String>> {
     let path = path.to_str().context("a tool's path is not text")?;
-    super::installer::files::sha256(path)
+    super::installer::files::sha256_stepping(path, step)
 }
 
 /// The recorded harness build in `tools` when a launch of `role` with
@@ -459,15 +462,17 @@ fn file_hash(path: &Path) -> Result<Option<String>> {
 /// answer for the build found there ([`capability::decide`]), a recorded
 /// shell under both of its names, and a copy of `program` (this program)
 /// that is that program. A reviewer's candidate runner is checked by its
-/// runner at the launch's start, so it counts as ready here.
+/// runner at the launch's start, so it counts as ready here. `step` can
+/// end the reading of the tools.
 pub fn admitted(
     tools: &Path,
     role: Role,
     harness: Harness,
     program: &Path,
+    step: Step,
 ) -> Result<Option<&'static Recorded>> {
     let found = match harness {
-        Harness::Claude => Some(tool_hash(tools, HARNESS)?),
+        Harness::Claude => Some(tool_hash(tools, HARNESS, step)?),
         Harness::Codex => None,
     };
     let build = found.as_deref().map(|sha256| (version_of(sha256), sha256));
@@ -481,9 +486,9 @@ pub fn admitted(
         runner: Runner::Ready,
     };
     capability::decide(&facts).map_err(|why| anyhow!(why))?;
-    same_program(tools, program)?;
+    same_program(tools, program, step)?;
     for shell in [SHELL, BASH] {
-        capability::recorded_shell(&tool_hash(tools, shell)?).map_err(|why| anyhow!(why))?;
+        capability::recorded_shell(&tool_hash(tools, shell, step)?).map_err(|why| anyhow!(why))?;
     }
     Ok(found.as_deref().and_then(capability::recorded_claude))
 }
@@ -498,10 +503,10 @@ fn version_of(sha256: &str) -> &'static str {
 /// the bridge, the prefix and the shim a launch runs are the ones this
 /// host was built with. An update that left the copy behind refuses every
 /// launch until the copy is replaced.
-fn same_program(tools: &Path, program: &Path) -> Result<()> {
-    let mine = file_hash(program)?.context("this program's file is gone")?;
+fn same_program(tools: &Path, program: &Path, step: Step) -> Result<()> {
+    let mine = file_hash(program, step)?.context("this program's file is gone")?;
     ensure!(
-        tool_hash(tools, PROGRAM)?.eq_ignore_ascii_case(&mine),
+        tool_hash(tools, PROGRAM, step)?.eq_ignore_ascii_case(&mine),
         "the tool directory's {PROGRAM} is not this program (SHA-256 {mine}); copy this \
          program there"
     );
@@ -574,7 +579,10 @@ impl super::Planner for Harnessed {
         });
         let program = self.program()?;
         pinned
-            .and_then(|()| admitted(&self.tools, self.role, harness, &program))
+            .and_then(|()| {
+                let step = || self.interrupt.check();
+                admitted(&self.tools, self.role, harness, &program, &step)
+            })
             .map(|_| ())
             .context("the launch is refused before it is prepared")
     }

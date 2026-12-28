@@ -383,7 +383,7 @@ impl<A: Api, C: Cli> Work for CoordinatorWork<A, C> {
         let args = attempt_args("release", lease, true);
         let input = serde_json::to_vec(&json!({"summary": bounded(summary)}))?;
         let output = self.change(&limit, launch, lease, &args, &input)?;
-        let ended = output.code == Some(CONFLICT_EXIT);
+        let ended = output.code == Some(CONFLICT_EXIT) || closed(&output);
         ensure!(
             output.succeeded() || ended,
             "release failed: {}",
@@ -447,6 +447,16 @@ const LOCAL_EXIT: i32 = 2;
 const LOST_EXIT: i32 = 7;
 /// What `session close` reports for a session with no saved state.
 const SESSION_MISSING: &str = "local_session_missing";
+
+/// The CLI's exit code for a session the service does not accept.
+const SESSION_EXIT: i32 = 3;
+
+/// Whether the CLI refused because `session close` had closed the session.
+/// Only a release that was made is followed by that, so there is nothing
+/// left to release: the service ended before it could note so.
+fn closed(output: &CliOutput) -> bool {
+    output.code == Some(SESSION_EXIT) && output.failure().code == "session_closed"
+}
 
 /// What closing a launch's session came to.
 #[derive(Debug, Clone, PartialEq, Eq)]
