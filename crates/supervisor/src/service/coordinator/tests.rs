@@ -311,6 +311,24 @@ fn any_other_release_failure_is_an_error_and_keeps_the_session_for_the_next_try(
     assert_eq!(work.cli.commands(), ["checkpoint", "release"]);
 }
 
+#[test]
+fn a_release_in_a_session_that_was_closed_after_an_earlier_one_counts_as_made() {
+    let dir = tempfile::tempdir().unwrap();
+    let closed = || refused(3, "session_closed");
+    let mut work = work(
+        &dir,
+        FakeApi::default(),
+        FakeCli::answering(vec![closed(), closed()]),
+    );
+    work.release(&launch(), &lease(), "x").unwrap();
+    assert_eq!(work.ledger.events()[1]["ended"], true);
+    // Any other refusal of the session leaves the release to be made.
+    let other = refused(3, "authentication_required");
+    let answers = vec![other.clone(), other];
+    let mut work = super::tests::work(&dir, FakeApi::default(), FakeCli::answering(answers));
+    assert!(work.release(&launch(), &lease(), "x").is_err());
+}
+
 /// Releases with a CLI whose `session close` runs answer `closes` in turn,
 /// returning what the release returned, the commands run and the ledger's
 /// session-close event.

@@ -14,10 +14,39 @@ use crate::service::interrupt::Limit;
 use anyhow::Result;
 use serde_json::json;
 
+/// Runs `args`, a change made in `session`, through `cli` within `limit`.
+/// When the CLI refuses it by itself, an earlier request of the session may
+/// be in the way: that one is sent first, then `args` once more. `note` is
+/// told what sending the earlier one came to.
+pub(super) fn change(
+    cli: &impl Cli,
+    limit: &Limit,
+    session: &str,
+    args: &[String],
+    input: &[u8],
+    note: impl FnOnce(bool, Option<i32>) -> Result<()>,
+) -> Result<CliOutput> {
+    let run = || cli.run_within(limit, session, args, input);
+    let first = run()?;
+    if first.code != Some(LOCAL_EXIT) {
+        return Ok(first);
+    }
+    let retried = cli.run_within(limit, session, &["retry".to_owned()], b"")?;
+    let settled = !still_held(&retried);
+    note(settled, retried.code)?;
+    if settled { run() } else { Ok(first) }
+}
+
+/// Whether the session still holds its request after `retried`: the CLI got
+/// no final answer. [`LOCAL_EXIT`] says either that nothing was held or that
+/// the service refused the request for good; the session is free after both.
+fn still_held(retried: &CliOutput) -> bool {
+    matches!(retried.code, None | Some(LOST_EXIT))
+}
+
 impl<A: Api, C: Cli> CoordinatorWork<A, C> {
-    /// Runs `args`, a change about `launch`'s attempt, within `limit`. When
-    /// the CLI refuses it by itself, an earlier request of the session may be
-    /// in the way: that one is sent first, then `args` once more.
+    /// Makes a change about `launch`'s attempt ([`change`]) and records
+    /// when an earlier request had to be sent first.
     pub(super) fn change(
         &self,
         limit: &Limit,
@@ -26,26 +55,10 @@ impl<A: Api, C: Cli> CoordinatorWork<A, C> {
         args: &[String],
         input: &[u8],
     ) -> Result<CliOutput> {
-        let run = || (self.cli).run_within(limit, &session(launch), args, input);
-        let first = run()?;
-        if first.code != Some(LOCAL_EXIT) || !self.settle_pending(limit, launch, lease)? {
-            return Ok(first);
-        }
-        run()
-    }
-
-    /// Sends the request that `launch`'s session still holds, and says
-    /// whether another may follow. It may not when the CLI got no final
-    /// answer, since it then still holds that request. Exit code
-    /// [`LOCAL_EXIT`] says either that nothing was held or that the service
-    /// refused the request for good; the session is free after both. What
-    /// came of it is recorded.
-    fn settle_pending(&self, limit: &Limit, launch: &Launch, lease: &Lease) -> Result<bool> {
-        let retry = ["retry".to_owned()];
-        let output = (self.cli).run_within(limit, &session(launch), &retry, b"")?;
-        let settled = !matches!(output.code, None | Some(LOST_EXIT));
-        let fields = json!({"ok": settled, "exit": output.code});
-        self.record("settle_pending", launch, lease, fields)?;
-        Ok(settled)
+        let note = |ok: bool, exit: Option<i32>| {
+            let fields = json!({"ok": ok, "exit": exit});
+            self.record("settle_pending", launch, lease, fields)
+        };
+        change(&self.cli, limit, &session(launch), args, input, note)
     }
 }
