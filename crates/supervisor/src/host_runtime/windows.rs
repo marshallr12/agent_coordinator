@@ -49,6 +49,7 @@ pub mod broker_service;
 pub mod candidate;
 pub mod candidate_pipe;
 pub mod candidate_shell;
+pub mod clone_progress;
 pub mod clones;
 pub mod crt_streams;
 pub mod desktop;

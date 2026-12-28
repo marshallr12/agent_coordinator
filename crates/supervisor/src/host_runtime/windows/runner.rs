@@ -10,7 +10,7 @@
 use super::broker::{Role, checked_digests, credential_digest};
 use super::candidate::{self, Candidate, CandidateSpec, Tuning};
 use super::candidate_pipe::{self, Server};
-use super::clones::Clones;
+use super::clones::{Clones, Going};
 use super::desktop::StationNotOurs;
 use super::egress_admission::{Admissions, BrokerRoute, EgressRoute};
 use super::journal::{CandidateRecord, Entry, Journal, Stage};
@@ -408,19 +408,18 @@ impl Runner {
         })
     }
 
-    /// How the clone of `launch` goes. Once it is made, what its Git files
+    /// How the clone of `launch` goes: how far it is, then the commit and
+    /// how long the check of the tools and Git took. Once it is made, what its Git files
     /// are is kept for the launch's start.
     fn cloned(&mut self, launch: &str) -> Result<Value> {
         self.entry(launch)?;
-        Ok(match self.clones.poll(launch)? {
-            Some(base) => {
-                if let Some((tree, state)) = self.trees.get_mut(launch) {
-                    *state = tree_state::state(tree)?;
-                }
-                json!({"done": true, "base": base})
-            }
-            None => json!({"done": false}),
-        })
+        let going = self.clones.poll(launch)?;
+        if matches!(going, Going::Made(_))
+            && let Some((tree, state)) = self.trees.get_mut(launch)
+        {
+            *state = tree_state::state(tree)?;
+        }
+        Ok(going.answer())
     }
 
     /// This runner, preparing and starting a launch only while the filter

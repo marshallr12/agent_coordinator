@@ -75,7 +75,7 @@ impl Interrupt {
 
 /// Reads all of `pipe` on a thread of its own, so a program that prints a
 /// lot never waits for its reader.
-fn read(pipe: Option<impl Read + Send + 'static>) -> JoinHandle<Vec<u8>> {
+pub(crate) fn read(pipe: Option<impl Read + Send + 'static>) -> JoinHandle<Vec<u8>> {
     std::thread::spawn(move || {
         let mut bytes = Vec::new();
         if let Some(mut pipe) = pipe {

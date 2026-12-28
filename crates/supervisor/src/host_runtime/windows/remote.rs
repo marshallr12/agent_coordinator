@@ -29,6 +29,7 @@
 use super::Planner;
 use super::broker::{Role, checked_digests, credential_digest};
 use super::candidate::CandidateSpec;
+use super::clone_progress::{Part, Patience, Progress, Wait};
 use super::followed::Followed;
 use super::launch_clone::At;
 use super::launcher::Staged;
@@ -48,8 +49,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
-/// How long the host waits for a runner to make a launch's clone.
-pub const CLONE_PATIENCE: Duration = Duration::from_secs(300);
 /// How long the host waits between two questions about a clone.
 const CLONE_TICK: Duration = Duration::from_millis(250);
 
@@ -135,6 +134,8 @@ pub struct RemoteHost<P: Planner, L: Link> {
     bases: BTreeMap<Uuid, String>,
     /// Gives up a preparation when the service is to end.
     interrupt: Interrupt,
+    /// How long a clone is waited for.
+    patience: Patience,
 }
 
 impl<P: Planner, L: Link> RemoteHost<P, L> {
@@ -151,7 +152,14 @@ impl<P: Planner, L: Link> RemoteHost<P, L> {
             outputs: RefCell::default(),
             bases: BTreeMap::new(),
             interrupt: Interrupt::default(),
+            patience: Patience::default(),
         }
+    }
+
+    /// This runtime, waiting for a clone as `patience` says.
+    pub fn waiting(mut self, patience: Patience) -> Self {
+        self.patience = patience;
+        self
     }
 
     /// This runtime, preparing and starting nothing once `interrupt` says to
@@ -162,7 +170,7 @@ impl<P: Planner, L: Link> RemoteHost<P, L> {
     }
 
     /// Has the runner make `launch`'s clone, when its planner names a
-    /// commit, and waits up to [`CLONE_PATIENCE`] for it. A commit that
+    /// commit, and waits for it as [`Wait`] says. A commit that
     /// cannot be had, or a clone that fails, takes the prepared launch with
     /// it.
     fn make_clone(&mut self, launch: &Launch) -> Result<()> {
@@ -187,7 +195,7 @@ impl<P: Planner, L: Link> RemoteHost<P, L> {
         let mut request = Self::about("clone", launch);
         request["at"] = json!(at);
         self.call(request)?;
-        let asked = Instant::now();
+        let mut wait = Wait::new(self.patience, Instant::now());
         loop {
             self.interrupt.check()?;
             let answer = self.call(Self::about("cloned", launch))?;
@@ -200,9 +208,10 @@ impl<P: Planner, L: Link> RemoteHost<P, L> {
                     "the clone is at {base}, not at {}",
                     at.revision()
                 );
+                note_times(launch, &answer);
                 return Ok(base.to_owned());
             }
-            ensure!(asked.elapsed() < CLONE_PATIENCE, "the clone took too long");
+            wait.look(progress_in(&answer), Instant::now())?;
             std::thread::sleep(CLONE_TICK);
         }
     }
@@ -582,6 +591,28 @@ impl<P: Planner, L: Link> HostRuntime for RemoteHost<P, L> {
     }
 }
 
+/// How far a `cloned` answer says the clone is. One that does not say is
+/// given Git's time, as every clone once was.
+fn progress_in(answer: &Value) -> Progress {
+    let unsaid = Progress {
+        part: Part::Git,
+        steps: 0,
+    };
+    serde_json::from_value(answer.clone()).unwrap_or(unsaid)
+}
+
+/// Logs how long each part of `launch`'s clone took, when `answer` says.
+fn note_times(launch: &Launch, answer: &Value) {
+    let seconds = |field: &str| answer[field].as_u64().map(|ms| ms as f64 / 1000.0);
+    if let (Some(check), Some(git)) = (seconds("check_ms"), seconds("git_ms")) {
+        eprintln!(
+            "agentc-supervisor run: clone of launch {}: {check:.1} s to check the pinned tools, \
+             {git:.1} s for Git",
+            launch.session_id
+        );
+    }
+}
+
 /// The job bounds an `observe` answer names; an older runner names none.
 fn exceeded_in(answer: &Value) -> Vec<String> {
     let names = answer["exceeded"].as_array().into_iter().flatten();
@@ -600,6 +631,8 @@ fn exit_in(answer: &Value) -> Observation {
     }
 }
 
+#[cfg(test)]
+mod clone_tests;
 #[cfg(test)]
 mod crash_tests;
 #[cfg(test)]
