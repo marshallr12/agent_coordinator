@@ -5538,6 +5538,37 @@ and the owner decided on 2026-12-28 to accept this without one. So it is
 **not shown** that an installed host releases the attempt before it stops.
 Recovery after the boot is unchanged.
 
+#### A lapsed lease of the host's own, 2026-12-28
+
+When the network is away for longer than the lease, the host ends its launch
+once the service answers again, and the service refuses the release with
+`lease_expired`. In round `network-lapse` of step 8h the task then stayed
+`recovery_required`: the loop claims ordinary work only, because a recovery
+needs evidence of what the earlier holder left (task `1bfab1e8`).
+
+Of its own attempt the host has that evidence. It releases only after the
+launch has ended, it keeps none of the launch's files, and it registers no job.
+So after a release refused with `lease_expired` it now does this in the
+launch's session:
+
+1. It reads the task. If the newest attempt is not its own, it stops here.
+2. It claims the task with `--mode=recovery` at the revision it read.
+3. It resolves the recovery with the disposition `restart`, since nothing of the
+   launch is kept.
+4. It releases the attempt with the summary the first release carried. The task
+   is then ready, and the next launch begins afresh.
+
+The ledger's `lapse_recovery` line says what came of it. A failure is logged and
+does not hold up the loop: the launch counts as settled, and the task waits as
+before. A project whose `recovery_mode` is `manual` refuses the claim, and the
+task waits for a person. The same path runs when a supervisor that was down
+for longer than the lease settles its record at its next start.
+
+A reviewer's lapsed review needs none of this: unless the project's recovery is
+manual, the service offers it to reviewers again. A candidate that the launch had already pushed stays on
+its own reference and is not handed in. This is tested with a scripted CLI; no
+installed host has done it yet.
+
 #### Owner runbook for phase 4c
 
 This is what the owner runs on MiniAir from an **elevated** session. Task

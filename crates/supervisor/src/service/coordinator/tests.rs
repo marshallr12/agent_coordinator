@@ -8,10 +8,10 @@ use std::sync::Mutex;
 /// A coordinator whose `next` and task details are fixed, recording the
 /// projects it was asked about.
 #[derive(Default)]
-struct FakeApi {
-    next: Value,
-    detail: Option<Value>,
-    asked: Mutex<Vec<String>>,
+pub(super) struct FakeApi {
+    pub(super) next: Value,
+    pub(super) detail: Option<Value>,
+    pub(super) asked: Mutex<Vec<String>>,
 }
 
 impl Api for FakeApi {
@@ -33,13 +33,13 @@ impl Api for FakeApi {
 /// A CLI that answers each call with the next queued output (success with
 /// `{}` when none is left) and records the calls.
 #[derive(Default)]
-struct FakeCli {
-    answers: RefCell<VecDeque<CliOutput>>,
-    calls: RefCell<Vec<(String, Vec<String>, String)>>,
+pub(super) struct FakeCli {
+    pub(super) answers: RefCell<VecDeque<CliOutput>>,
+    pub(super) calls: RefCell<Vec<(String, Vec<String>, String)>>,
 }
 
 impl FakeCli {
-    fn answering(answers: Vec<CliOutput>) -> Self {
+    pub(super) fn answering(answers: Vec<CliOutput>) -> Self {
         Self {
             answers: RefCell::new(answers.into()),
             ..Self::default()
@@ -61,7 +61,7 @@ impl Cli for FakeCli {
     }
 }
 
-fn ok(body: Value) -> CliOutput {
+pub(super) fn ok(body: Value) -> CliOutput {
     CliOutput {
         code: Some(0),
         stdout: serde_json::to_vec(&body).unwrap(),
@@ -69,7 +69,7 @@ fn ok(body: Value) -> CliOutput {
     }
 }
 
-fn refused(code: i32, error: &str) -> CliOutput {
+pub(super) fn refused(code: i32, error: &str) -> CliOutput {
     let body = json!({"error": {"code": error, "message": "refused"}});
     CliOutput {
         code: Some(code),
@@ -78,7 +78,7 @@ fn refused(code: i32, error: &str) -> CliOutput {
 }
 
 /// A `claim --json` answer for attempt `a1` at `generation`.
-fn claimed(generation: u64) -> Value {
+pub(super) fn claimed(generation: u64) -> Value {
     let attempt = json!({"id": "a1", "generation": generation,
                          "expires_at": "2026-11-26T02:00:00Z",
                          "last_progress_at": "2026-11-26T01:00:00Z"});
@@ -86,7 +86,7 @@ fn claimed(generation: u64) -> Value {
                     "renew_after_seconds": 60}})
 }
 
-fn launch() -> Launch {
+pub(super) fn launch() -> Launch {
     let suggestion = Suggestion {
         task: "t1".into(),
         revision: 3,
@@ -95,18 +95,22 @@ fn launch() -> Launch {
     Launch::plan(&Config::default(), "p1", suggestion)
 }
 
-fn lease() -> Lease {
+pub(super) fn lease() -> Lease {
     Lease::parse(&claimed(2)).unwrap()
 }
 
 /// Work over `api` and `cli`, with a ledger in `dir`.
-fn work(dir: &tempfile::TempDir, api: FakeApi, cli: FakeCli) -> CoordinatorWork<FakeApi, FakeCli> {
+pub(super) fn work(
+    dir: &tempfile::TempDir,
+    api: FakeApi,
+    cli: FakeCli,
+) -> CoordinatorWork<FakeApi, FakeCli> {
     let ledger = Ledger::at(&dir.path().join("ledger.jsonl"));
     CoordinatorWork::new("p1", Arc::new(api), cli, ledger)
 }
 
 /// The ledger's event names.
-fn events(work: &CoordinatorWork<FakeApi, FakeCli>) -> Vec<String> {
+pub(super) fn events(work: &CoordinatorWork<FakeApi, FakeCli>) -> Vec<String> {
     let names = work.ledger.events().into_iter();
     names
         .map(|e| e["event"].as_str().unwrap().to_owned())

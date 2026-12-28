@@ -31,6 +31,7 @@ use std::sync::Arc;
 
 mod access;
 pub mod candidates;
+mod lapse;
 pub mod launch_calls;
 pub mod mirror;
 pub mod reviews;
@@ -332,9 +333,10 @@ impl<A: Api, C: Cli> Work for CoordinatorWork<A, C> {
     }
 
     /// Checkpoints, then releases with the handoff on standard input; a 409
-    /// means the attempt had already ended. Once the release is recorded
-    /// the launch's session is closed; a release that failed keeps its
-    /// session for the next try.
+    /// means the attempt had already ended; one whose lease ran out is
+    /// recovered and released ([`lapse`]). Once the release is recorded the
+    /// launch's session is closed; a release that failed keeps its session
+    /// for the next try.
     fn release(&mut self, launch: &Launch, lease: &Lease, summary: &str) -> Result<()> {
         self.checkpoint(launch, lease, summary)?;
         let args = attempt_args("release", lease, true);
@@ -348,6 +350,9 @@ impl<A: Api, C: Cli> Work for CoordinatorWork<A, C> {
         );
         let fields = json!({"summary": summary, "ended": ended});
         self.record("release", launch, lease, fields)?;
+        if ended && output.failure().code == lapse::LAPSED {
+            self.settle_lapse(launch, lease, summary);
+        }
         self.close_session(launch, lease);
         Ok(())
     }
