@@ -5472,10 +5472,11 @@ own: when its client leaves, for whatever reason, it removes every launch that
 client had prepared and not started, with its clone process, and logs each.
 One it cannot remove stays in its journal and is tried again when the next
 client leaves or the runner next starts. A runner that is itself to end does
-not begin such a removal; its next start does it. A launch whose start was
-asked for is not touched. A launch that had claimed something keeps its record
-when its removal was not confirmed, and the supervisor's next start asks the
-runner about it. A connection that breaks before a start therefore costs the
+not begin such a removal; its next start does it. A launch that was started,
+or whose start is still being carried out, is not touched; one whose start was
+refused or failed counts as not started. A launch that had claimed something
+keeps its record when its removal was not confirmed, and the supervisor's next
+start asks the runner about it. A connection that breaks before a start therefore costs the
 launch: the runner refuses the start, and the attempt is released.
 
 **The bound: a preparation has ended, clean-up included, 60 seconds after the
@@ -5489,20 +5490,35 @@ stop.** An update waits 150 seconds for the service and preshutdown allows
 | Every request to the runner about the launch, together | 15 seconds |
 
 That is 50 seconds. The code gives up each part at its limit. A review whose
-claim named no attempt has 5 seconds more to read it, but then nothing to
-release. The other 10 seconds are for what has no limit of its own: starting
-the processes and removing a review's clean clone from the local disk. Without
-a claim there are the 5 seconds for a program to be gone and the 15 for the
+claim named no attempt has 5 seconds more to read it. The attempt it reads is
+released within the second part of the table, with no checkpoint and no
+session to close. The other 10 seconds are for what has no limit of its own:
+starting the processes and removing a review's clean clone from the local
+disk. Without a claim there are the 5 seconds for a program to be gone and the 15 for the
 runner. A stop after the claim, while the prompt is staged or the start is
 asked for, takes the last two parts of the table, 35 seconds.
 
 No claim is sent and nothing is started after the stop. A claim that is
 granted in those 10 seconds is released and its launch is refused. A CLI that
 is ended after them may have been granted an attempt nobody then knows of; it
-lapses with its lease. A task's release that did not get through is repeated
-after the next start, since the launch's record stays; a review's lapses with
-its lease. A session that was connected for a claim that was not sent is not
-closed.
+lapses with its lease. A task's release that did not get through is made after
+the next start, since the launch's record stays; a review's lapses with its
+lease.
+
+The CLI saves a change before it sends it, and refuses any other change of the
+same session until the saved one is answered. A checkpoint or release that was
+ended at its limit is therefore still in the way at the next start, whose
+release has another text. When the CLI refuses a checkpoint or release by
+itself, the supervisor has it send the saved request again (`retry`), which
+carries the key it was first sent with, and then makes its own. If the old
+release had arrived after all, or the lease has run out, the service answers
+the new one with a conflict, which counts as released. While the service cannot
+be reached the record stays. It counts as the host's one launch, so no new
+work is taken, and the release is tried again at each poll, five times in all
+until the next start. The ledger notes each such step as `settle_pending`.
+The same is done for an answer that was lost without a stop.
+
+A session that was connected for a claim that was not sent is not closed.
 
 A start that the runner confirms after the stop has made a launch that runs,
 and it is drained like any other. One whose answer is given up may have too:
@@ -5529,6 +5545,12 @@ the prompt, and each time the answers share the one limit. A `prepare` that is
 answered too late leaves the runner without its client, and a runner service
 whose client leaves removes the launch it had not started and keeps the one it
 had.
+
+The probe and tool-probe rounds, which the owner turns on for an acceptance
+round, prepare launches of their own and do not look for a stop. One is
+reported at once but acted on only when the round has ended, so the 60 seconds
+do not hold for them.
+
 This has not yet been timed on an installed host.
 
 #### Owner runbook for phase 4c
