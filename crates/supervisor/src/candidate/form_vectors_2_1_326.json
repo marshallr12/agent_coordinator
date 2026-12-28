@@ -1,0 +1,114 @@
+[
+ [
+  "echo plain",
+  "source /c/Users/role/.claude/shell-snapshots/snapshot-bash-1798434293020-bc15rj.sh 2>/dev/null || true && export TEMP='C:\\Users\\role\\AppData\\Local\\Temp' TMP='C:\\Users\\role\\AppData\\Local\\Temp' && { \\builtin shopt -u extglob || \\builtin setopt NO_EXTENDED_GLOB NO_BARE_GLOB_QUAL NO_BRACE_CCL NO_MAGIC_EQUAL_SUBST; } >/dev/null 2>&1 || true && { \\builtin unalias -- 'which'; \\builtin unset -f -- 'which'; } >/dev/null 2>&1 || true && { \\builtin unalias -- 'unsetenv'; \\builtin unset -f -- 'unsetenv'; } >/dev/null 2>&1 || true && eval 'echo plain' < /dev/null && pwd -P >| /c/Users/role/AppData/Local/Temp/claude-0aad-cwd"
+ ],
+ [
+  "cat <<'EOF'\nhi\nEOF",
+  "source /c/Users/role/.claude/shell-snapshots/snapshot-bash-1798434293020-bc15rj.sh 2>/dev/null || true && export TEMP='C:\\Users\\role\\AppData\\Local\\Temp' TMP='C:\\Users\\role\\AppData\\Local\\Temp' && { \\builtin shopt -u extglob || \\builtin setopt NO_EXTENDED_GLOB NO_BARE_GLOB_QUAL NO_BRACE_CCL NO_MAGIC_EQUAL_SUBST; } >/dev/null 2>&1 || true && { \\builtin unalias -- 'which'; \\builtin unset -f -- 'which'; } >/dev/null 2>&1 || true && { \\builtin unalias -- 'unsetenv'; \\builtin unset -f -- 'unsetenv'; } >/dev/null 2>&1 || true && eval 'cat <<'\"'\"'EOF'\"'\"'\nhi\nEOF' && pwd -P >| /c/Users/role/AppData/Local/Temp/claude-4f16-cwd"
+ ],
+ [
+  "cat <<EOF\nit's $((1+1))\nEOF",
+  "source /c/Users/role/.claude/shell-snapshots/snapshot-bash-1798434293020-bc15rj.sh 2>/dev/null || true && export TEMP='C:\\Users\\role\\AppData\\Local\\Temp' TMP='C:\\Users\\role\\AppData\\Local\\Temp' && { \\builtin shopt -u extglob || \\builtin setopt NO_EXTENDED_GLOB NO_BARE_GLOB_QUAL NO_BRACE_CCL NO_MAGIC_EQUAL_SUBST; } >/dev/null 2>&1 || true && { \\builtin unalias -- 'which'; \\builtin unset -f -- 'which'; } >/dev/null 2>&1 || true && { \\builtin unalias -- 'unsetenv'; \\builtin unset -f -- 'unsetenv'; } >/dev/null 2>&1 || true && eval 'cat <<EOF\nit'\"'\"'s $((1+1))\nEOF' && pwd -P >| /c/Users/role/AppData/Local/Temp/claude-3e07-cwd"
+ ],
+ [
+  "echo '<a@example.invalid>'",
+  "source /c/Users/role/.claude/shell-snapshots/snapshot-bash-1798434293020-bc15rj.sh 2>/dev/null || true && export TEMP='C:\\Users\\role\\AppData\\Local\\Temp' TMP='C:\\Users\\role\\AppData\\Local\\Temp' && { \\builtin shopt -u extglob || \\builtin setopt NO_EXTENDED_GLOB NO_BARE_GLOB_QUAL NO_BRACE_CCL NO_MAGIC_EQUAL_SUBST; } >/dev/null 2>&1 || true && { \\builtin unalias -- 'which'; \\builtin unset -f -- 'which'; } >/dev/null 2>&1 || true && { \\builtin unalias -- 'unsetenv'; \\builtin unset -f -- 'unsetenv'; } >/dev/null 2>&1 || true && eval 'echo '\"'\"'<a@example.invalid>'\"'\"'' < /dev/null && pwd -P >| /c/Users/role/AppData/Local/Temp/claude-b9a9-cwd"
+ ],
+ [
+  "echo \"a < b\"",
+  "source /c/Users/role/.claude/shell-snapshots/snapshot-bash-1798434293020-bc15rj.sh 2>/dev/null || true && export TEMP='C:\\Users\\role\\AppData\\Local\\Temp' TMP='C:\\Users\\role\\AppData\\Local\\Temp' && { \\builtin shopt -u extglob || \\builtin setopt NO_EXTENDED_GLOB NO_BARE_GLOB_QUAL NO_BRACE_CCL NO_MAGIC_EQUAL_SUBST; } >/dev/null 2>&1 || true && { \\builtin unalias -- 'which'; \\builtin unset -f -- 'which'; } >/dev/null 2>&1 || true && { \\builtin unalias -- 'unsetenv'; \\builtin unset -f -- 'unsetenv'; } >/dev/null 2>&1 || true && eval 'echo \"a < b\"' && pwd -P >| /c/Users/role/AppData/Local/Temp/claude-9036-cwd"
+ ],
+ [
+  "git commit --allow-empty -m \"Test\n\nCo-Authored-By: A B <a@example.invalid>\"",
+  "source /c/Users/role/.claude/shell-snapshots/snapshot-bash-1798434293020-bc15rj.sh 2>/dev/null || true && export TEMP='C:\\Users\\role\\AppData\\Local\\Temp' TMP='C:\\Users\\role\\AppData\\Local\\Temp' && { \\builtin shopt -u extglob || \\builtin setopt NO_EXTENDED_GLOB NO_BARE_GLOB_QUAL NO_BRACE_CCL NO_MAGIC_EQUAL_SUBST; } >/dev/null 2>&1 || true && { \\builtin unalias -- 'which'; \\builtin unset -f -- 'which'; } >/dev/null 2>&1 || true && { \\builtin unalias -- 'unsetenv'; \\builtin unset -f -- 'unsetenv'; } >/dev/null 2>&1 || true && eval 'git commit --allow-empty -m \"Test\n\nCo-Authored-By: A B <a@example.invalid>\"' && pwd -P >| /c/Users/role/AppData/Local/Temp/claude-7bf5-cwd"
+ ],
+ [
+  "git commit --allow-empty -m \"$(cat <<'EOF'\nTest two\n\nCo-Authored-By: A B <a@example.invalid>\nEOF\n)\"",
+  "{ case \"${BASH_VERSINFO-}\" in '2'|'3') \\builtin printf '%s\\n' '__CLAUDE_CODE_DID_NOT_RUN_BASH_TOO_OLD='\"${BASH_VERSION-}\" >&2; \\builtin exit 126; \\exit 126;; esac; } && source /c/Users/role/.claude/shell-snapshots/snapshot-bash-1798434293020-bc15rj.sh 2>/dev/null || true && export TEMP='C:\\Users\\role\\AppData\\Local\\Temp' TMP='C:\\Users\\role\\AppData\\Local\\Temp' && { \\builtin shopt -u extglob || \\builtin setopt NO_EXTENDED_GLOB NO_BARE_GLOB_QUAL NO_BRACE_CCL NO_MAGIC_EQUAL_SUBST; } >/dev/null 2>&1 || true && { \\builtin unalias -- 'which'; \\builtin unset -f -- 'which'; } >/dev/null 2>&1 || true && { \\builtin unalias -- 'unsetenv'; \\builtin unset -f -- 'unsetenv'; } >/dev/null 2>&1 || true && eval 'git commit --allow-empty -m \"$(cat <<'\"'\"'EOF'\"'\"'\nTest two\n\nCo-Authored-By: A B <a@example.invalid>\nEOF\n)\"' && pwd -P >| /c/Users/role/AppData/Local/Temp/claude-d487-cwd"
+ ],
+ [
+  "echo a | cat",
+  "source /c/Users/role/.claude/shell-snapshots/snapshot-bash-1798434293020-bc15rj.sh 2>/dev/null || true && export TEMP='C:\\Users\\role\\AppData\\Local\\Temp' TMP='C:\\Users\\role\\AppData\\Local\\Temp' && { \\builtin shopt -u extglob || \\builtin setopt NO_EXTENDED_GLOB NO_BARE_GLOB_QUAL NO_BRACE_CCL NO_MAGIC_EQUAL_SUBST; } >/dev/null 2>&1 || true && { \\builtin unalias -- 'which'; \\builtin unset -f -- 'which'; } >/dev/null 2>&1 || true && { \\builtin unalias -- 'unsetenv'; \\builtin unset -f -- 'unsetenv'; } >/dev/null 2>&1 || true && eval 'echo a | cat' < /dev/null && pwd -P >| /c/Users/role/AppData/Local/Temp/claude-0b06-cwd"
+ ],
+ [
+  "cat < in.txt",
+  "source /c/Users/role/.claude/shell-snapshots/snapshot-bash-1798434293020-bc15rj.sh 2>/dev/null || true && export TEMP='C:\\Users\\role\\AppData\\Local\\Temp' TMP='C:\\Users\\role\\AppData\\Local\\Temp' && { \\builtin shopt -u extglob || \\builtin setopt NO_EXTENDED_GLOB NO_BARE_GLOB_QUAL NO_BRACE_CCL NO_MAGIC_EQUAL_SUBST; } >/dev/null 2>&1 || true && { \\builtin unalias -- 'which'; \\builtin unset -f -- 'which'; } >/dev/null 2>&1 || true && { \\builtin unalias -- 'unsetenv'; \\builtin unset -f -- 'unsetenv'; } >/dev/null 2>&1 || true && eval 'cat < in.txt' && pwd -P >| /c/Users/role/AppData/Local/Temp/claude-771b-cwd"
+ ],
+ [
+  "cat <<< here",
+  "source /c/Users/role/.claude/shell-snapshots/snapshot-bash-1798434293020-bc15rj.sh 2>/dev/null || true && export TEMP='C:\\Users\\role\\AppData\\Local\\Temp' TMP='C:\\Users\\role\\AppData\\Local\\Temp' && { \\builtin shopt -u extglob || \\builtin setopt NO_EXTENDED_GLOB NO_BARE_GLOB_QUAL NO_BRACE_CCL NO_MAGIC_EQUAL_SUBST; } >/dev/null 2>&1 || true && { \\builtin unalias -- 'which'; \\builtin unset -f -- 'which'; } >/dev/null 2>&1 || true && { \\builtin unalias -- 'unsetenv'; \\builtin unset -f -- 'unsetenv'; } >/dev/null 2>&1 || true && eval 'cat <<< here' && pwd -P >| /c/Users/role/AppData/Local/Temp/claude-ffe2-cwd"
+ ],
+ [
+  "cat <<'EOF' | cat\nhi\nEOF",
+  "source /c/Users/role/.claude/shell-snapshots/snapshot-bash-1798434293020-bc15rj.sh 2>/dev/null || true && export TEMP='C:\\Users\\role\\AppData\\Local\\Temp' TMP='C:\\Users\\role\\AppData\\Local\\Temp' && { \\builtin shopt -u extglob || \\builtin setopt NO_EXTENDED_GLOB NO_BARE_GLOB_QUAL NO_BRACE_CCL NO_MAGIC_EQUAL_SUBST; } >/dev/null 2>&1 || true && { \\builtin unalias -- 'which'; \\builtin unset -f -- 'which'; } >/dev/null 2>&1 || true && { \\builtin unalias -- 'unsetenv'; \\builtin unset -f -- 'unsetenv'; } >/dev/null 2>&1 || true && eval 'cat <<'\"'\"'EOF'\"'\"' | cat\nhi\nEOF' && pwd -P >| /c/Users/role/AppData/Local/Temp/claude-593e-cwd"
+ ],
+ [
+  "echo 1 && echo 2 > out.txt",
+  "source /c/Users/role/.claude/shell-snapshots/snapshot-bash-1798434293020-bc15rj.sh 2>/dev/null || true && export TEMP='C:\\Users\\role\\AppData\\Local\\Temp' TMP='C:\\Users\\role\\AppData\\Local\\Temp' && { \\builtin shopt -u extglob || \\builtin setopt NO_EXTENDED_GLOB NO_BARE_GLOB_QUAL NO_BRACE_CCL NO_MAGIC_EQUAL_SUBST; } >/dev/null 2>&1 || true && { \\builtin unalias -- 'which'; \\builtin unset -f -- 'which'; } >/dev/null 2>&1 || true && { \\builtin unalias -- 'unsetenv'; \\builtin unset -f -- 'unsetenv'; } >/dev/null 2>&1 || true && eval 'echo 1 && echo 2 > out.txt' < /dev/null && pwd -P >| /c/Users/role/AppData/Local/Temp/claude-503d-cwd"
+ ],
+ [
+  "cat",
+  "source /c/Users/role/.claude/shell-snapshots/snapshot-bash-1798434293020-bc15rj.sh 2>/dev/null || true && export TEMP='C:\\Users\\role\\AppData\\Local\\Temp' TMP='C:\\Users\\role\\AppData\\Local\\Temp' && { \\builtin shopt -u extglob || \\builtin setopt NO_EXTENDED_GLOB NO_BARE_GLOB_QUAL NO_BRACE_CCL NO_MAGIC_EQUAL_SUBST; } >/dev/null 2>&1 || true && { \\builtin unalias -- 'which'; \\builtin unset -f -- 'which'; } >/dev/null 2>&1 || true && { \\builtin unalias -- 'unsetenv'; \\builtin unset -f -- 'unsetenv'; } >/dev/null 2>&1 || true && eval cat < /dev/null && pwd -P >| /c/Users/role/AppData/Local/Temp/claude-eb0b-cwd"
+ ],
+ [
+  "echo first\necho second",
+  "source /c/Users/role/.claude/shell-snapshots/snapshot-bash-1798434293020-bc15rj.sh 2>/dev/null || true && export TEMP='C:\\Users\\role\\AppData\\Local\\Temp' TMP='C:\\Users\\role\\AppData\\Local\\Temp' && { \\builtin shopt -u extglob || \\builtin setopt NO_EXTENDED_GLOB NO_BARE_GLOB_QUAL NO_BRACE_CCL NO_MAGIC_EQUAL_SUBST; } >/dev/null 2>&1 || true && { \\builtin unalias -- 'which'; \\builtin unset -f -- 'which'; } >/dev/null 2>&1 || true && { \\builtin unalias -- 'unsetenv'; \\builtin unset -f -- 'unsetenv'; } >/dev/null 2>&1 || true && eval 'echo first\necho second' < /dev/null && pwd -P >| /c/Users/role/AppData/Local/Temp/claude-172c-cwd"
+ ],
+ [
+  "echo $(echo hi)",
+  "source /c/Users/role/.claude/shell-snapshots/snapshot-bash-1798434341860-died5c.sh 2>/dev/null || true && export TEMP='C:\\Users\\role\\AppData\\Local\\Temp' TMP='C:\\Users\\role\\AppData\\Local\\Temp' && { \\builtin shopt -u extglob || \\builtin setopt NO_EXTENDED_GLOB NO_BARE_GLOB_QUAL NO_BRACE_CCL NO_MAGIC_EQUAL_SUBST; } >/dev/null 2>&1 || true && { \\builtin unalias -- 'which'; \\builtin unset -f -- 'which'; } >/dev/null 2>&1 || true && { \\builtin unalias -- 'unsetenv'; \\builtin unset -f -- 'unsetenv'; } >/dev/null 2>&1 || true && eval 'echo $(echo hi)' < /dev/null && pwd -P >| /c/Users/role/AppData/Local/Temp/claude-f860-cwd"
+ ],
+ [
+  "echo \"$(cat <<'EOF'\nhi\nEOF\n)\"",
+  "{ case \"${BASH_VERSINFO-}\" in '2'|'3') \\builtin printf '%s\\n' '__CLAUDE_CODE_DID_NOT_RUN_BASH_TOO_OLD='\"${BASH_VERSION-}\" >&2; \\builtin exit 126; \\exit 126;; esac; } && source /c/Users/role/.claude/shell-snapshots/snapshot-bash-1798434341860-died5c.sh 2>/dev/null || true && export TEMP='C:\\Users\\role\\AppData\\Local\\Temp' TMP='C:\\Users\\role\\AppData\\Local\\Temp' && { \\builtin shopt -u extglob || \\builtin setopt NO_EXTENDED_GLOB NO_BARE_GLOB_QUAL NO_BRACE_CCL NO_MAGIC_EQUAL_SUBST; } >/dev/null 2>&1 || true && { \\builtin unalias -- 'which'; \\builtin unset -f -- 'which'; } >/dev/null 2>&1 || true && { \\builtin unalias -- 'unsetenv'; \\builtin unset -f -- 'unsetenv'; } >/dev/null 2>&1 || true && eval 'echo \"$(cat <<'\"'\"'EOF'\"'\"'\nhi\nEOF\n)\"' && pwd -P >| /c/Users/role/AppData/Local/Temp/claude-9958-cwd"
+ ],
+ [
+  "echo `cat <<'EOF'\nhi\nEOF\n`",
+  "{ case \"${BASH_VERSINFO-}\" in '2'|'3') \\builtin printf '%s\\n' '__CLAUDE_CODE_DID_NOT_RUN_BASH_TOO_OLD='\"${BASH_VERSION-}\" >&2; \\builtin exit 126; \\exit 126;; esac; } && source /c/Users/role/.claude/shell-snapshots/snapshot-bash-1798434341860-died5c.sh 2>/dev/null || true && export TEMP='C:\\Users\\role\\AppData\\Local\\Temp' TMP='C:\\Users\\role\\AppData\\Local\\Temp' && { \\builtin shopt -u extglob || \\builtin setopt NO_EXTENDED_GLOB NO_BARE_GLOB_QUAL NO_BRACE_CCL NO_MAGIC_EQUAL_SUBST; } >/dev/null 2>&1 || true && { \\builtin unalias -- 'which'; \\builtin unset -f -- 'which'; } >/dev/null 2>&1 || true && { \\builtin unalias -- 'unsetenv'; \\builtin unset -f -- 'unsetenv'; } >/dev/null 2>&1 || true && eval 'echo `cat <<'\"'\"'EOF'\"'\"'\nhi\nEOF\n`' && pwd -P >| /c/Users/role/AppData/Local/Temp/claude-75e4-cwd"
+ ],
+ [
+  "echo '$(cat <<EOF'",
+  "source /c/Users/role/.claude/shell-snapshots/snapshot-bash-1798434341860-died5c.sh 2>/dev/null || true && export TEMP='C:\\Users\\role\\AppData\\Local\\Temp' TMP='C:\\Users\\role\\AppData\\Local\\Temp' && { \\builtin shopt -u extglob || \\builtin setopt NO_EXTENDED_GLOB NO_BARE_GLOB_QUAL NO_BRACE_CCL NO_MAGIC_EQUAL_SUBST; } >/dev/null 2>&1 || true && { \\builtin unalias -- 'which'; \\builtin unset -f -- 'which'; } >/dev/null 2>&1 || true && { \\builtin unalias -- 'unsetenv'; \\builtin unset -f -- 'unsetenv'; } >/dev/null 2>&1 || true && eval 'echo '\"'\"'$(cat <<EOF'\"'\"'' && pwd -P >| /c/Users/role/AppData/Local/Temp/claude-cabc-cwd"
+ ],
+ [
+  "echo '$(cat <<EOF)' plain",
+  "source /c/Users/role/.claude/shell-snapshots/snapshot-bash-1798434341860-died5c.sh 2>/dev/null || true && export TEMP='C:\\Users\\role\\AppData\\Local\\Temp' TMP='C:\\Users\\role\\AppData\\Local\\Temp' && { \\builtin shopt -u extglob || \\builtin setopt NO_EXTENDED_GLOB NO_BARE_GLOB_QUAL NO_BRACE_CCL NO_MAGIC_EQUAL_SUBST; } >/dev/null 2>&1 || true && { \\builtin unalias -- 'which'; \\builtin unset -f -- 'which'; } >/dev/null 2>&1 || true && { \\builtin unalias -- 'unsetenv'; \\builtin unset -f -- 'unsetenv'; } >/dev/null 2>&1 || true && eval 'echo '\"'\"'$(cat <<EOF)'\"'\"' plain' && pwd -P >| /c/Users/role/AppData/Local/Temp/claude-b8ab-cwd"
+ ],
+ [
+  "x=$(cat <<'EOF'\nhi\nEOF\n); echo \"$x\" | cat",
+  "{ case \"${BASH_VERSINFO-}\" in '2'|'3') \\builtin printf '%s\\n' '__CLAUDE_CODE_DID_NOT_RUN_BASH_TOO_OLD='\"${BASH_VERSION-}\" >&2; \\builtin exit 126; \\exit 126;; esac; } && source /c/Users/role/.claude/shell-snapshots/snapshot-bash-1798434341860-died5c.sh 2>/dev/null || true && export TEMP='C:\\Users\\role\\AppData\\Local\\Temp' TMP='C:\\Users\\role\\AppData\\Local\\Temp' && { \\builtin shopt -u extglob || \\builtin setopt NO_EXTENDED_GLOB NO_BARE_GLOB_QUAL NO_BRACE_CCL NO_MAGIC_EQUAL_SUBST; } >/dev/null 2>&1 || true && { \\builtin unalias -- 'which'; \\builtin unset -f -- 'which'; } >/dev/null 2>&1 || true && { \\builtin unalias -- 'unsetenv'; \\builtin unset -f -- 'unsetenv'; } >/dev/null 2>&1 || true && eval 'x=$(cat <<'\"'\"'EOF'\"'\"'\nhi\nEOF\n); echo \"$x\" | cat' && pwd -P >| /c/Users/role/AppData/Local/Temp/claude-f589-cwd"
+ ],
+ [
+  "cat <(echo hi)",
+  "source /c/Users/role/.claude/shell-snapshots/snapshot-bash-1798434341860-died5c.sh 2>/dev/null || true && export TEMP='C:\\Users\\role\\AppData\\Local\\Temp' TMP='C:\\Users\\role\\AppData\\Local\\Temp' && { \\builtin shopt -u extglob || \\builtin setopt NO_EXTENDED_GLOB NO_BARE_GLOB_QUAL NO_BRACE_CCL NO_MAGIC_EQUAL_SUBST; } >/dev/null 2>&1 || true && { \\builtin unalias -- 'which'; \\builtin unset -f -- 'which'; } >/dev/null 2>&1 || true && { \\builtin unalias -- 'unsetenv'; \\builtin unset -f -- 'unsetenv'; } >/dev/null 2>&1 || true && eval 'cat <(echo hi)' < /dev/null && pwd -P >| /c/Users/role/AppData/Local/Temp/claude-c6eb-cwd"
+ ],
+ [
+  "echo \"$(cat < in.txt)\"",
+  "source /c/Users/role/.claude/shell-snapshots/snapshot-bash-1798434341860-died5c.sh 2>/dev/null || true && export TEMP='C:\\Users\\role\\AppData\\Local\\Temp' TMP='C:\\Users\\role\\AppData\\Local\\Temp' && { \\builtin shopt -u extglob || \\builtin setopt NO_EXTENDED_GLOB NO_BARE_GLOB_QUAL NO_BRACE_CCL NO_MAGIC_EQUAL_SUBST; } >/dev/null 2>&1 || true && { \\builtin unalias -- 'which'; \\builtin unset -f -- 'which'; } >/dev/null 2>&1 || true && { \\builtin unalias -- 'unsetenv'; \\builtin unset -f -- 'unsetenv'; } >/dev/null 2>&1 || true && eval 'echo \"$(cat < in.txt)\"' && pwd -P >| /c/Users/role/AppData/Local/Temp/claude-ca8d-cwd"
+ ],
+ [
+  "echo $((1 << 2))",
+  "source /c/Users/role/.claude/shell-snapshots/snapshot-bash-1798434341860-died5c.sh 2>/dev/null || true && export TEMP='C:\\Users\\role\\AppData\\Local\\Temp' TMP='C:\\Users\\role\\AppData\\Local\\Temp' && { \\builtin shopt -u extglob || \\builtin setopt NO_EXTENDED_GLOB NO_BARE_GLOB_QUAL NO_BRACE_CCL NO_MAGIC_EQUAL_SUBST; } >/dev/null 2>&1 || true && { \\builtin unalias -- 'which'; \\builtin unset -f -- 'which'; } >/dev/null 2>&1 || true && { \\builtin unalias -- 'unsetenv'; \\builtin unset -f -- 'unsetenv'; } >/dev/null 2>&1 || true && eval 'echo $((1 << 2))' < /dev/null && pwd -P >| /c/Users/role/AppData/Local/Temp/claude-93c7-cwd"
+ ],
+ [
+  "cat <<'EOF' > made.txt\nhi\nEOF\ncat made.txt",
+  "source /c/Users/role/.claude/shell-snapshots/snapshot-bash-1798434341860-died5c.sh 2>/dev/null || true && export TEMP='C:\\Users\\role\\AppData\\Local\\Temp' TMP='C:\\Users\\role\\AppData\\Local\\Temp' && { \\builtin shopt -u extglob || \\builtin setopt NO_EXTENDED_GLOB NO_BARE_GLOB_QUAL NO_BRACE_CCL NO_MAGIC_EQUAL_SUBST; } >/dev/null 2>&1 || true && { \\builtin unalias -- 'which'; \\builtin unset -f -- 'which'; } >/dev/null 2>&1 || true && { \\builtin unalias -- 'unsetenv'; \\builtin unset -f -- 'unsetenv'; } >/dev/null 2>&1 || true && eval 'cat <<'\"'\"'EOF'\"'\"' > made.txt\nhi\nEOF\ncat made.txt' && pwd -P >| /c/Users/role/AppData/Local/Temp/claude-d007-cwd"
+ ],
+ [
+  "echo \"it's <b>\" && echo 'x'",
+  "source /c/Users/role/.claude/shell-snapshots/snapshot-bash-1798434341860-died5c.sh 2>/dev/null || true && export TEMP='C:\\Users\\role\\AppData\\Local\\Temp' TMP='C:\\Users\\role\\AppData\\Local\\Temp' && { \\builtin shopt -u extglob || \\builtin setopt NO_EXTENDED_GLOB NO_BARE_GLOB_QUAL NO_BRACE_CCL NO_MAGIC_EQUAL_SUBST; } >/dev/null 2>&1 || true && { \\builtin unalias -- 'which'; \\builtin unset -f -- 'which'; } >/dev/null 2>&1 || true && { \\builtin unalias -- 'unsetenv'; \\builtin unset -f -- 'unsetenv'; } >/dev/null 2>&1 || true && eval 'echo \"it'\"'\"'s <b>\" && echo '\"'\"'x'\"'\"'' && pwd -P >| /c/Users/role/AppData/Local/Temp/claude-5cc4-cwd"
+ ],
+ [
+  "cat <<-EOF\n\thi\n\tEOF",
+  "source /c/Users/role/.claude/shell-snapshots/snapshot-bash-1798434341860-died5c.sh 2>/dev/null || true && export TEMP='C:\\Users\\role\\AppData\\Local\\Temp' TMP='C:\\Users\\role\\AppData\\Local\\Temp' && { \\builtin shopt -u extglob || \\builtin setopt NO_EXTENDED_GLOB NO_BARE_GLOB_QUAL NO_BRACE_CCL NO_MAGIC_EQUAL_SUBST; } >/dev/null 2>&1 || true && { \\builtin unalias -- 'which'; \\builtin unset -f -- 'which'; } >/dev/null 2>&1 || true && { \\builtin unalias -- 'unsetenv'; \\builtin unset -f -- 'unsetenv'; } >/dev/null 2>&1 || true && eval 'cat <<-EOF\n\thi\n\tEOF' && pwd -P >| /c/Users/role/AppData/Local/Temp/claude-aa47-cwd"
+ ],
+ [
+  "sleep 0 & wait",
+  "source /c/Users/role/.claude/shell-snapshots/snapshot-bash-1798434341860-died5c.sh 2>/dev/null || true && export TEMP='C:\\Users\\role\\AppData\\Local\\Temp' TMP='C:\\Users\\role\\AppData\\Local\\Temp' && { \\builtin shopt -u extglob || \\builtin setopt NO_EXTENDED_GLOB NO_BARE_GLOB_QUAL NO_BRACE_CCL NO_MAGIC_EQUAL_SUBST; } >/dev/null 2>&1 || true && { \\builtin unalias -- 'which'; \\builtin unset -f -- 'which'; } >/dev/null 2>&1 || true && { \\builtin unalias -- 'unsetenv'; \\builtin unset -f -- 'unsetenv'; } >/dev/null 2>&1 || true && eval 'sleep 0 & wait' < /dev/null && pwd -P >| /c/Users/role/AppData/Local/Temp/claude-0f17-cwd"
+ ],
+ [
+  "cat <<'EOF'\n$(cat <<X)\nEOF",
+  "source /c/Users/role/.claude/shell-snapshots/snapshot-bash-1798434341860-died5c.sh 2>/dev/null || true && export TEMP='C:\\Users\\role\\AppData\\Local\\Temp' TMP='C:\\Users\\role\\AppData\\Local\\Temp' && { \\builtin shopt -u extglob || \\builtin setopt NO_EXTENDED_GLOB NO_BARE_GLOB_QUAL NO_BRACE_CCL NO_MAGIC_EQUAL_SUBST; } >/dev/null 2>&1 || true && { \\builtin unalias -- 'which'; \\builtin unset -f -- 'which'; } >/dev/null 2>&1 || true && { \\builtin unalias -- 'unsetenv'; \\builtin unset -f -- 'unsetenv'; } >/dev/null 2>&1 || true && eval 'cat <<'\"'\"'EOF'\"'\"'\n$(cat <<X)\nEOF' && pwd -P >| /c/Users/role/AppData/Local/Temp/claude-2104-cwd"
+ ]
+]

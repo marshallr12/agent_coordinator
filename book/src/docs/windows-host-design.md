@@ -356,6 +356,36 @@ build. 2.1.325 is dropped, since its form was seen only outside a launch.
 - A driver that hashes the harness, gives the reviewer the substituted temp
   and makes that directory. The test did those things itself.
 
+### The forms of a command with a `<` in it, 2026-12-28
+
+Step 8h found that the shims refused every here-document: the pinned build
+does not close the command's standard input when the command redirects it
+itself. Task `666996db` recorded what 2.1.326 (SHA-256
+`44e85ac6d3e36b924a0d631d3f69c13a6907491115d71e97c8eb6160c82b2aed`) passes its
+prefix for 28 commands, on MiniAir as the owner, outside a launch, with a
+prefix that logs its argument and a stand-in for the provider on loopback, so
+without a provider call. Every argument had one of three forms:
+
+| Form | Commands that had it |
+| --- | --- |
+| The form recorded above, with `eval '<command>' < /dev/null` | 10: no `<` at all, a `<` in single quotes alone, a process substitution `<(...)`, an arithmetic `<<` |
+| The same without ` < /dev/null`, and nothing in its place | 14: a here-document, `<` from a file, a here-string, a `<` in double quotes, such as an address in a commit message, and `$(cat <<EOF` as quoted text |
+| The second form behind a check of the shell's version: `{ case "${BASH_VERSINFO-}" in '2'\|'3') ... \exit 126;; esac; } && source ...` | 4: a here-document inside `$(...)` or backquotes, which is how the build writes most commit messages |
+
+So the `<` in a commit message's address was the cause of the refusals that
+step 8h could only infer it for. `form::parse` accepts these three and nothing
+else; the check behind a closed input was never seen and is refused. The shim
+drops the check: it guards against Bash 2 and 3, and the pinned shell is no
+Bash. **In every form the command gets an empty standard input**, since
+the shim always runs it with `< /dev/null` and starts the shell without one;
+native tests put text on the shim's own input and see that the command does not
+get it. The pinned busybox shell ran all 28 with the output their text asks
+for; two `git commit` commands were replaced by `printf` of the same message. The 28
+arguments are the test vectors in
+`crates/supervisor/src/candidate/form_vectors_2_1_326.json`, with the
+directories replaced. Another build may use other forms, so a new pin needs
+them recorded again.
+
 ### Proposed candidate runner
 
 **Mostly a proposal.** It was blocked by
@@ -379,7 +409,9 @@ four things.
 1. It matches its one argument against the form recorded above for the pinned
    version: the snapshot `source ... 2>/dev/null || true`, the `TEMP`/`TMP`
    export, the shell option and alias resets, then
-   `eval '<command>' < /dev/null && pwd -P >| <cwd file>`. Anything else,
+   `eval '<command>' < /dev/null && pwd -P >| <cwd file>`, or one of the two
+   [forms without the redirection](#the-forms-of-a-command-with-a--in-it-2026-12-28).
+   Anything else,
    hook commands among them, is refused with status 126 before anything runs.
    The cwd file must be in the reviewer's temp and named as the Linux
    `candidate::cwd_guard` allows.
@@ -4074,7 +4106,7 @@ owner's decision to accept the row as it is:
 | Finding | Task |
 | --- | --- |
 | An update's rename of the program is refused when another program reads the file at that moment ("Access is denied"), and is asked for once only: 4 of 6 tries without a file trace and 1 of 18 under one, on the evening of 2026-12-26; none in `run4`; one more for certain in a rehearsal. Seen directly once, with Intel's `esrv_svc.exe` as the reader. Each refused update began to undo itself; the kit stopped it there, and the next update finished the undo. Nothing was lost. Once, in the rehearsal, the undo itself stopped, with every service stopped until the next update; that a refused rename caused it is inferred | `6bba4e5d`: fixed on 2026-12-28 by repeating the rename, see [step 7b](#step-7b-update-rollback-and-uninstall-2026-11-24); not yet run on an installed host |
-| The launch shell refuses every Bash here-document, since Claude Code leaves `< /dev/null` out of its command form for one. A commit command with an address in `<` and `>` was refused the same way each time; that the `<` causes it there is inferred. In the launch outputs that were kept all 16 commands refused so had one, and no command without one was. It fails closed. One launch handed in nothing because of it | `666996db` |
+| The launch shell refuses every Bash here-document, since Claude Code leaves `< /dev/null` out of its command form for one. A commit command with an address in `<` and `>` was refused the same way each time; that the `<` causes it there is inferred. In the launch outputs that were kept all 16 commands refused so had one, and no command without one was. It fails closed. One launch handed in nothing because of it | `666996db`: fixed on 2026-12-28, [the `<` was the cause](#the-forms-of-a-command-with-a--in-it-2026-12-28); not yet run on an installed host |
 | After a cold boot the first clone can fail: its 300 s limit includes the check of the pinned tools. The loop's next try works | `ce6e3332` |
 | At preshutdown the runner can be gone before the supervisor sees its launch end, so the release waits for recovery after the boot | `b6859bed` |
 | A stop is acted on only after a running check of the pinned tools, once about 9 minutes | `0d61e6a1` |

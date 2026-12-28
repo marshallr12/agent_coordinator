@@ -620,6 +620,11 @@ fn reviewer_tools(trees: &Trees, package: &str) {
             ),
         ),
         ("hook", "echo x > hook-ran".to_owned()),
+        (
+            "open",
+            argument("'echo \"[$(cat)]\"; cat <<E\nheld\nE'", &inside)
+                .replace(" < /dev/null && pwd", " && pwd"),
+        ),
     ];
     for (name, text) in files {
         std::fs::write(tools.join(name), text).unwrap();
@@ -627,8 +632,9 @@ fn reviewer_tools(trees: &Trees, package: &str) {
 }
 
 /// What the reviewer's shell runs: each argument through the prefix script
-/// as the harness would pass it, and a fifth call while four slow ones hold
-/// every command slot.
+/// as the harness would pass it, one of them without the redirection that
+/// closes its input while text waits on the shim's own, and a last call while
+/// four slow ones hold every command slot.
 fn reviewer_script(trees: &Trees, pipe: &str) -> String {
     let tools = slashed(&trees.at("reviewer-tools"));
     let cwd = slashed(
@@ -647,6 +653,7 @@ fn reviewer_script(trees: &Trees, pipe: &str) -> String {
          \"$p\" \"$(cat $t/hook)\"; echo \"hook=$?\"; \
          \"$p\" \"$(cat $t/outside)\"; echo \"outside=$?\"; \
          \"$p\" \"$(cat $t/good)\" extra; echo \"two=$?\"; \
+         echo leaked | \"$p\" \"$(cat $t/open)\"; echo \"open=$?\"; \
          for i in 1 2 3 4; do \"$p\" \"$(cat $t/slow)\" & done; sleep 3; \
          $t/agentc-supervisor.exe windows-candidate-shell --pipe {pipe} --temp '{temp}' \
          --clone '{source}' --wait-seconds 1 -- \"$(cat $t/good)\"; echo \"busy=$?\"; wait; \
@@ -711,6 +718,9 @@ fn check_reviewer(said: &str, trees: &Trees) {
         "outside=126".to_owned(),
         refused(NOT_ONE_ARGUMENT),
         "two=126".to_owned(),
+        "[]".to_owned(),
+        "held".to_owned(),
+        "open=0".to_owned(),
     ];
     let lines: Vec<&str> = said.lines().map(str::trim).collect();
     assert_eq!(lines[..wanted.len()], wanted, "{said}");

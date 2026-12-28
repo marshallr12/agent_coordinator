@@ -12,9 +12,18 @@
 //!   && <resets> && eval '<command>' < /dev/null && pwd -P >| <cwd file>
 //! ```
 //!
-//! (one line). Only `<command>` reaches the candidate: the snapshot, the
-//! reviewer's temp and the cwd file stay with the shim, which owns the cwd
-//! file. An argument that is not exactly this form, a hook command among
+//! (one line). 2.1.326 writes it in two more ways, recorded on 2026-12-28
+//! (design doc, "The forms of a command with a `<` in it"):
+//!
+//! - It leaves ` < /dev/null` out when the command redirects its input, has
+//!   a here-document, or holds a `<` in double quotes.
+//! - For a here-document inside a command substitution it also puts a check
+//!   of the shell's version, [`GUARD`], before `source`.
+//!
+//! Only `<command>` reaches the candidate: the snapshot, the reviewer's temp
+//! and the cwd file stay with the shim, which owns the cwd file. The command
+//! gets an empty standard input whichever way it came ([`candidate_script`]).
+//! An argument that is not exactly one of the three, a hook command among
 //! them, is refused before anything runs. Nothing here touches the
 //! operating system, so every platform tests it.
 
@@ -26,6 +35,19 @@ const RESETS: &str = concat!(
     r"{ \builtin unalias -- 'which'; \builtin unset -f -- 'which'; } >/dev/null 2>&1 || true && ",
     r"{ \builtin unalias -- 'unsetenv'; \builtin unset -f -- 'unsetenv'; } >/dev/null 2>&1 || true",
 );
+
+/// What precedes `source` when the command has a here-document inside a
+/// command substitution, exactly as recorded: Bash 2 and 3 misread those, so
+/// the harness refuses to run them there. The candidate's shell is the pinned
+/// one and no Bash, which passes this check, so the shim drops it.
+const GUARD: &str = concat!(
+    r#"{ case "${BASH_VERSINFO-}" in '2'|'3') \builtin printf '%s\n' "#,
+    r#"'__CLAUDE_CODE_DID_NOT_RUN_BASH_TOO_OLD='"${BASH_VERSION-}" >&2; "#,
+    r#"\builtin exit 126; \exit 126;; esac; } && "#,
+);
+
+/// How the harness closes the command's standard input, where it does.
+const CLOSED: &str = " < /dev/null";
 
 /// Characters an unquoted word may hold. Anything else outside quotes could
 /// be shell syntax, so it ends the match.
@@ -48,19 +70,25 @@ pub struct Wrapped {
     pub cwd_file: String,
 }
 
-/// Matches `argument` against the recorded form, refusing anything else.
+/// Matches `argument` against the recorded forms, refusing anything else. A
+/// guarded command never came with its input closed, so that is refused too.
 pub fn parse(argument: &str) -> Result<Wrapped, &'static str> {
     (!argument.contains('\0'))
         .then_some(())
         .ok_or(NOT_THE_FORM)?;
-    let rest = expect(argument, "source ")?;
+    let unguarded = argument.strip_prefix(GUARD);
+    let rest = expect(unguarded.unwrap_or(argument), "source ")?;
     let (_snapshot, rest) = word(rest)?;
     let rest = expect(rest, " 2>/dev/null || true && export TEMP=")?;
     let (temp, rest) = word(rest)?;
     let (tmp, rest) = word(expect(rest, " TMP=")?)?;
     let rest = expect(expect(expect(rest, " && ")?, RESETS)?, " && eval ")?;
     let (command, rest) = word(rest)?;
-    let (cwd_file, rest) = word(expect(rest, " < /dev/null && pwd -P >| ")?)?;
+    let rest = match unguarded {
+        Some(_) => rest,
+        None => rest.strip_prefix(CLOSED).unwrap_or(rest),
+    };
+    let (cwd_file, rest) = word(expect(rest, " && pwd -P >| ")?)?;
     let complete = rest.is_empty() && tmp == temp && !temp.is_empty();
     complete.then_some(()).ok_or(NOT_THE_FORM)?;
     Ok(Wrapped {
@@ -247,7 +275,6 @@ mod tests {
             good.replace("source ", "source  "),
             good.replace("TMP='", "TMP='D:"),
             good.replace("which", "what"),
-            good.replace(" < /dev/null", ""),
             good.replace("eval 'true'", "eval $(true)"),
             good.replace("eval 'true'", "eval \"$X\""),
             good.replace("eval 'true'", "eval 'true"),
@@ -258,6 +285,82 @@ mod tests {
         ];
         bad.push(good.replace(SNAPSHOT, "a;b"));
         for argument in bad {
+            assert_eq!(parse(&argument), Err(NOT_THE_FORM), "{argument:?}");
+        }
+    }
+
+    /// The recorded argument with the closing redirection left out.
+    fn open_input(command: &str) -> String {
+        recorded(command, CWD).replace(CLOSED, "")
+    }
+
+    /// The arguments the pinned 2.1.326 gave its prefix on MiniAir on
+    /// 2026-12-28, verbatim apart from the directories, and the command each
+    /// was asked for.
+    fn vectors() -> Vec<(String, String)> {
+        let text = include_str!("form_vectors_2_1_326.json");
+        let vectors: Vec<[String; 2]> = serde_json::from_str(text).unwrap();
+        vectors.into_iter().map(|[c, a]| (c, a)).collect()
+    }
+
+    #[test]
+    fn every_argument_recorded_from_the_pinned_build_gives_back_its_command() {
+        let (mut closed, mut open, mut guarded) = (0, 0, 0);
+        for (command, argument) in vectors() {
+            let wrapped = parse(&argument).unwrap_or_else(|why| panic!("{why}: {argument}"));
+            assert_eq!(wrapped.command, command);
+            assert_eq!(wrapped.temp, TEMP);
+            let input_closed = argument.contains(&format!("{CLOSED} && pwd -P"));
+            match (argument.starts_with(GUARD), input_closed) {
+                (true, false) => guarded += 1,
+                (false, false) => open += 1,
+                (false, true) => closed += 1,
+                (true, true) => panic!("a form that was not recorded: {argument}"),
+            }
+        }
+        assert_eq!((closed, open, guarded), (10, 14, 4));
+    }
+
+    #[test]
+    fn text_added_where_the_redirection_is_left_out_is_refused() {
+        let good = open_input("'cat <<E\nhi\nE'");
+        assert!(parse(&good).is_ok());
+        let guarded = format!("{GUARD}{good}");
+        assert!(parse(&guarded).is_ok());
+        for added in [
+            " ",
+            " x",
+            " < in.txt",
+            " </dev/null",
+            " < /dev/null < in.txt",
+            " < /dev/null < /dev/null",
+            " > out.txt",
+            " | sh",
+            "; touch x",
+            " && touch x",
+            " & touch x",
+            "\ntouch x",
+            "$(touch x)",
+        ] {
+            let place = " && pwd -P";
+            for form in [&good, &guarded] {
+                let argument = form.replace(place, &format!("{added}{place}"));
+                assert_eq!(parse(&argument), Err(NOT_THE_FORM), "{argument:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_guard_that_is_not_the_recorded_one_is_refused() {
+        let good = open_input("'true'");
+        for argument in [
+            format!("{GUARD}{}", recorded("'true'", CWD)),
+            format!("{GUARD}{GUARD}{good}"),
+            format!("{} {good}", GUARD.trim_end()).replace("126", "0"),
+            format!("{GUARD}touch x && {good}"),
+            format!("touch x && {good}"),
+            good.replace("source ", GUARD),
+        ] {
             assert_eq!(parse(&argument), Err(NOT_THE_FORM), "{argument:?}");
         }
     }
