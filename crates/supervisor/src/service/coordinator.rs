@@ -17,7 +17,7 @@
 //! the calls it makes reach the coordinator through the host
 //! ([`launch_calls`]).
 use super::authority::{AttemptReader, AttemptView};
-use super::interrupt::Interrupt;
+use super::interrupt::{Interrupt, Limit};
 use super::stand_in::Ledger;
 use super::supervisor::Work;
 use crate::run_loop::Launch;
@@ -29,6 +29,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 mod access;
 pub mod candidates;
@@ -39,6 +40,13 @@ pub use access::{Access, ProcessCli, ServiceApi};
 
 /// The CLI's exit code for an HTTP 409: the attempt is no longer active.
 const CONFLICT_EXIT: i32 = 5;
+/// How long a claim that is being sent still has after a stop: ending it at
+/// once could leave an attempt behind that nobody knows of.
+const LATE_CLAIM: Duration = Duration::from_secs(10);
+/// How long releasing an attempt and closing its session may take in all
+/// after a stop. A task's release that is not done by then is tried again
+/// after the next start.
+const LATE_RELEASE: Duration = Duration::from_secs(15);
 /// The harness name the supervisor's launch sessions connect with.
 pub const HARNESS: &str = "agentc-supervisor-windows";
 /// The longest summary the service accepts.
@@ -191,17 +199,18 @@ pub trait Cli {
     /// Runs `args` in session `session` with `input` on standard input.
     fn run(&self, session: &str, args: &[String], input: &[u8]) -> Result<CliOutput>;
 
-    /// Runs `args` as [`Cli::run`] does, or fails without running them once
-    /// `interrupt` says to stop. A CLI whose runs wait for one another asks
+    /// Runs `args` as [`Cli::run`] does, or fails without running them when
+    /// `limit` lets nothing begin. A CLI that runs programs also ends them
+    /// once `limit` is over, and one whose runs wait for one another asks
     /// after that wait.
-    fn run_unless(
+    fn run_within(
         &self,
-        interrupt: &Interrupt,
+        limit: &Limit,
         session: &str,
         args: &[String],
         input: &[u8],
     ) -> Result<CliOutput> {
-        interrupt.check()?;
+        limit.begin()?;
         self.run(session, args, input)
     }
 }
@@ -246,10 +255,11 @@ impl<A: Api, C: Cli> CoordinatorWork<A, C> {
         self
     }
 
-    /// Runs `args` in `launch`'s session and parses its JSON, failing with
-    /// the CLI's own error when it did not succeed.
-    fn call(&self, launch: &Launch, args: &[String], input: &[u8]) -> Result<Value> {
-        reply(&args[0], &self.cli.run(&session(launch), args, input)?)
+    /// Runs `args` within `limit` in `launch`'s session and parses its
+    /// JSON, failing with the CLI's own error when it did not succeed.
+    fn call(&self, limit: &Limit, launch: &Launch, args: &[String], input: &[u8]) -> Result<Value> {
+        let output = (self.cli).run_within(limit, &session(launch), args, input)?;
+        reply(&args[0], &output)
     }
 
     /// Appends `event` about `launch`'s attempt to the ledger, and names it
@@ -268,11 +278,17 @@ impl<A: Api, C: Cli> CoordinatorWork<A, C> {
 
     /// Saves a checkpoint holding `summary`. A refusal is recorded, not
     /// returned: the release that follows must still be attempted.
-    fn checkpoint(&self, launch: &Launch, lease: &Lease, summary: &str) -> Result<()> {
+    fn checkpoint(
+        &self,
+        limit: &Limit,
+        launch: &Launch,
+        lease: &Lease,
+        summary: &str,
+    ) -> Result<()> {
         let input = json!({"summary": bounded(summary),
                            "current_action": "Releasing after the fixture launch ended."});
         let args = attempt_args("checkpoint", lease, true);
-        let saved = self.call(launch, &args, &serde_json::to_vec(&input)?);
+        let saved = self.call(limit, launch, &args, &serde_json::to_vec(&input)?);
         let ok = json!({"ok": saved.is_ok()});
         if let Err(error) = &saved {
             eprintln!("agentc-supervisor windows-service: checkpoint: {error:#}");
@@ -312,16 +328,16 @@ impl<A: Api, C: Cli> Work for CoordinatorWork<A, C> {
     }
 
     /// Connects `launch`'s session, then claims the suggested task at the
-    /// suggested revision. A stop asked for while it connected, which may
-    /// take a while, ends it before the claim.
+    /// suggested revision. A stop ends the connecting, which may take a
+    /// while, and no claim is sent after it; one that is being sent has
+    /// [`LATE_CLAIM`] left.
     fn claim(&mut self, launch: &Launch) -> Result<Lease> {
         let mut connect = vec!["connect".to_owned(), format!("--harness={HARNESS}")];
         let workstation = self.workstation.as_ref();
         connect.extend(workstation.map(|name| format!("--workstation={name}")));
-        self.call(launch, &connect, b"")?;
-        let (session, args) = (session(launch), claim_args(launch));
-        let output = (self.cli).run_unless(&self.interrupt, &session, &args, b"")?;
-        let lease = Lease::parse(&reply(&args[0], &output)?)?;
+        self.call(&self.interrupt.at_once(), launch, &connect, b"")?;
+        let claiming = self.interrupt.letting_end(LATE_CLAIM);
+        let lease = Lease::parse(&self.call(&claiming, launch, &claim_args(launch), b"")?)?;
         self.record("claim", launch, &lease, json!({}))?;
         Ok(lease)
     }
@@ -354,12 +370,14 @@ impl<A: Api, C: Cli> Work for CoordinatorWork<A, C> {
     /// Checkpoints, then releases with the handoff on standard input; a 409
     /// means the attempt had already ended. Once the release is recorded
     /// the launch's session is closed; a release that failed keeps its
-    /// session for the next try.
+    /// session for the next try. After a stop all of it has
+    /// [`LATE_RELEASE`].
     fn release(&mut self, launch: &Launch, lease: &Lease, summary: &str) -> Result<()> {
-        self.checkpoint(launch, lease, summary)?;
+        let limit = self.interrupt.closing(LATE_RELEASE);
+        self.checkpoint(&limit, launch, lease, summary)?;
         let args = attempt_args("release", lease, true);
         let input = serde_json::to_vec(&json!({"summary": bounded(summary)}))?;
-        let output = self.cli.run(&session(launch), &args, &input)?;
+        let output = (self.cli).run_within(&limit, &session(launch), &args, &input)?;
         let ended = output.code == Some(CONFLICT_EXIT);
         ensure!(
             output.succeeded() || ended,
@@ -368,7 +386,7 @@ impl<A: Api, C: Cli> Work for CoordinatorWork<A, C> {
         );
         let fields = json!({"summary": summary, "ended": ended});
         self.record("release", launch, lease, fields)?;
-        self.close_session(launch, lease);
+        self.close_session(&limit, launch, lease);
         Ok(())
     }
 }
@@ -377,8 +395,8 @@ impl<A: Api, C: Cli> CoordinatorWork<A, C> {
     /// Closes `launch`'s coordinator session at the service, so its proof
     /// is refused from now on. What came of it is recorded and logged,
     /// never returned: the release stands either way.
-    fn close_session(&self, launch: &Launch, lease: &Lease) {
-        let close = self.run_close(launch);
+    fn close_session(&self, limit: &Limit, launch: &Launch, lease: &Lease) {
+        let close = self.run_close(limit, launch);
         if let Close::Failed(detail) = &close {
             eprintln!("agentc-supervisor windows-service: session close: {detail}");
         }
@@ -391,11 +409,12 @@ impl<A: Api, C: Cli> CoordinatorWork<A, C> {
     /// Runs `session close` in `launch`'s session, and runs it once more
     /// when the first run's response is lost: the CLI sends a repeated
     /// close to the service as well.
-    fn run_close(&self, launch: &Launch) -> Close {
+    fn run_close(&self, limit: &Limit, launch: &Launch) -> Close {
         let args = ["session".to_owned(), "close".to_owned(), "--yes".to_owned()];
-        let first = self.cli.run(&session(launch), &args, b"");
+        let run = || (self.cli).run_within(limit, &session(launch), &args, b"");
+        let first = run();
         if (first.as_ref()).is_ok_and(|output| output.code == Some(LOST_EXIT)) {
-            return Close::of(self.cli.run(&session(launch), &args, b""));
+            return Close::of(run());
         }
         Close::of(first)
     }

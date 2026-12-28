@@ -164,9 +164,11 @@ fn with_stand_in(
 ) -> Result<()> {
     let stand_in = &settings.stand_in;
     let ledger = Ledger::at(&stand_in.ledger);
-    let link = PipeLink::new(&settings.runner_pipe, &settings.runner_sid);
+    let interrupt = Interrupt::by(host.shared_signal());
+    let link = PipeLink::new(&settings.runner_pipe, &settings.runner_sid)
+        .interrupted_by(interrupt.clone());
     let remote = RemoteHost::new(Fixture::stand_in(stand_in).bounded(&settings.caps), link)
-        .interrupted_by(Interrupt::by(host.shared_signal()));
+        .interrupted_by(interrupt);
     let recorded = Recorded::new(remote, ledger.clone());
     let work = StandIn::new(&stand_in.queue_dir, ledger.clone());
     let driver = LoopDriver::new(recorded, work, pace, host.shared_signal()).with_limits(settings);
@@ -185,7 +187,8 @@ fn with_coordinator(
 ) -> Result<()> {
     crate::verification::refuse_on_windows(config, &settings.coordinator.project_id)?;
     let access = Access::open(&settings.coordinator)?;
-    let api = Arc::new(access.api()?);
+    let interrupt = Interrupt::by(host.shared_signal());
+    let api = Arc::new(access.api()?.interrupted_by(interrupt));
     let held = access.known_credentials();
     let run = Coordinated {
         config,
@@ -235,7 +238,7 @@ impl Coordinated<'_> {
             return Ok(self);
         };
         let side = ReviewerSide {
-            api: Arc::new(api),
+            api: Arc::new(api.interrupted_by(Interrupt::by(self.host.shared_signal()))),
             cli,
             remote,
             branch,
@@ -260,8 +263,9 @@ impl Coordinated<'_> {
     ) -> Result<()> {
         let (settings, coordinator) = (self.settings, &self.settings.coordinator);
         let ledger = Ledger::at(&coordinator.ledger);
-        let link = PipeLink::new(&settings.runner_pipe, &settings.runner_sid);
         let interrupt = Interrupt::by(self.host.shared_signal());
+        let link = PipeLink::new(&settings.runner_pipe, &settings.runner_sid)
+            .interrupted_by(interrupt.clone());
         let remote = RemoteHost::new(planner, link).interrupted_by(interrupt.clone());
         let recorded = Recorded::new(remote, ledger.clone());
         let (project, cli) = (&coordinator.project_id, self.access.cli(coordinator));

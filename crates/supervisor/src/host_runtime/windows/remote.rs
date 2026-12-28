@@ -39,7 +39,7 @@ use crate::host_runtime::{
 };
 use crate::run_loop::Launch;
 use crate::run_loop::record::LaunchRecord;
-use crate::service::interrupt::Interrupt;
+use crate::service::interrupt::{Interrupt, OVERDUE};
 use crate::service::quiet::Quiet;
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
@@ -52,6 +52,11 @@ use uuid::Uuid;
 pub const CLONE_PATIENCE: Duration = Duration::from_secs(300);
 /// How long the host waits between two questions about a clone.
 const CLONE_TICK: Duration = Duration::from_millis(250);
+
+/// How long the runner still has to answer one request after a stop. It
+/// goes on with what it was asked, and the supervisor's next start asks
+/// where each recorded launch stands.
+const LATE_ANSWER: Duration = Duration::from_secs(15);
 
 /// One request to the runner and its answer. An error means the exchange
 /// failed and the request's outcome is unknown.
@@ -67,6 +72,13 @@ pub struct PipeLink {
     pipe_name: String,
     runner_sid: String,
     client: Option<Client>,
+    /// Says when the service is to end; an answer is then waited for no
+    /// longer than `late`.
+    interrupt: Interrupt,
+    late: Duration,
+    /// Set once an answer was given up: nothing more is asked after that,
+    /// since the runner serves one request after another.
+    given_up: bool,
 }
 
 impl PipeLink {
@@ -77,7 +89,32 @@ impl PipeLink {
             pipe_name: pipe_name.to_owned(),
             runner_sid: runner_sid.to_owned(),
             client: None,
+            interrupt: Interrupt::default(),
+            late: LATE_ANSWER,
+            given_up: false,
         }
+    }
+
+    /// This link, waiting [`LATE_ANSWER`] at most for an answer once
+    /// `interrupt` says to stop.
+    pub fn interrupted_by(mut self, interrupt: Interrupt) -> Self {
+        self.interrupt = interrupt;
+        self
+    }
+
+    /// One exchange over `client`, or over a new connection to the pipe
+    /// `name` of the account `sid`, and the connection when it still works.
+    fn exchange(
+        client: Option<Client>,
+        (name, sid): (&str, &str),
+        request: &Value,
+    ) -> (Option<Client>, Result<Value>) {
+        let mut client = match client.map_or_else(|| Client::connect(name, sid), Ok) {
+            Ok(client) => client,
+            Err(error) => return (None, Err(error)),
+        };
+        let answer = client.ask(request);
+        (answer.is_ok().then_some(client), answer)
     }
 }
 
@@ -86,14 +123,15 @@ impl Link for PipeLink {
     /// none. A failed exchange drops the connection; the request is not
     /// sent again here.
     fn ask(&mut self, request: &Value) -> Result<Value> {
-        if self.client.is_none() {
-            self.client = Some(Client::connect(&self.pipe_name, &self.runner_sid)?);
-        }
-        let client = self.client.as_mut().expect("the client was just set");
-        let answer = client.ask(request);
-        if answer.is_err() {
-            self.client = None;
-        }
+        ensure!(!self.given_up, OVERDUE);
+        let client = self.client.take();
+        let (name, sid) = (self.pipe_name.clone(), self.runner_sid.clone());
+        let request = request.clone();
+        let limit = self.interrupt.closing(self.late);
+        let asked = limit.wait_for(move || Self::exchange(client, (&name, &sid), &request));
+        self.given_up = asked.is_err();
+        let (client, answer) = asked?;
+        self.client = client;
         answer
     }
 }
@@ -419,8 +457,10 @@ impl<P: Planner, L: Link> HostRuntime for RemoteHost<P, L> {
     }
 
     /// Stages `prompt` as the launch's prompt file when its planner runs a
-    /// harness; any other launch reads none.
+    /// harness; any other launch reads none. A service that is to end
+    /// stages nothing.
     fn stage_prompt(&mut self, launch: &Launch, prompt: &str) -> Result<()> {
+        self.interrupt.check()?;
         if !self.planner.harness() {
             return Ok(());
         }

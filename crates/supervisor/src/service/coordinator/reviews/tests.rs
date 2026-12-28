@@ -418,3 +418,13 @@ fn a_claim_reply_that_names_no_attempt_releases_what_the_activity_holds() {
         "a launch ran: {lines:?}"
     );
 }
+
+#[test]
+fn a_clean_clone_that_an_ended_service_left_is_removed_with_the_next_claim() {
+    let (mut reviewer, _seen, work) = reviewer(Case::default());
+    let left = work.path().join("left-behind");
+    std::fs::create_dir(&left).unwrap();
+    std::fs::write(left.join("pack"), b"x").unwrap();
+    review::review(&mut reviewer, &RunConfig::default());
+    assert_eq!(std::fs::read_dir(work.path()).unwrap().count(), 0);
+}
