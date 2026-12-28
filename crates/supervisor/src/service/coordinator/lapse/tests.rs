@@ -83,6 +83,19 @@ fn a_lapsed_attempt_is_recovered_and_released_before_the_session_closes() {
 }
 
 #[test]
+fn an_attempt_whose_release_had_arrived_is_not_recovered() {
+    let detail = json!({"revision": 7,
+                        "attempts": [{"id": "a1", "generation": 2, "state": "released"}]});
+    let api = FakeApi {
+        detail: Some(detail),
+        ..FakeApi::default()
+    };
+    let seen = released(api, LAPSED, Vec::new());
+    assert_eq!(seen.after(), ["session close --yes"]);
+    assert_eq!(seen.recovery.unwrap()["ok"], false);
+}
+
+#[test]
 fn another_holders_attempt_is_left_alone() {
     let seen = released(task(&[("a1", 2), ("b1", 3)]), LAPSED, Vec::new());
     assert_eq!(seen.after(), ["session close --yes"]);

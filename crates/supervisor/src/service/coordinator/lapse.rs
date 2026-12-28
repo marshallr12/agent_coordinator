@@ -15,11 +15,14 @@
 use super::{Api, Cli, CoordinatorWork, LATE_CLAIM, attempt_args, bounded};
 use crate::run_loop::Launch;
 use crate::run_loop::lease::Lease;
+use crate::run_loop::renewal;
 use crate::service::interrupt::Limit;
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 
-/// The service's code for a call on an attempt whose lease ran out.
+/// The service's code for a call on an attempt whose lease ran out. It
+/// answers the same about one that was released, so the attempt's own state
+/// decides ([`CoordinatorWork::recover`]).
 pub(super) const LAPSED: &str = "lease_expired";
 /// What the host says of the attempt it recovers.
 const INSPECTED: &str = "agentc-supervisor recovered its own attempt after its lease ran out: \
@@ -61,6 +64,11 @@ impl<A: Api, C: Cli> CoordinatorWork<A, C> {
         let detail = self.api.task(&self.project, &launch.suggestion.task)?;
         let held = newest(&detail) == Some(lease.attempt.as_str());
         ensure!(held, "the task's newest attempt is not the lapsed one");
+        let state = renewal::attempt_state(&detail, &lease.attempt);
+        ensure!(
+            state.as_deref() != Some("released"),
+            "the attempt was released before"
+        );
         let revision = detail["revision"].as_u64().context("no task revision")?;
         let args = recovery_claim(&launch.suggestion.task, revision);
         let claiming = self.interrupt.letting_end(LATE_CLAIM);

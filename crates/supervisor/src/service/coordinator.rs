@@ -36,6 +36,7 @@ pub mod candidates;
 mod lapse;
 pub mod launch_calls;
 pub mod mirror;
+mod pending;
 pub mod reviews;
 pub use access::{Access, ProcessCli, ServiceApi};
 
@@ -45,8 +46,8 @@ const CONFLICT_EXIT: i32 = 5;
 /// once could leave an attempt behind that nobody knows of.
 const LATE_CLAIM: Duration = Duration::from_secs(10);
 /// How long releasing an attempt and closing its session may take in all
-/// after a stop. A task's release that is not done by then is tried again
-/// after the next start.
+/// after a stop. A task's release that is not done by then is made after the
+/// next start, once the request that was cut off is settled ([`pending`]).
 const LATE_RELEASE: Duration = Duration::from_secs(15);
 /// The harness name the supervisor's launch sessions connect with.
 pub const HARNESS: &str = "agentc-supervisor-windows";
@@ -289,7 +290,9 @@ impl<A: Api, C: Cli> CoordinatorWork<A, C> {
         let input = json!({"summary": bounded(summary),
                            "current_action": "Releasing after the fixture launch ended."});
         let args = attempt_args("checkpoint", lease, true);
-        let saved = self.call(limit, launch, &args, &serde_json::to_vec(&input)?);
+        let input = serde_json::to_vec(&input)?;
+        let saved = (self.change(limit, launch, lease, &args, &input))
+            .and_then(|output| reply(&args[0], &output));
         let ok = json!({"ok": saved.is_ok()});
         if let Err(error) = &saved {
             eprintln!("agentc-supervisor windows-service: checkpoint: {error:#}");
@@ -379,7 +382,7 @@ impl<A: Api, C: Cli> Work for CoordinatorWork<A, C> {
         self.checkpoint(&limit, launch, lease, summary)?;
         let args = attempt_args("release", lease, true);
         let input = serde_json::to_vec(&json!({"summary": bounded(summary)}))?;
-        let output = (self.cli).run_within(&limit, &session(launch), &args, &input)?;
+        let output = self.change(&limit, launch, lease, &args, &input)?;
         let ended = output.code == Some(CONFLICT_EXIT);
         ensure!(
             output.succeeded() || ended,

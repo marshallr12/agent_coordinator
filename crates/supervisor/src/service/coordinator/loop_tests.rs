@@ -19,6 +19,8 @@ use std::rc::Rc;
 use std::sync::Mutex;
 use std::time::Duration;
 
+mod pending_tests;
+
 /// How a launch behaves once started.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Behaviour {
@@ -127,13 +129,20 @@ struct Commands {
     stop_during: Option<&'static str>,
     releases: RefCell<VecDeque<CliOutput>>,
     calls: Rc<RefCell<Vec<String>>>,
+    /// The request its session holds, when the test keeps one.
+    saved: Option<Rc<RefCell<pending_tests::Saved>>>,
 }
 
 impl Cli for Commands {
-    fn run(&self, _session: &str, args: &[String], _input: &[u8]) -> Result<CliOutput> {
+    fn run(&self, _session: &str, args: &[String], input: &[u8]) -> Result<CliOutput> {
         self.calls.borrow_mut().push(args[0].clone());
         if self.stop_during == Some(args[0].as_str()) {
             self.signal.request(Request::Stop);
+        }
+        if let Some(saved) = &self.saved
+            && let Some(answer) = saved.borrow_mut().answer(&args[0], input)
+        {
+            return answer;
         }
         let answer = match args[0].as_str() {
             "claim" | "renew" => ok(lease_body()),
