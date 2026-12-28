@@ -32,7 +32,7 @@ impl Tree {
     pub(super) fn start(command: &mut Command) -> Result<Self> {
         let job = Job::holding()?;
         let mut child = spawn(command)?;
-        if let Err(error) = job.take(&child) {
+        if let Err(error) = job.take_live(&mut child) {
             let _ = child.kill();
             let _ = child.wait();
             return Err(error);

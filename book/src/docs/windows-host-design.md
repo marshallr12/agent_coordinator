@@ -5446,7 +5446,8 @@ Each of these steps now asks whether the service is to end:
 | Preparing or starting a launch | Before each | It is refused |
 | Asking for the next task or review | Every 50 ms | The request is given up |
 | Reading a review's submission and task | Every 50 ms | The request has 5 seconds left, and the second is not begun |
-| A request to the runner | Every 50 ms | The runner has 15 seconds left to answer. After one answer was given up it is asked nothing more |
+| The runner's answers about a launch that was not started | Every 50 ms | They are waited for 15 seconds more in all, however many requests that takes. After one answer was given up the runner is asked nothing more |
+| Staging a file and asking for the clone | Before each | It is not asked for |
 | Connecting the session of a claim | Every 50 ms | The CLI is ended |
 | Claiming a task or a review | Right before the claim, once its session is connected, then every 50 ms | No claim is sent. One the CLI is already sending has 10 seconds left |
 | The supervisor's check of the pinned tools | Before each file and each 64 KiB of one | The check ends as a refusal; it can never admit a tree |
@@ -5463,9 +5464,19 @@ the middle of a claim, is removed with the next review.
 The clean-up has the runner end the clone process and the Git it started,
 which are in a job of their own, and remove the launch's directories. The
 runner allows the processes 5 seconds to be gone. When the removal takes
-longer than the supervisor waits, the runner goes on with it. A launch that
-had claimed something keeps its record, and the supervisor's next start asks
-the runner about it.
+longer than the supervisor waits, the runner goes on with it.
+
+A runner may also be so slow that the supervisor gives up a `prepare` or a
+`clone` and never asks for the removal. The runner therefore cleans up on its
+own: when its client leaves, for whatever reason, it removes every launch that
+client had prepared and not started, with its clone process, and logs each.
+One it cannot remove stays in its journal and is tried again when the next
+client leaves or the runner next starts. A runner that is itself to end does
+not begin such a removal; its next start does it. A launch whose start was
+asked for is not touched. A launch that had claimed something keeps its record
+when its removal was not confirmed, and the supervisor's next start asks the
+runner about it. A connection that breaks before a start therefore costs the
+launch: the runner refuses the start, and the attempt is released.
 
 **The bound: a preparation has ended, clean-up included, 60 seconds after the
 stop.** An update waits 150 seconds for the service and preshutdown allows
@@ -5475,13 +5486,15 @@ stop.** An update waits 150 seconds for the service and preshutdown allows
 | --- | --- |
 | The CLI sends the claim | 10 seconds, and 5 for its processes to be gone |
 | The checkpoint, the release and the close of the session, together | 15 seconds, and 5 for the processes to be gone |
-| The runner removes the launch | 15 seconds |
+| Every request to the runner about the launch, together | 15 seconds |
 
-That is 50 seconds, each part enforced by the code. A review whose claim named
-no attempt has 5 seconds to read it, but then no launch to remove. The other
-10 seconds are for what has no limit of its own: starting the processes and
-removing a review's clean clone from the local disk. A stop without a claim
-under way takes at most two requests to the runner, 30 seconds.
+That is 50 seconds. The code gives up each part at its limit. A review whose
+claim named no attempt has 5 seconds more to read it, but then nothing to
+release. The other 10 seconds are for what has no limit of its own: starting
+the processes and removing a review's clean clone from the local disk. Without
+a claim there are the 5 seconds for a program to be gone and the 15 for the
+runner. A stop after the claim, while the prompt is staged or the start is
+asked for, takes the last two parts of the table, 35 seconds.
 
 No claim is sent and nothing is started after the stop. A claim that is
 granted in those 10 seconds is released and its launch is refused. A CLI that
@@ -5491,8 +5504,14 @@ after the next start, since the launch's record stays; a review's lapses with
 its lease. A session that was connected for a claim that was not sent is not
 closed.
 
-The limits on a release and on the runner's answers also hold when a launch
-that ran is drained. Renewing its attempt has none.
+A start that the runner confirms after the stop has made a launch that runs,
+and it is drained like any other. One whose answer is given up may have too:
+its record stays, the attempt is released, and the supervisor's next start
+takes no work while the runner says that the launch may still run.
+
+When a launch that ran is drained, its release has the same limit, and the
+runner has 15 seconds for each answer, since ending a launch takes as many
+requests as it takes. Renewing its attempt has no limit.
 
 The reports to the Service Control Manager come from a thread of their own
 (`service::stop_reports`), since the loop's thread may be inside one of those
@@ -5504,7 +5523,12 @@ Tests stop the loop during a clone that never ends, during the check of a
 3 GiB tool and while a claim's session connects, and find nothing claimed.
 One runs a CLI that takes half a minute to connect, one a read that is never
 answered, one a runner that never answers, and one a program whose helper
-would go on without it.
+would go on without it. With a runner that answers slowly but within its
+limit, the stop comes in turn at the `prepare`, a staged file, the clone and
+the prompt, and each time the answers share the one limit. A `prepare` that is
+answered too late leaves the runner without its client, and a runner service
+whose client leaves removes the launch it had not started and keeps the one it
+had.
 This has not yet been timed on an installed host.
 
 #### The wait for a clone, 2026-12-28

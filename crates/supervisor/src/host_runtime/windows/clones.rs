@@ -160,7 +160,7 @@ impl Making {
     fn start(mut command: Command) -> Result<Self> {
         let job = Job::holding()?;
         let mut child = command.spawn().context("start the clone")?;
-        if let Err(error) = job.take(&child) {
+        if let Err(error) = job.take_live(&mut child) {
             let _ = child.kill();
             return Err(error);
         }

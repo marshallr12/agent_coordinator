@@ -41,6 +41,8 @@ use windows_sys::Win32::System::SystemServices::{
 
 /// How often an emptying job is looked at.
 const POLL: Duration = Duration::from_millis(20);
+/// How long a program that could not be put into a job may take to be gone.
+const ENDING: Duration = Duration::from_secs(1);
 /// The exit code of a process the launcher killed.
 const KILLED: u32 = 1;
 
@@ -160,6 +162,23 @@ impl Job {
         // SAFETY: both handles are live.
         let taken = unsafe { AssignProcessToJobObject(self.job.raw(), process.as_raw_handle()) };
         check(taken, "AssignProcessToJobObject")
+    }
+
+    /// As [`Job::take`], for a program that may already have ended: Windows
+    /// puts no such process into a job, and there is nothing left to hold.
+    /// One that is just ending is given a moment to be gone.
+    pub fn take_live(&self, process: &mut std::process::Child) -> Result<()> {
+        let Err(refused) = self.take(process) else {
+            return Ok(());
+        };
+        let asked = Instant::now();
+        while process.try_wait()?.is_none() {
+            if asked.elapsed() >= ENDING {
+                return Err(refused);
+            }
+            std::thread::sleep(POLL);
+        }
+        Ok(())
     }
 
     /// An unnamed job without a limit, and a completion port for it.
@@ -355,6 +374,17 @@ mod tests {
         // SAFETY: GetCurrentProcess returns a pseudo-handle that needs no close.
         assert!(!job.contains(unsafe { GetCurrentProcess() }).unwrap());
         assert!(job.terminate(Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn a_program_that_has_already_ended_needs_no_job() {
+        let job = Job::holding().unwrap();
+        let mut command = std::process::Command::new("cmd");
+        let mut child = command.args(["/c", "exit 3"]).spawn().unwrap();
+        std::thread::sleep(Duration::from_secs(1));
+        assert!(job.take(&child).is_err(), "Windows takes it after all");
+        job.take_live(&mut child).unwrap();
+        assert_eq!(child.wait().unwrap().code(), Some(3));
     }
 
     #[test]

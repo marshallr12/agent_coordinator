@@ -52,15 +52,22 @@ use uuid::Uuid;
 /// How long the host waits between two questions about a clone.
 const CLONE_TICK: Duration = Duration::from_millis(250);
 
-/// How long the runner still has to answer one request after a stop. It
-/// goes on with what it was asked, and the supervisor's next start asks
-/// where each recorded launch stands.
+/// How long the runner is still waited for after a stop: in all, for a
+/// launch that was not started, and for each request about one that was. It
+/// goes on with what it was asked. Once this supervisor is gone it removes
+/// the launches that were never started, and the next start asks where each
+/// recorded launch stands.
 const LATE_ANSWER: Duration = Duration::from_secs(15);
 
 /// One request to the runner and its answer. An error means the exchange
 /// failed and the request's outcome is unknown.
 pub trait Link {
     fn ask(&mut self, request: &Value) -> Result<Value>;
+
+    /// Says whether a `started` launch is being looked after. Ending one
+    /// takes as many requests as it takes, so after a stop each has a limit
+    /// of its own; all others share one. A link without limits ignores it.
+    fn looks_after(&mut self, _started: bool) {}
 }
 
 /// The link over the runner service's pipe. It connects when first needed
@@ -71,10 +78,14 @@ pub struct PipeLink {
     pipe_name: String,
     runner_sid: String,
     client: Option<Client>,
-    /// Says when the service is to end; an answer is then waited for no
+    /// Says when the service is to end; answers are then waited for no
     /// longer than `late`.
     interrupt: Interrupt,
     late: Duration,
+    /// How much of `late` the requests that share it have used.
+    waited: Duration,
+    /// Whether each request has the whole of `late` ([`Link::looks_after`]).
+    started: bool,
     /// Set once an answer was given up: nothing more is asked after that,
     /// since the runner serves one request after another.
     given_up: bool,
@@ -90,15 +101,27 @@ impl PipeLink {
             client: None,
             interrupt: Interrupt::default(),
             late: LATE_ANSWER,
+            waited: Duration::ZERO,
+            started: false,
             given_up: false,
         }
     }
 
-    /// This link, waiting [`LATE_ANSWER`] at most for an answer once
+    /// This link, waiting [`LATE_ANSWER`] at most for its answers once
     /// `interrupt` says to stop.
     pub fn interrupted_by(mut self, interrupt: Interrupt) -> Self {
         self.interrupt = interrupt;
         self
+    }
+
+    /// How long the next answer may still be waited for after a stop.
+    fn left(&self) -> Duration {
+        let used = if self.started {
+            Duration::ZERO
+        } else {
+            self.waited
+        };
+        self.late.saturating_sub(used)
     }
 
     /// One exchange over `client`, or over a new connection to the pipe
@@ -126,12 +149,19 @@ impl Link for PipeLink {
         let client = self.client.take();
         let (name, sid) = (self.pipe_name.clone(), self.runner_sid.clone());
         let request = request.clone();
-        let limit = self.interrupt.closing(self.late);
+        let limit = self.interrupt.closing(self.left());
         let asked = limit.wait_for(move || Self::exchange(client, (&name, &sid), &request));
+        if !self.started {
+            self.waited += limit.used();
+        }
         self.given_up = asked.is_err();
         let (client, answer) = asked?;
         self.client = client;
         answer
+    }
+
+    fn looks_after(&mut self, started: bool) {
+        self.started = started;
     }
 }
 
@@ -230,6 +260,7 @@ impl<P: Planner, L: Link> RemoteHost<P, L> {
     /// Asks for the clone at `at` and then how it goes until it is made,
     /// answering the commit it was made at.
     fn cloned(&mut self, launch: &Launch, at: &At) -> Result<String> {
+        self.interrupt.check()?;
         let mut request = Self::about("clone", launch);
         request["at"] = json!(at);
         self.call(request)?;
@@ -307,9 +338,11 @@ impl<P: Planner, L: Link> RemoteHost<P, L> {
 
     /// Has the runner write each file the planner names for `launch` into
     /// its control directory. A failure refuses the launch's preparation;
-    /// the caller's cleanup removes what was prepared.
+    /// the caller's cleanup removes what was prepared. A service that is to
+    /// end stages no further file.
     fn stage(&mut self, launch: &Launch) -> Result<()> {
         for (file, text) in self.planner.staged(launch)? {
+            self.interrupt.check()?;
             let mut request = Self::about("stage", launch);
             request["file"] = json!(file);
             request["text"] = json!(text);
@@ -321,9 +354,10 @@ impl<P: Planner, L: Link> RemoteHost<P, L> {
     /// Reads what a harness launch's output has gained since it was last
     /// read, and says how long the file was when the runner last
     /// answered: its last known length when the runner cannot be asked or
-    /// refuses now. `None` for a launch that runs no harness.
+    /// refuses now. `None` for a launch that runs no harness or whose start
+    /// was not asked for yet: it has printed nothing.
     fn follow(&self, launch: &Launch) -> Option<u64> {
-        if !self.planner.harness() {
+        if !self.planner.harness() || self.planned.contains_key(&launch.session_id) {
             return None;
         }
         let (_, command) = self.planner.plan(launch).ok()?;
@@ -409,6 +443,25 @@ impl<P: Planner, L: Link> RemoteHost<P, L> {
         Ok(candidate)
     }
 
+    /// [`HostRuntime::cleanup`], as it is asked for.
+    fn remove(&mut self, launch: &Launch) -> Result<Removed> {
+        let id = launch.session_id.to_string();
+        self.planned.remove(&launch.session_id);
+        self.exceeded.remove(&launch.session_id);
+        self.cpu_ms.remove(&launch.session_id);
+        self.outputs.borrow_mut().remove(&launch.session_id);
+        self.bases.remove(&launch.session_id);
+        let op = match self.standing(&id)? {
+            Standing::Absent => return Ok(Removed::Nothing),
+            Standing::Held { .. } => "cleanup",
+            Standing::Ended => "reclaim",
+            Standing::MayRun => bail!("launch {id} may still run; nothing of it is removed"),
+        };
+        let mut request = Self::about(op, launch);
+        request["remove_directories"] = json!(true);
+        self.call(request).map(|_| Removed::Launch)
+    }
+
     /// Whether the root of a launch the runner holds has been seen to end.
     fn root_exited(&self, id: &str) -> bool {
         let observed = self.call(json!({ "op": "observe", "launch": id, "wait_ms": 0 }));
@@ -436,6 +489,7 @@ impl<P: Planner, L: Link> HostRuntime for RemoteHost<P, L> {
     /// serves that pipe, each call is answered `coordinator_unavailable`.
     fn prepare(&mut self, launch: &Launch) -> Result<StartIntent> {
         self.interrupt.check()?;
+        self.link.get_mut().looks_after(false);
         self.planner.admit(launch)?;
         let (spec, command) = self.planner.plan(launch)?;
         let digests = self.credential_digests(launch)?;
@@ -505,9 +559,9 @@ impl<P: Planner, L: Link> HostRuntime for RemoteHost<P, L> {
     /// be followed by a second start. Nothing is started once the service
     /// is asked to end.
     fn start(&mut self, launch: &Launch) -> Result<LaunchIdentity> {
+        self.interrupt.check()?;
         let command = self.planned.remove(&launch.session_id);
         let command = command.context("the launch was not prepared, or its start was asked for")?;
-        self.interrupt.check()?;
         let mut request = Self::about("start", launch);
         request["argv"] = json!(command.argv);
         request["directory"] = json!(command.directory);
@@ -522,6 +576,7 @@ impl<P: Planner, L: Link> HostRuntime for RemoteHost<P, L> {
             Ok(answer) => answer,
             Err(error) => return Err(self.undo_start(launch, error)),
         };
+        self.link.get_mut().looks_after(true);
         let pid = answer["pid"]
             .as_u64()
             .and_then(|pid| u32::try_from(pid).ok());
@@ -613,21 +668,9 @@ impl<P: Planner, L: Link> HostRuntime for RemoteHost<P, L> {
     /// the runner's journal does not name left nothing there: a prepare
     /// that fails or is refused removes what it made.
     fn cleanup(&mut self, launch: &Launch) -> Result<Removed> {
-        let id = launch.session_id.to_string();
-        self.planned.remove(&launch.session_id);
-        self.exceeded.remove(&launch.session_id);
-        self.cpu_ms.remove(&launch.session_id);
-        self.outputs.borrow_mut().remove(&launch.session_id);
-        self.bases.remove(&launch.session_id);
-        let op = match self.standing(&id)? {
-            Standing::Absent => return Ok(Removed::Nothing),
-            Standing::Held { .. } => "cleanup",
-            Standing::Ended => "reclaim",
-            Standing::MayRun => bail!("launch {id} may still run; nothing of it is removed"),
-        };
-        let mut request = Self::about(op, launch);
-        request["remove_directories"] = json!(true);
-        self.call(request).map(|_| Removed::Launch)
+        let removed = self.remove(launch);
+        self.link.get_mut().looks_after(false);
+        removed
     }
 }
 
@@ -675,6 +718,8 @@ fn exit_in(answer: &Value) -> Observation {
 mod clone_tests;
 #[cfg(test)]
 mod crash_tests;
+#[cfg(test)]
+mod slow_tests;
 #[cfg(test)]
 mod stop_tests;
 
