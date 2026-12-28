@@ -15,7 +15,10 @@ use std::io::{Read, Write};
 use std::os::windows::io::FromRawHandle;
 use std::path::Path;
 use std::ptr::null_mut;
-use windows_sys::Win32::Foundation::{GENERIC_WRITE, INVALID_HANDLE_VALUE};
+use std::time::{Duration, Instant};
+use windows_sys::Win32::Foundation::{
+    ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, GENERIC_WRITE, INVALID_HANDLE_VALUE,
+};
 use windows_sys::Win32::Storage::FileSystem::{CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL};
 
 /// The most a text file of the installer's may hold. The longest is the
@@ -27,6 +30,12 @@ const LOG_LIMIT: u64 = 1024 * 1024;
 /// The most a secret file, a key or a credential, may hold; a PEM RSA key
 /// is a few thousand bytes.
 const KEY_LIMIT: u64 = 64 * 1024;
+/// How long a file is waited for that another program holds open where a new
+/// one belongs. A monitor's or a virus scanner's hold is far shorter: the
+/// longest seen was 0.8 s (step 8h, `run12`).
+const HOLD_PATIENCE: Duration = Duration::from_secs(10);
+/// How often the rename is tried again meanwhile.
+const HOLD_PAUSE: Duration = Duration::from_millis(50);
 
 /// Opens the plain file at `path`; `None` when nothing is there. A link,
 /// a directory and a file over `limit` bytes are refused.
@@ -94,7 +103,36 @@ fn sync(path: &str) -> Result<()> {
 /// Puts the synced file `staged` in place at `path`.
 fn put_in_place(staged: &str, path: &str) -> Result<()> {
     sync(staged)?;
-    std::fs::rename(staged, path).with_context(|| format!("put {path} in place"))
+    rename_over(staged, path, HOLD_PATIENCE)
+}
+
+/// Whether a rename failed as it does while another program holds one of
+/// the two files open. Windows gives the same "access is denied" for a file
+/// this process may never replace, so the caller must bound its wait.
+fn held(error: &std::io::Error) -> bool {
+    let code = error.raw_os_error().and_then(|c| u32::try_from(c).ok());
+    matches!(code, Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION))
+}
+
+/// Renames `staged` over `path`, again and again while it is refused as
+/// [`held`] says, for at most `patience`; any other error ends it at once.
+fn rename_over(staged: &str, path: &str, patience: Duration) -> Result<()> {
+    let began = Instant::now();
+    loop {
+        let Err(error) = std::fs::rename(staged, path) else {
+            return Ok(());
+        };
+        if !held(&error) {
+            return Err(error).with_context(|| format!("put {path} in place"));
+        }
+        if began.elapsed() >= patience {
+            let waited = patience.as_secs_f32();
+            return Err(error).with_context(|| {
+                format!("put {path} in place: it was refused for {waited} s; is it open elsewhere?")
+            });
+        }
+        std::thread::sleep(HOLD_PAUSE);
+    }
 }
 
 /// Writes `text` as the file at `path`, synced and whole or not at all.
@@ -296,7 +334,7 @@ pub fn install_key(source: &str, path: &str, sddl: &str) -> Result<()> {
         discard(&staged)?;
         bail!("writing {staged} failed");
     }
-    std::fs::rename(&staged, path).with_context(|| format!("put {path} in place"))
+    rename_over(&staged, path, HOLD_PATIENCE)
 }
 
 #[cfg(test)]
@@ -427,5 +465,84 @@ mod tests {
         let copy = inside(&dir, "copy.bin");
         copy_binary(Path::new(&path), &copy).unwrap();
         assert_eq!(sha256(&copy).unwrap().as_deref(), Some(digest));
+    }
+
+    /// Another process that has `path` open for reading, as a monitor has:
+    /// shared for reading only, so nothing may replace the file. It closes
+    /// the file after `ms`. Returns once the file is held.
+    fn reader(path: &str, ms: u32) -> std::process::Child {
+        use std::io::BufRead;
+        let script = format!(
+            "$f = [IO.File]::Open($env:HELD, 'Open', 'Read', 'Read'); 'held'; \
+             Start-Sleep -Milliseconds {ms}; $f.Close()"
+        );
+        let mut child = std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .env("HELD", path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        let mut output = std::io::BufReader::new(child.stdout.take().unwrap());
+        output.read_line(&mut line).unwrap();
+        assert_eq!(line.trim(), "held");
+        child
+    }
+
+    /// Runs `place` while another process holds `path` for about a second,
+    /// and fails unless it waited for the end of that hold and succeeded.
+    fn placed_after_a_hold(path: &str, place: impl FnOnce() -> Result<()>) {
+        let mut reader = reader(path, 1000);
+        let refused = std::fs::rename(path, format!("{path}.moved")).unwrap_err();
+        assert!(held(&refused), "the hold does not hold: {refused}");
+        let began = Instant::now();
+        place().unwrap();
+        assert!(began.elapsed() < HOLD_PATIENCE, "{:?}", began.elapsed());
+        assert!(reader.wait().unwrap().success());
+        assert!(!Path::new(&staged(path)).exists());
+    }
+
+    #[test]
+    fn a_file_another_process_reads_is_replaced_once_it_is_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (new, path) = (inside(&dir, "new.exe"), inside(&dir, "installed.exe"));
+        std::fs::write(&new, "new build").unwrap();
+        std::fs::write(&path, "old build").unwrap();
+        placed_after_a_hold(&path, || copy_binary(Path::new(&new), &path));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new build");
+        placed_after_a_hold(&path, || write_text(&path, "configuration"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "configuration");
+        let list = key_access().sddl().unwrap();
+        placed_after_a_hold(&path, || install_key(&new, &path, &list));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new build");
+    }
+
+    #[test]
+    fn a_file_that_stays_held_fails_in_time_and_is_named_and_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let (new, path) = (inside(&dir, "new.exe"), inside(&dir, "installed.exe"));
+        std::fs::write(&new, "new build").unwrap();
+        std::fs::write(&path, "old build").unwrap();
+        let mut reader = reader(&path, 60_000);
+        let (patience, began) = (Duration::from_millis(500), Instant::now());
+        let refused = rename_over(&new, &path, patience).unwrap_err();
+        let took = began.elapsed();
+        reader.kill().unwrap();
+        reader.wait().unwrap();
+        assert!(took >= patience && took < patience * 4, "{took:?}");
+        assert!(format!("{refused:#}").contains(&path), "{refused:#}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "old build");
+        assert_eq!(std::fs::read_to_string(&new).unwrap(), "new build");
+    }
+
+    #[test]
+    fn a_rename_refused_for_another_reason_is_not_repeated() {
+        let dir = tempfile::tempdir().unwrap();
+        let (missing, path) = (inside(&dir, "none.exe"), inside(&dir, "installed.exe"));
+        let began = Instant::now();
+        let refused = rename_over(&missing, &path, HOLD_PATIENCE).unwrap_err();
+        assert!(began.elapsed() < HOLD_PATIENCE / 2);
+        assert!(format!("{refused:#}").contains(&path), "{refused:#}");
     }
 }

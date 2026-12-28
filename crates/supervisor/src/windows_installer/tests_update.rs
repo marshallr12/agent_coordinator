@@ -196,6 +196,24 @@ fn a_failed_check_puts_the_old_release_back_running_and_remembers_the_new_one() 
 }
 
 #[test]
+fn a_binary_that_cannot_be_put_in_place_undoes_the_update_and_may_be_tried_again() {
+    let (mut host, mut services) = installed();
+    let before = host.texts[&Layout::default().config()].clone();
+    host.stuck.push(Layout::default().binary());
+    let report = run_update(&mut host, &mut services, &request());
+    assert_eq!(report.outcome, "reverted", "{report:?}");
+    let reason = report.reason.unwrap();
+    assert!(reason.contains(&Layout::default().binary()), "{reason}");
+    fully(&host, &services, &old(), &before);
+    host.stuck.clear();
+    let report = run_update(&mut host, &mut services, &request());
+    assert_eq!(
+        report.outcome, "updated",
+        "no --retry is needed: {report:?}"
+    );
+}
+
+#[test]
 fn a_rolled_back_release_is_refused_until_it_is_asked_for_again() {
     let (mut host, mut services) = installed();
     services.silent_starts = 1;

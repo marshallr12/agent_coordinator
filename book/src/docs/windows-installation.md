@@ -518,10 +518,12 @@ If the update is interrupted, by a crash, a kill or a power loss, the next
 undoes it, before doing anything else; an undone update whose release had
 already been put in place is recorded as rolled back. Either way the
 services that ran before the update run again, also after a power loss.
-Another program that reads the installed binary at that moment can make its
-replacement fail ("Access is denied"), and an undo was once seen to stop with
-every service stopped, probably for the same reason: run `update` again, which finishes it
-(task `6bba4e5d`).
+Another program that reads the installed binary or the configuration at the
+moment it is replaced, such as a monitor or a virus scanner, makes Windows
+refuse the replacement ("Access is denied"). The installer tries again for up
+to 10 s. If the file is still held then, the update is undone; if an undo stops
+for the same reason, the services stay stopped until you run `update` again,
+which finishes it.
 The host is never left with one release's binary and the other's
 configuration. `install` and `status` refuse while an update is open.
 

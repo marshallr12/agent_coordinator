@@ -1201,6 +1201,19 @@ run leaves the old or the new release fully in place, with the services
 that ran before running, never a mixture. `install`'s own writes are now
 flushed before they are renamed into place.
 
+**A file another program reads** (task `6bba4e5d`, 2026-12-28). Windows refuses
+to rename a file over one that another program holds open without sharing its
+deletion, with "Access is denied" (5) or a sharing violation (32). Step 8h met
+that in 5 of 24 updates: a monitor reads the program files of running
+processes about once a second. Every file the installer puts in place, the
+binary, the configuration, its records and the secrets, in an install, an
+update, its undo and a rollback, is therefore renamed again every 50 ms while
+one of these two errors comes back, for at most 10 s. Any other error ends it at
+once. After 10 s it fails as before, with the path in the error, and an update
+undoes itself. The same error also means a file this session may never
+replace, so such a failure now takes 10 s to appear. Native tests hold the
+target from another process for a second, past the limit, and not at all.
+
 **Rollback** is the same record with the kept previous release as its
 target and that release's own configuration, not a merge. It records the
 release it left as rolled back and keeps no previous release, so a second
@@ -3942,8 +3955,14 @@ command that named one local check in that launch**, a script that prints for
 five minutes (nine in `network-lapse`). In `network-short`, `network-lapse`
 and `sign-out` the launch's output shows that the check itself was running by
 then; for the other rounds no output of the interrupted launch was kept. So
-none is known to have met a provider request, a push or a hand-in under way
-(blocker 8). In none were there two launches of
+none is known to have cut a provider request, a push or a hand-in short
+(blocker 8). One provider turn is known to have fallen inside an interruption:
+in `network-lapse` the launch's local check ended about 9 minutes into the cut,
+and the launch asked the provider for its next step and got it. That request
+went through the egress broker, which stayed online, so it shows only that a
+launch goes on without the supervisor's network (corrected on 2026-12-28; an
+earlier version said that no interruption was known to have met a provider
+request). In none were there two launches of
 one task at once, a second claim before the first was released, or a
 submission from a launch that was ended. Only the supervisor's crash, the
 restart and the power cut let the loop take the task again; in the other
@@ -3961,7 +3980,7 @@ rounds the kit stopped the supervisor or canceled the task first.
 | Update during a launch, three killed and one not | Each launch was drained and released once, nothing handed in. In `launch-stop` the update was killed before it had stopped any service, so the launch ran on and the next run drained it; in `launch-started` the launch had already ended. Only `launch-draining` was killed while its launch was being drained. The next run undid each killed one | `run4` `launch-*` |
 | Outbound traffic of the supervisor and both brokers blocked by firewall rules for 150 s | **It reached the supervisor only.** Three renewals of the lease failed and were tried again, the launch ran on, and it handed in after the cut; one review. Neither broker carried anything meanwhile: the launch ran its local command from before the cut until 2.5 minutes after it. No log shows that the rules held the brokers' traffic | `run7` `network-short` |
 | **A network loss that a launch's provider request or push meets, of any length** | **Not shown** | |
-| Outbound traffic of **the supervisor only** blocked in the same way as in `network-short`, for 830 s, longer than the lease of 600 s; both brokers stayed online | The launch ran on, in its local command, for about 4.5 minutes past its lease, until the supervisor's network was back; then the host ended it, cleaned up and handed in nothing. **It had tried no push or hand-in after its lease ended**, so none was refused. Closing its session failed, and **the task was left `recovery_required`**. The kit stopped the supervisor there and recovered, released and canceled the task by hand (`run7/settle-lapse.ps1`). The loop claims ordinary work only, so the host does not do that itself | `run7` `network-lapse` |
+| Outbound traffic of **the supervisor only** blocked in the same way as in `network-short`, for 830 s, longer than the lease of 600 s; both brokers stayed online | The launch ran on for about 4.5 minutes past its lease, in its local command but for one provider turn before the lease ended, until the supervisor's network was back; then the host ended it, cleaned up and handed in nothing. **It had tried no push or hand-in after its lease ended**, so none was refused. Closing its session failed, and **the task was left `recovery_required`**. The kit stopped the supervisor there and recovered, released and canceled the task by hand (`run7/settle-lapse.ps1`). The loop claims ordinary work only, so the host does not do that itself | `run7` `network-lapse` |
 | **A push or hand-in tried after the lease ended; a loss longer than the lease that also cuts the brokers** | **Not shown** | |
 | Sign-out | All five services and the launch ran on, the launch in its local command until after the next sign-in; one submission, one review | `run8` `sign-out` |
 | Restart; the kit had set the services to start by themselves, which is not the default | All services started before anyone signed in, and recovery released the attempt once. The next claim came only after the first sign-in, a finding below | `run8` `restart` |
@@ -4054,7 +4073,7 @@ owner's decision to accept the row as it is:
 
 | Finding | Task |
 | --- | --- |
-| An update's rename of the program is refused when another program reads the file at that moment ("Access is denied"), and is asked for once only: 4 of 6 tries without a file trace and 1 of 18 under one, on the evening of 2026-12-26; none in `run4`; one more for certain in a rehearsal. Seen directly once, with Intel's `esrv_svc.exe` as the reader. Each refused update began to undo itself; the kit stopped it there, and the next update finished the undo. Nothing was lost. Once, in the rehearsal, the undo itself stopped, with every service stopped until the next update; that a refused rename caused it is inferred | `6bba4e5d` |
+| An update's rename of the program is refused when another program reads the file at that moment ("Access is denied"), and is asked for once only: 4 of 6 tries without a file trace and 1 of 18 under one, on the evening of 2026-12-26; none in `run4`; one more for certain in a rehearsal. Seen directly once, with Intel's `esrv_svc.exe` as the reader. Each refused update began to undo itself; the kit stopped it there, and the next update finished the undo. Nothing was lost. Once, in the rehearsal, the undo itself stopped, with every service stopped until the next update; that a refused rename caused it is inferred | `6bba4e5d`: fixed on 2026-12-28 by repeating the rename, see [step 7b](#step-7b-update-rollback-and-uninstall-2026-11-24); not yet run on an installed host |
 | The launch shell refuses every Bash here-document, since Claude Code leaves `< /dev/null` out of its command form for one. A commit command with an address in `<` and `>` was refused the same way each time; that the `<` causes it there is inferred. In the launch outputs that were kept all 16 commands refused so had one, and no command without one was. It fails closed. One launch handed in nothing because of it | `666996db` |
 | After a cold boot the first clone can fail: its 300 s limit includes the check of the pinned tools. The loop's next try works | `ce6e3332` |
 | At preshutdown the runner can be gone before the supervisor sees its launch end, so the release waits for recovery after the boot | `b6859bed` |
