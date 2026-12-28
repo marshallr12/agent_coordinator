@@ -17,6 +17,7 @@
 //! the calls it makes reach the coordinator through the host
 //! ([`launch_calls`]).
 use super::authority::{AttemptReader, AttemptView};
+use super::interrupt::Interrupt;
 use super::stand_in::Ledger;
 use super::supervisor::Work;
 use crate::run_loop::Launch;
@@ -189,6 +190,20 @@ impl CliOutput {
 pub trait Cli {
     /// Runs `args` in session `session` with `input` on standard input.
     fn run(&self, session: &str, args: &[String], input: &[u8]) -> Result<CliOutput>;
+
+    /// Runs `args` as [`Cli::run`] does, or fails without running them once
+    /// `interrupt` says to stop. A CLI whose runs wait for one another asks
+    /// after that wait.
+    fn run_unless(
+        &self,
+        interrupt: &Interrupt,
+        session: &str,
+        args: &[String],
+        input: &[u8],
+    ) -> Result<CliOutput> {
+        interrupt.check()?;
+        self.run(session, args, input)
+    }
 }
 
 /// Work from one coordinator project.
@@ -200,6 +215,8 @@ pub struct CoordinatorWork<A: Api, C: Cli> {
     /// The workstation each launch's session is connected from; `None`
     /// leaves it to the CLI.
     workstation: Option<String>,
+    /// Refuses a claim once the service was asked to end.
+    interrupt: Interrupt,
 }
 
 impl<A: Api, C: Cli> CoordinatorWork<A, C> {
@@ -212,7 +229,14 @@ impl<A: Api, C: Cli> CoordinatorWork<A, C> {
             cli,
             ledger,
             workstation: None,
+            interrupt: Interrupt::default(),
         }
+    }
+
+    /// This work, claiming nothing once `interrupt` says to stop.
+    pub fn interrupted_by(mut self, interrupt: Interrupt) -> Self {
+        self.interrupt = interrupt;
+        self
     }
 
     /// This work, connecting each launch's session from `workstation`:
@@ -225,14 +249,7 @@ impl<A: Api, C: Cli> CoordinatorWork<A, C> {
     /// Runs `args` in `launch`'s session and parses its JSON, failing with
     /// the CLI's own error when it did not succeed.
     fn call(&self, launch: &Launch, args: &[String], input: &[u8]) -> Result<Value> {
-        let output = self.cli.run(&session(launch), args, input)?;
-        ensure!(
-            output.succeeded(),
-            "{} failed: {}",
-            args[0],
-            output.failure()
-        );
-        serde_json::from_slice(&output.stdout).context("the CLI printed no JSON")
+        reply(&args[0], &self.cli.run(&session(launch), args, input)?)
     }
 
     /// Appends `event` about `launch`'s attempt to the ledger, and names it
@@ -295,13 +312,16 @@ impl<A: Api, C: Cli> Work for CoordinatorWork<A, C> {
     }
 
     /// Connects `launch`'s session, then claims the suggested task at the
-    /// suggested revision.
+    /// suggested revision. A stop asked for while it connected, which may
+    /// take a while, ends it before the claim.
     fn claim(&mut self, launch: &Launch) -> Result<Lease> {
         let mut connect = vec!["connect".to_owned(), format!("--harness={HARNESS}")];
         let workstation = self.workstation.as_ref();
         connect.extend(workstation.map(|name| format!("--workstation={name}")));
         self.call(launch, &connect, b"")?;
-        let lease = Lease::parse(&self.call(launch, &claim_args(launch), b"")?)?;
+        let (session, args) = (session(launch), claim_args(launch));
+        let output = (self.cli).run_unless(&self.interrupt, &session, &args, b"")?;
+        let lease = Lease::parse(&reply(&args[0], &output)?)?;
         self.record("claim", launch, &lease, json!({}))?;
         Ok(lease)
     }
@@ -379,6 +399,13 @@ impl<A: Api, C: Cli> CoordinatorWork<A, C> {
         }
         Close::of(first)
     }
+}
+
+/// The JSON `output` of the CLI command called `name`, or the CLI's own
+/// error when it did not succeed.
+fn reply(name: &str, output: &CliOutput) -> Result<Value> {
+    ensure!(output.succeeded(), "{name} failed: {}", output.failure());
+    serde_json::from_slice(&output.stdout).context("the CLI printed no JSON")
 }
 
 /// The CLI's exit code for a local failure, such as a session with no

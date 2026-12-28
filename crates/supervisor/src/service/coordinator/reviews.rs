@@ -32,8 +32,8 @@
 //!
 //! The host keeps the first 64 MiB of a launch's output. A review that
 //! wrote more has lost its verdict, which is at the end, and is released.
+use super::Cli;
 use super::launch_calls::submit::CANDIDATE_REFS;
-use super::{Cli, CliOutput};
 use crate::config::Config;
 use crate::host_runtime::{HostRuntime, Observation};
 use crate::run_loop::review::{self, Review, ReviewClaim, ReviewDriver, Strikes};
@@ -133,14 +133,8 @@ impl<H: HostRuntime, C: Cli> HostReviewer<H, C> {
     /// Runs the CLI in `session` and parses its JSON, failing with the
     /// CLI's own error when it did not succeed.
     fn call(&self, session: Uuid, args: &[String], input: &[u8]) -> Result<Value> {
-        let output: CliOutput = self.cli.run(&session.to_string(), args, input)?;
-        ensure!(
-            output.succeeded(),
-            "{} failed: {}",
-            args[..2.min(args.len())].join(" "),
-            output.failure()
-        );
-        serde_json::from_slice(&output.stdout).context("the CLI printed no JSON")
+        let output = self.cli.run(&session.to_string(), args, input)?;
+        super::reply(&args[..2.min(args.len())].join(" "), &output)
     }
 
     /// Connects `session` and claims `review` with its pinned revisions,
@@ -153,8 +147,10 @@ impl<H: HostRuntime, C: Cli> HostReviewer<H, C> {
             workstation,
         ];
         self.call(session, &connect, b"")?;
-        self.parts.interrupt.check()?;
-        self.call(session, &claim_args(review, checkout), b"")
+        let (session, args) = (session.to_string(), claim_args(review, checkout));
+        let interrupt = &self.parts.interrupt;
+        let output = self.cli.run_unless(interrupt, &session, &args, b"")?;
+        super::reply("reviews claim", &output)
     }
 
     /// Releases `attempt` of `activity` in `session` with the handoff

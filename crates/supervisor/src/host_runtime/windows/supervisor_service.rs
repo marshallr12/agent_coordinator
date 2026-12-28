@@ -262,10 +262,11 @@ impl Coordinated<'_> {
         let ledger = Ledger::at(&coordinator.ledger);
         let link = PipeLink::new(&settings.runner_pipe, &settings.runner_sid);
         let interrupt = Interrupt::by(self.host.shared_signal());
-        let remote = RemoteHost::new(planner, link).interrupted_by(interrupt);
+        let remote = RemoteHost::new(planner, link).interrupted_by(interrupt.clone());
         let recorded = Recorded::new(remote, ledger.clone());
         let (project, cli) = (&coordinator.project_id, self.access.cli(coordinator));
-        let mut work = CoordinatorWork::new(project, self.api.clone(), cli, ledger);
+        let mut work =
+            CoordinatorWork::new(project, self.api.clone(), cli, ledger).interrupted_by(interrupt);
         let live = Arc::new(Live::default());
         let mut judge = judge(&self.access, coordinator, self.api.clone(), live.clone())?;
         if let Some((reader, workstation)) = candidates {

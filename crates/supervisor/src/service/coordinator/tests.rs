@@ -1,6 +1,8 @@
 use super::*;
 use crate::config::Config;
 use crate::run_loop::Suggestion;
+use crate::service::interrupt::STOPPING;
+use crate::service::lifecycle::{Request, Signal};
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::sync::Mutex;
@@ -538,6 +540,29 @@ fn a_reviewer_credential_gets_its_own_cli_state_and_gate_and_is_never_shown() {
     for shown in [format!("{access:?}"), format!("{reviewer:?}")] {
         assert!(!shown.contains("-token"), "{shown}");
     }
+}
+
+#[test]
+fn a_stop_while_a_run_waits_for_its_turn_keeps_the_cli_from_starting() {
+    let dir = tempfile::tempdir().unwrap();
+    let settings = CoordinatorSettings {
+        cli: dir.path().join("no-such-cli"),
+        ..with_implementer(&dir)
+    };
+    let cli = Access::open(&settings).unwrap().cli(&settings);
+    let signal = Arc::new(Signal::default());
+    let interrupt = Interrupt::by(signal.clone());
+    let turn = cli.hold_gate();
+    let refused = std::thread::scope(|scope| {
+        let run = scope.spawn(|| cli.run_unless(&interrupt, "s1", &["claim".to_owned()], b""));
+        // Time for the run to reach its wait; the test holds without it too.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        signal.request(Request::Stop);
+        drop(turn);
+        run.join().unwrap().unwrap_err()
+    });
+    // A run that started would have failed on the missing program instead.
+    assert_eq!(refused.to_string(), STOPPING);
 }
 
 #[test]

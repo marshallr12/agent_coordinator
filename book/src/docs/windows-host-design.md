@@ -5443,7 +5443,8 @@ Each of these steps now asks whether the service is to end:
 
 | Step | How often it asks | What a stop does |
 | --- | --- | --- |
-| Preparing or starting a launch, claiming a review | Before each | It is refused |
+| Preparing or starting a launch | Before each | It is refused |
+| Claiming a task or a review | Right before the claim, once its session is connected | It is refused |
 | The supervisor's check of the pinned tools | Before each file and each 64 KiB of one | The check ends as a refusal; it can never admit a tree |
 | Git for the mirror and for a review's clean clone | Every 50 ms | Git is killed. What a killed fetch had written stays in the mirror as a file no ref names |
 | The wait for the runner's clone | Every 250 ms | The launch is cleaned up |
@@ -5455,8 +5456,9 @@ runner allows them 5 seconds to be gone.
 **The bound: a preparation has ended, clean-up included, 30 seconds after the
 stop.** An update waits 150 seconds for the service and preshutdown allows
 120. All steps but the removal of the launch's directories end within a second
-or two; the 30 seconds are for that removal. Nothing is claimed or started
-after the stop.
+or two; the 30 seconds are for that removal. No claim is sent and nothing is
+started after the stop. A claim the CLI is already sending when the stop comes
+may still be granted; its launch is then refused and the claim released.
 
 The reports to the Service Control Manager come from a thread of their own
 (`service::stop_reports`), since the loop's thread may be inside one of those
@@ -5464,9 +5466,9 @@ steps: `STOP_PENDING` at once and then every `status_interval_seconds`, each
 with a higher checkpoint. They say that the service has seen the request, not
 how far it has come. No report extends the time Windows gives at preshutdown.
 
-Tests stop the loop during a clone that never ends and during the check of a
-3 GiB tool, and find nothing claimed. This has not yet been timed on an
-installed host.
+Tests stop the loop during a clone that never ends, during the check of a
+3 GiB tool and while a claim's session connects, and find nothing claimed.
+This has not yet been timed on an installed host.
 
 #### Owner runbook for phase 4c
 

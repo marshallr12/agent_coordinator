@@ -1,4 +1,5 @@
 //! A review driven through a fake coordinator, CLI and host.
+use super::super::CliOutput;
 use super::*;
 use crate::host_runtime::{LaunchIdentity, Recovery, Removed, StartIntent};
 use crate::run_loop::RunConfig;

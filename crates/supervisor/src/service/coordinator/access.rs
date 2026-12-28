@@ -15,7 +15,7 @@
 //! own state directory, through `--state-dir`. The CLI does not lock a
 //! session's saved state across processes, so every CLI of one role runs
 //! one at a time ([`ProcessCli::run`]).
-use super::{Api, Cli, CliOutput, CoordinatorSettings};
+use super::{Api, Cli, CliOutput, CoordinatorSettings, Interrupt};
 use anyhow::{Context, Result, anyhow};
 use coordinator_client::CoordinatorClient;
 use serde_json::Value;
@@ -288,6 +288,12 @@ impl ProcessCli {
     pub(super) fn shares_gate_with(&self, other: &ProcessCli) -> bool {
         Arc::ptr_eq(&self.gate, &other.gate)
     }
+
+    /// Keeps every run of this CLI waiting until the guard is dropped.
+    #[cfg(test)]
+    pub(super) fn hold_gate(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.gate.lock().unwrap()
+    }
 }
 
 impl Cli for ProcessCli {
@@ -296,7 +302,20 @@ impl Cli for ProcessCli {
     /// gate to end, so the loop and a launch's own call never change one
     /// session's saved state at once.
     fn run(&self, session: &str, args: &[String], input: &[u8]) -> Result<CliOutput> {
+        self.run_unless(&Interrupt::default(), session, args, input)
+    }
+
+    /// Asks `interrupt` once the other runs have ended: a stop may come
+    /// during that wait.
+    fn run_unless(
+        &self,
+        interrupt: &Interrupt,
+        session: &str,
+        args: &[String],
+        input: &[u8],
+    ) -> Result<CliOutput> {
         let _one_at_a_time = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
+        interrupt.check()?;
         let shown = self.program.display();
         let mut child =
             (self.command(session, args).spawn()).with_context(|| format!("start {shown}"))?;
