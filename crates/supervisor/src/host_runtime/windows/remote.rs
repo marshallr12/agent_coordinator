@@ -21,6 +21,9 @@
 //!   forgets a launch's command once it asked for the start.
 //! - Nothing is removed for a launch the runner says may still run.
 //!
+//! Once the service is asked to end, no launch is prepared or started any
+//! more, and the wait for a clone is given up ([`Interrupt`]).
+//!
 //! A failure that repeats is logged once and then about once a minute with
 //! a count ([`Quiet`]), not at every look.
 use super::Planner;
@@ -36,6 +39,7 @@ use crate::host_runtime::{
 };
 use crate::run_loop::Launch;
 use crate::run_loop::record::LaunchRecord;
+use crate::service::interrupt::Interrupt;
 use crate::service::quiet::Quiet;
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
@@ -129,6 +133,8 @@ pub struct RemoteHost<P: Planner, L: Link> {
     /// The commit each launch's clone was made at; forgotten with the
     /// launch's cleanup.
     bases: BTreeMap<Uuid, String>,
+    /// Gives up a preparation when the service is to end.
+    interrupt: Interrupt,
 }
 
 impl<P: Planner, L: Link> RemoteHost<P, L> {
@@ -144,7 +150,15 @@ impl<P: Planner, L: Link> RemoteHost<P, L> {
             cpu_ms: BTreeMap::new(),
             outputs: RefCell::default(),
             bases: BTreeMap::new(),
+            interrupt: Interrupt::default(),
         }
+    }
+
+    /// This runtime, preparing and starting nothing once `interrupt` says to
+    /// stop.
+    pub fn interrupted_by(mut self, interrupt: Interrupt) -> Self {
+        self.interrupt = interrupt;
+        self
     }
 
     /// Has the runner make `launch`'s clone, when its planner names a
@@ -175,6 +189,7 @@ impl<P: Planner, L: Link> RemoteHost<P, L> {
         self.call(request)?;
         let asked = Instant::now();
         loop {
+            self.interrupt.check()?;
             let answer = self.call(Self::about("cloned", launch))?;
             if answer["done"] == true {
                 let base = answer["base"]
@@ -373,6 +388,7 @@ impl<P: Planner, L: Link> HostRuntime for RemoteHost<P, L> {
     /// this supervisor's launch-calls pipe; while no coordinator loop
     /// serves that pipe, each call is answered `coordinator_unavailable`.
     fn prepare(&mut self, launch: &Launch) -> Result<StartIntent> {
+        self.interrupt.check()?;
         self.planner.admit(launch)?;
         let (spec, command) = self.planner.plan(launch)?;
         let digests = self.credential_digests(launch)?;
@@ -437,10 +453,12 @@ impl<P: Planner, L: Link> HostRuntime for RemoteHost<P, L> {
 
     /// Asks the runner to start the planned command, once. The command is
     /// forgotten before the request goes out, so a failed exchange cannot
-    /// be followed by a second start.
+    /// be followed by a second start. Nothing is started once the service
+    /// is asked to end.
     fn start(&mut self, launch: &Launch) -> Result<LaunchIdentity> {
         let command = self.planned.remove(&launch.session_id);
         let command = command.context("the launch was not prepared, or its start was asked for")?;
+        self.interrupt.check()?;
         let mut request = Self::about("start", launch);
         request["argv"] = json!(command.argv);
         request["directory"] = json!(command.directory);
@@ -584,6 +602,8 @@ fn exit_in(answer: &Value) -> Observation {
 
 #[cfg(test)]
 mod crash_tests;
+#[cfg(test)]
+mod stop_tests;
 
 #[cfg(test)]
 mod tests {
@@ -659,7 +679,7 @@ mod tests {
     }
 
     /// Plans the same fixed boundary and command for every launch.
-    struct Fixed;
+    pub(super) struct Fixed;
 
     impl Planner for Fixed {
         fn plan(&self, launch: &Launch) -> Result<(LaunchSpec, Command)> {
@@ -687,7 +707,7 @@ mod tests {
         }
     }
 
-    fn launch() -> Launch {
+    pub(super) fn launch() -> Launch {
         let suggestion = Suggestion {
             task: "t".into(),
             revision: 1,

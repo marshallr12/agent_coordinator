@@ -4,6 +4,7 @@ use crate::host_runtime::{LaunchIdentity, Recovery, Removed, StartIntent};
 use crate::run_loop::RunConfig;
 use crate::run_loop::record::LaunchRecord;
 use crate::run_loop::review::ReviewOutcome;
+use crate::service::lifecycle::{Request, Signal};
 use std::sync::Mutex;
 
 /// The candidate ref of the offered submission.
@@ -171,6 +172,8 @@ struct Case {
     looks: u32,
     output: String,
     go_on: bool,
+    /// What the host's stop is recorded in.
+    signal: Arc<Signal>,
 }
 
 impl Default for Case {
@@ -183,6 +186,7 @@ impl Default for Case {
             looks: 2,
             output,
             go_on: true,
+            signal: Arc::default(),
         }
     }
 }
@@ -206,6 +210,7 @@ fn reviewer(case: Case) -> (HostReviewer<Scripted, Recording>, Seen, tempfile::T
         workstation: "ws".into(),
         name,
         tick: Box::new(move || go_on),
+        interrupt: Interrupt::by(case.signal),
         config: Config::default(),
     };
     let host = Scripted {
@@ -340,6 +345,18 @@ fn a_launch_without_a_verdict_releases_the_review() {
     let release = "cli reviews release --activity=a1 --attempt=at1 --generation=2 --input=- | ";
     assert!(last.starts_with(release), "{last}");
     assert!(lines.contains(&"host cleanup".to_owned()), "{lines:?}");
+}
+
+#[test]
+fn a_host_asked_to_stop_while_it_clones_claims_no_review() {
+    let case = Case::default();
+    case.signal.request(Request::Stop);
+    let (mut reviewer, seen, _work) = reviewer(case);
+    let outcome = review::review(&mut reviewer, &RunConfig::default());
+    assert!(matches!(outcome, ReviewOutcome::Failed(_)), "{outcome:?}");
+    let lines = lines(&seen);
+    let claimed = lines.iter().any(|line| line.starts_with("cli reviews"));
+    assert!(!claimed, "{lines:?}");
 }
 
 #[test]

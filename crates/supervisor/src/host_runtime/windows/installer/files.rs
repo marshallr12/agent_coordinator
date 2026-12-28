@@ -67,14 +67,31 @@ pub fn read_text(path: &str) -> Result<Option<String>> {
     Ok(Some(text))
 }
 
+/// How much of a file is hashed between two calls of a step.
+const PIECE: usize = 64 * 1024;
+
 /// The SHA-256, in hex, of the file at `path`, when there is one.
 pub fn sha256(path: &str) -> Result<Option<String>> {
+    sha256_stepping(path, &|| Ok(()))
+}
+
+/// As [`sha256`], calling `step` before each piece is read; its error ends
+/// the reading.
+pub fn sha256_stepping(path: &str, step: &dyn Fn() -> Result<()>) -> Result<Option<String>> {
     let Some(mut file) = plain(path, u64::MAX)? else {
         return Ok(None);
     };
-    let mut hasher = Sha256::new();
-    std::io::copy(&mut file, &mut hasher).with_context(|| format!("read {path}"))?;
-    Ok(Some(hex::encode(hasher.finalize())))
+    let (mut hasher, mut piece) = (Sha256::new(), vec![0; PIECE]);
+    loop {
+        step()?;
+        let read = file
+            .read(&mut piece)
+            .with_context(|| format!("read {path}"))?;
+        if read == 0 {
+            return Ok(Some(hex::encode(hasher.finalize())));
+        }
+        hasher.update(&piece[..read]);
+    }
 }
 
 /// The path a file is written at before it is renamed to `path`.
@@ -501,6 +518,24 @@ mod tests {
         assert!(began.elapsed() < HOLD_PATIENCE, "{:?}", began.elapsed());
         assert!(reader.wait().unwrap().success());
         assert!(!Path::new(&staged(path)).exists());
+    }
+
+    #[test]
+    fn a_step_that_fails_ends_the_hashing_in_the_middle_of_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = inside(&dir, "tool.exe");
+        let bytes = vec![7; PIECE * 10];
+        std::fs::write(&path, &bytes).unwrap();
+        let steps = std::cell::Cell::new(0);
+        let step = || {
+            steps.set(steps.get() + 1);
+            ensure!(steps.get() < 4, "enough");
+            Ok(())
+        };
+        let ended = sha256_stepping(&path, &step).unwrap_err();
+        assert_eq!((ended.to_string().as_str(), steps.get()), ("enough", 4));
+        let whole = sha256(&path).unwrap().unwrap();
+        assert_eq!(whole, hex::encode(Sha256::digest(&bytes)));
     }
 
     #[test]

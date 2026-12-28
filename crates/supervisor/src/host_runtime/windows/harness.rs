@@ -50,6 +50,7 @@ use crate::provider_bridge::check_socket_path;
 use crate::role_settings;
 use crate::run_loop::Launch;
 use crate::service::coordinator::mirror::Mirror;
+use crate::service::interrupt::Interrupt;
 use crate::windows_installer::toolchain::Toolchain;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde_json::json;
@@ -102,6 +103,8 @@ pub struct Harnessed {
     /// The mirror a clone's commit is taken into. A planner that makes
     /// clones needs it.
     mirror: Option<Mirror>,
+    /// Gives up a running check of the pins when the service is to end.
+    interrupt: Interrupt,
 }
 
 /// The published candidate each reviewer launch judges, by the launch's
@@ -162,7 +165,17 @@ impl Harnessed {
             reviewed: Reviewed::default(),
             pinned: None,
             mirror: None,
+            interrupt: Interrupt::default(),
         }
+    }
+
+    /// This planner, whose check of the pins and whose mirror's Git are
+    /// given up once `interrupt` says to stop. The mirror must be set first.
+    pub fn interrupted_by(mut self, interrupt: Interrupt) -> Self {
+        let mirror = self.mirror.take();
+        self.mirror = mirror.map(|mirror| mirror.interrupted_by(interrupt.clone()));
+        self.interrupt = interrupt;
+        self
     }
 
     /// This planner, admitting a launch only while the tool directory is
@@ -555,7 +568,10 @@ impl super::Planner for Harnessed {
     /// is the pinned one where there are pins.
     fn admit(&self, launch: &Launch) -> Result<()> {
         let harness = launch.vendor.harness;
-        let pinned = self.pinned.as_ref().map_or(Ok(()), Pinned::check);
+        let interrupt = self.interrupt.clone();
+        let pinned = self.pinned.as_ref().map_or(Ok(()), |pinned| {
+            pinned.check_stepping(move || interrupt.check())
+        });
         let program = self.program()?;
         pinned
             .and_then(|()| admitted(&self.tools, self.role, harness, &program))

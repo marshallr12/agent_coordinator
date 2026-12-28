@@ -5,7 +5,10 @@
 //! the live loop ([`crate::run_loop::run`]) over a
 //! [`LoopDriver`](crate::service::supervisor::LoopDriver) until a stop or
 //! preshutdown request ends it. The loop's own drain and recovery do the
-//! rest; while it drains, the service keeps reporting a rising checkpoint.
+//! rest. From the request until the loop has returned, the service reports
+//! a rising checkpoint from a thread of its own ([`stop_reports`]), since
+//! the loop may be in the middle of a launch's preparation. That is given up
+//! soon after ([`Interrupt`]).
 //!
 //! It holds no launch. With the acceptance stand-in or a coordinator
 //! project enabled (never both), launches are requests to the role runner
@@ -49,8 +52,10 @@ use crate::service::coordinator::launch_calls::{Answerer, Judge, Live, Role, Rol
 use crate::service::coordinator::{
     Access, CoordinatorSettings, CoordinatorWork, Reader, ServiceApi,
 };
+use crate::service::interrupt::Interrupt;
 use crate::service::lifecycle::Report;
 use crate::service::stand_in::{Ledger, Recorded, StandIn, StandInSettings};
+use crate::service::stop_reports;
 use crate::service::supervisor::{
     LoopDriver, NO_HARNESS, NoHarness, Pace, SupervisorSettings, Work,
 };
@@ -59,7 +64,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 
 /// How long Windows may wait for the service to report that it started.
@@ -85,22 +90,35 @@ fn serve(config: &Config, host: &Host) -> Result<bool> {
     let config = loop_config(config, &settings);
     host.report(&Report::Running)?;
     eprintln!("agentc-supervisor windows-service: supervisor running");
-    let pace = ServicePace::new(host, &settings);
-    if settings.probe.enabled {
-        probe(&settings)?;
-        without_harness(&config, host, pace)?;
-    } else if settings.tool_probe.enabled {
-        tool_round::serve(&settings, &config.windows_publication.remote)?;
-        without_harness(&config, host, pace)?;
-    } else if settings.stand_in.enabled {
-        with_stand_in(&config, &settings, host, pace)?;
-    } else if settings.coordinator.enabled {
-        with_coordinator(&config, &settings, host, pace)?;
-    } else {
-        without_harness(&config, host, pace)?;
-    }
+    let interval = Duration::from_secs(settings.status_interval_seconds);
+    let report = |report: &Report| {
+        if let Err(error) = host.report(report) {
+            eprintln!("agentc-supervisor windows-service: report progress: {error:#}");
+        }
+    };
+    let work = || supervise(&config, &settings, host);
+    stop_reports::during(host.signal(), interval, report, work)?;
     eprintln!("agentc-supervisor windows-service: supervisor stopped");
     Ok(true)
+}
+
+/// Runs the loop, with what the settings enable, until the service is asked
+/// to end.
+fn supervise(config: &Config, settings: &SupervisorSettings, host: &Host) -> Result<()> {
+    let pace = ServicePace(settings.state_dir.clone());
+    if settings.probe.enabled {
+        probe(settings)?;
+        without_harness(config, host, pace)
+    } else if settings.tool_probe.enabled {
+        tool_round::serve(settings, &config.windows_publication.remote)?;
+        without_harness(config, host, pace)
+    } else if settings.stand_in.enabled {
+        with_stand_in(config, settings, host, pace)
+    } else if settings.coordinator.enabled {
+        with_coordinator(config, settings, host, pace)
+    } else {
+        without_harness(config, host, pace)
+    }
 }
 
 /// Runs the probe round once, serving the launch-calls pipe meanwhile with
@@ -142,12 +160,13 @@ fn with_stand_in(
     config: &Config,
     settings: &SupervisorSettings,
     host: &Host,
-    pace: ServicePace<'_>,
+    pace: ServicePace,
 ) -> Result<()> {
     let stand_in = &settings.stand_in;
     let ledger = Ledger::at(&stand_in.ledger);
     let link = PipeLink::new(&settings.runner_pipe, &settings.runner_sid);
-    let remote = RemoteHost::new(Fixture::stand_in(stand_in).bounded(&settings.caps), link);
+    let remote = RemoteHost::new(Fixture::stand_in(stand_in).bounded(&settings.caps), link)
+        .interrupted_by(Interrupt::by(host.shared_signal()));
     let recorded = Recorded::new(remote, ledger.clone());
     let work = StandIn::new(&stand_in.queue_dir, ledger.clone());
     let driver = LoopDriver::new(recorded, work, pace, host.shared_signal()).with_limits(settings);
@@ -162,7 +181,7 @@ fn with_coordinator(
     config: &Config,
     settings: &SupervisorSettings,
     host: &Host,
-    pace: ServicePace<'_>,
+    pace: ServicePace,
 ) -> Result<()> {
     crate::verification::refuse_on_windows(config, &settings.coordinator.project_id)?;
     let access = Access::open(&settings.coordinator)?;
@@ -182,7 +201,9 @@ fn with_coordinator(
     }
     let remote = &config.windows_publication.remote;
     let branch = harness_launches::target_branch(&*run.api, &settings.coordinator, remote)?;
-    let planner = harness_launches::planner(settings, remote, &branch).holding(held.clone());
+    let planner = harness_launches::planner(settings, remote, &branch)
+        .holding(held.clone())
+        .interrupted_by(Interrupt::by(host.shared_signal()));
     let candidates = harness_launches::candidates(settings, remote);
     let run = run.reviewing(remote, &branch, held)?;
     run.launching(planner, Some(candidates), pace)
@@ -235,12 +256,14 @@ impl Coordinated<'_> {
         self,
         planner: P,
         candidates: Option<Submissions>,
-        pace: ServicePace<'_>,
+        pace: ServicePace,
     ) -> Result<()> {
         let (settings, coordinator) = (self.settings, &self.settings.coordinator);
         let ledger = Ledger::at(&coordinator.ledger);
         let link = PipeLink::new(&settings.runner_pipe, &settings.runner_sid);
-        let recorded = Recorded::new(RemoteHost::new(planner, link), ledger.clone());
+        let interrupt = Interrupt::by(self.host.shared_signal());
+        let remote = RemoteHost::new(planner, link).interrupted_by(interrupt);
+        let recorded = Recorded::new(remote, ledger.clone());
         let (project, cli) = (&coordinator.project_id, self.access.cli(coordinator));
         let mut work = CoordinatorWork::new(project, self.api.clone(), cli, ledger);
         let live = Arc::new(Live::default());
@@ -369,7 +392,7 @@ impl Drop for Serving {
 
 /// Runs the loop with no work: every poll is refused and the heartbeat
 /// says why.
-fn without_harness(config: &Config, host: &Host, pace: ServicePace<'_>) -> Result<()> {
+fn without_harness(config: &Config, host: &Host, pace: ServicePace) -> Result<()> {
     let refusing = Refusing::new(NO_HARNESS);
     let mut driver = LoopDriver::new(refusing, NoHarness, pace, host.shared_signal());
     crate::run_loop::run(&mut driver, config, false)
@@ -493,58 +516,20 @@ pub(super) fn environment() -> BTreeMap<String, String> {
     ])
 }
 
-/// The service's clock, waits and disk. While the service is stopping,
-/// each wait first reports a rising checkpoint if a report is due.
-struct ServicePace<'a> {
-    host: &'a Host,
-    state: PathBuf,
-    interval: Duration,
-    checkpoint: u32,
-    reported: Option<Instant>,
-}
+/// The service's clock, waits and disk: the volume of its state directory.
+struct ServicePace(PathBuf);
 
-impl<'a> ServicePace<'a> {
-    fn new(host: &'a Host, settings: &SupervisorSettings) -> Self {
-        Self {
-            host,
-            state: settings.state_dir.clone(),
-            interval: Duration::from_secs(settings.status_interval_seconds),
-            checkpoint: 0,
-            reported: None,
-        }
-    }
-
-    /// Tells Windows the service is still stopping, at most once per
-    /// interval, allowing twice the interval until the next report.
-    fn report_stopping(&mut self) {
-        if (self.reported).is_some_and(|at| at.elapsed() < self.interval) {
-            return;
-        }
-        (self.reported, self.checkpoint) = (Some(Instant::now()), self.checkpoint + 1);
-        let report = Report::Stopping {
-            checkpoint: self.checkpoint,
-            wait_hint: self.interval * 2,
-        };
-        if let Err(error) = self.host.report(&report) {
-            eprintln!("agentc-supervisor windows-service: report progress: {error:#}");
-        }
-    }
-}
-
-impl Pace for ServicePace<'_> {
+impl Pace for ServicePace {
     fn now_ms(&self) -> i64 {
         i64::try_from(crate::shadow::now_ms()).unwrap_or(i64::MAX)
     }
 
-    fn pause(&mut self, duration: Duration, stopping: bool) {
-        if stopping {
-            self.report_stopping();
-        }
+    fn pause(&mut self, duration: Duration) {
         std::thread::sleep(duration);
     }
 
     fn free_bytes(&self) -> Result<u64> {
-        free_bytes(&self.state)
+        free_bytes(&self.0)
     }
 }
 

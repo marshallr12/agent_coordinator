@@ -7,7 +7,7 @@
 //! it settles what the earlier run left through the host runtime's
 //! `recover`. A service only has to make `stopping` follow the stop or
 //! preshutdown its control handler recorded ([`Signal`]) and keep reporting
-//! while the loop drains ([`Pace::pause`]).
+//! until the loop has returned ([`super::stop_reports`]).
 //!
 //! Where the work comes from is a [`Work`]. On Windows there are three:
 //! [`NoHarness`], which claims nothing because no provider harness is
@@ -379,9 +379,8 @@ impl Work for StandIn {
 pub trait Pace {
     /// Milliseconds since the epoch.
     fn now_ms(&self) -> i64;
-    /// Waits `duration`. `stopping` says whether the service is ending, so
-    /// a service can report its progress while the loop drains.
-    fn pause(&mut self, duration: Duration, stopping: bool);
+    /// Waits `duration`.
+    fn pause(&mut self, duration: Duration);
     /// Free bytes on the filesystem holding the state directory.
     fn free_bytes(&self) -> Result<u64>;
     /// Minutes since midnight in the host's local time, for quiet hours.
@@ -633,12 +632,11 @@ impl<H: HostRuntime, W: Work, P: Pace> Driver for LoopDriver<H, W, P> {
     }
 
     fn pause(&mut self, duration: Duration) {
-        let stopping = self.stopping();
-        self.pace.pause(duration, stopping);
+        self.pace.pause(duration);
     }
 
     fn stopping(&self) -> bool {
-        self.signal.stop_requested() || self.signal.preshutdown_requested()
+        self.signal.ending()
     }
 
     /// Refused in quiet hours and while the concurrency cap is reached;
@@ -795,10 +793,10 @@ mod tests {
             self.now.get()
         }
 
-        fn pause(&mut self, duration: Duration, stopping: bool) {
+        fn pause(&mut self, duration: Duration) {
             self.now.set(self.now.get() + duration.as_millis() as i64);
             self.waits += 1;
-            if stopping {
+            if self.signal.ending() {
                 self.stopping_waits.set(self.stopping_waits.get() + 1);
             }
             if self.stop_after == Some(self.waits) {
@@ -1119,7 +1117,7 @@ mod tests {
     }
 
     #[test]
-    fn a_stop_ends_admission_drains_the_running_launch_and_reports_meanwhile() {
+    fn a_stop_ends_admission_and_drains_the_running_launch() {
         let (dir, config) = fixture(&["item-a", "item-b"]);
         let mut driver = driver(dir.path(), Behaviour::Runs, Some(3));
         let stopping_waits = driver.pace.stopping_waits.clone();

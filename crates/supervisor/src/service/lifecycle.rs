@@ -85,6 +85,11 @@ impl Signal {
     pub fn preshutdown_requested(&self) -> bool {
         self.0.load(Ordering::SeqCst) & PRESHUTDOWN != 0
     }
+
+    /// Whether the service was asked to end, in either way.
+    pub fn ending(&self) -> bool {
+        self.stop_requested() || self.preshutdown_requested()
+    }
 }
 
 /// How long each stage may take.

@@ -17,6 +17,7 @@
 //! refusal while the launch still waits for its answer.
 use super::launch_calls::submit::CANDIDATE_REFS;
 use super::launch_calls::{Candidates, Published};
+use crate::service::interrupt::Interrupt;
 use anyhow::{Context, Result, bail, ensure};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -53,6 +54,8 @@ pub struct RemoteCandidates {
     path: Vec<PathBuf>,
     /// Whether the store may belong to another account.
     any_owner: bool,
+    /// Ends a running Git when the service is to end.
+    interrupt: Interrupt,
 }
 
 /// What a fetch from a directory runs at the other end: Git itself, since
@@ -75,7 +78,15 @@ impl RemoteCandidates {
             git: PathBuf::from("git"),
             path: Vec::new(),
             any_owner: false,
+            interrupt: Interrupt::default(),
         }
+    }
+
+    /// This reader, whose Git is killed once `interrupt` says to stop. What
+    /// a killed fetch had written stays in the store as a file no ref names.
+    pub fn interrupted_by(mut self, interrupt: Interrupt) -> Self {
+        self.interrupt = interrupt;
+        self
     }
 
     /// This reader, running the Git program `git` with its directory first
@@ -132,7 +143,7 @@ impl RemoteCandidates {
 
     /// Runs Git in the store and returns its trimmed output.
     pub(super) fn git(&self, arguments: &[&str]) -> Result<String> {
-        let output = self.command().args(arguments).output();
+        let output = self.interrupt.output(self.command().args(arguments));
         let output = output.context("run git")?;
         if !output.status.success() {
             bail!(

@@ -38,13 +38,31 @@ use std::path::{Path, PathBuf};
 #[derive(Debug)]
 pub struct WindowsHost {
     binary: PathBuf,
+    step: Step,
+}
+
+/// What a long reading of this machine calls before each object it looks at
+/// and each piece of a file it hashes; an error ends the reading.
+struct Step(Box<dyn Fn() -> Result<()>>);
+
+impl std::fmt::Debug for Step {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Step")
+    }
 }
 
 impl WindowsHost {
     /// This machine, installing the running executable.
     pub fn new() -> Result<Self> {
         let binary = std::env::current_exe().context("find the running executable")?;
-        Ok(Self { binary })
+        let step = Step(Box::new(|| Ok(())));
+        Ok(Self { binary, step })
+    }
+
+    /// This machine, calling `step` all along a long reading.
+    pub fn stepping(mut self, step: impl Fn() -> Result<()> + 'static) -> Self {
+        self.step = Step(Box::new(step));
+        self
     }
 
     /// The binary this process runs, which `install` copies and `update`
@@ -139,6 +157,7 @@ impl Host for WindowsHost {
     }
 
     fn path(&self, path: &str) -> Result<PathState> {
+        (self.step.0)()?;
         access::observe(path)
     }
 
@@ -147,7 +166,7 @@ impl Host for WindowsHost {
     }
 
     fn sha256(&self, path: &str) -> Result<Option<String>> {
-        files::sha256(path)
+        files::sha256_stepping(path, &self.step.0)
     }
 
     fn service(&self, name: &str) -> Result<Option<ServiceState>> {

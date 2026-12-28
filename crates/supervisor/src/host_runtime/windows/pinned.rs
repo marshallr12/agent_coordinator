@@ -18,10 +18,18 @@ impl Pinned {
     /// Refuses unless the tree is the recorded one and only the system and
     /// the administrators can change it.
     pub fn check(&self) -> Result<()> {
+        self.check_stepping(|| Ok(()))
+    }
+
+    /// As [`Pinned::check`], calling `step` before each object is looked at
+    /// and each piece of a file is hashed. An error of `step` ends the
+    /// check, which then refuses; nothing it says can admit a tree.
+    pub fn check_stepping(&self, step: impl Fn() -> Result<()> + 'static) -> Result<()> {
         let tools = self.tools.to_str().context("the tools' path is not text")?;
         let pins = self.pins.to_str().context("the pins' path is not text")?;
         let trusted = Trusted::administrators();
-        check_recorded(&WindowsHost::new()?, tools, pins, &trusted)
+        let host = WindowsHost::new()?.stepping(step);
+        check_recorded(&host, tools, pins, &trusted)
     }
 }
 

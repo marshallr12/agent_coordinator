@@ -11,6 +11,11 @@
 //! The repository and the commit identity come from the runner's own
 //! configuration ([`CloneSettings`]); a request names only the launch and
 //! one commit of the host's mirror.
+//!
+//! Each clone and the Git it runs are in a job of their own, so a clone that
+//! is given up leaves no Git behind that still writes the launch's
+//! directories.
+use super::job::Job;
 use super::launch_clone::{At, Origin, is_commit_id};
 use super::pinned::Pinned;
 use crate::service::coordinator::candidates::path_with;
@@ -19,9 +24,12 @@ use std::collections::BTreeMap;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::time::Duration;
 
 /// The process creation flag that gives a console program no window.
 const NO_WINDOW: u32 = 0x0800_0000;
+/// How long a clone that is given up may take to be gone.
+const GONE: Duration = Duration::from_secs(5);
 
 /// What a runner clones and with which Git.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,11 +46,31 @@ pub struct CloneSettings {
     pub tools: Option<Pinned>,
 }
 
+/// A clone being made: its process, and the job that also holds its Git.
+struct Making {
+    child: Child,
+    job: Job,
+}
+
+impl Making {
+    /// Starts `command` in a job of its own. The process checks the tools
+    /// before it starts anything, so nothing it starts is outside the job.
+    fn start(mut command: Command) -> Result<Self> {
+        let job = Job::holding()?;
+        let mut child = command.spawn().context("start the clone")?;
+        if let Err(error) = job.take(&child) {
+            let _ = child.kill();
+            return Err(error);
+        }
+        Ok(Self { child, job })
+    }
+}
+
 /// The clones of one runner: at most one being made for each launch.
 pub struct Clones {
     settings: Option<CloneSettings>,
     program: PathBuf,
-    running: BTreeMap<String, Child>,
+    running: BTreeMap<String, Making>,
 }
 
 impl Clones {
@@ -73,9 +101,8 @@ impl Clones {
             !self.running.contains_key(launch),
             "launch {launch} is being cloned for"
         );
-        let mut command = command(&self.program, settings, at, dest);
-        let child = command.spawn().context("start the clone")?;
-        self.running.insert(launch.to_owned(), child);
+        let making = Making::start(command(&self.program, settings, at, dest))?;
+        self.running.insert(launch.to_owned(), making);
         Ok(())
     }
 
@@ -83,16 +110,22 @@ impl Clones {
     /// once, the commit it was made at. A clone that failed is an error
     /// saying why, also once.
     pub fn poll(&mut self, launch: &str) -> Result<Option<String>> {
-        let child = self.running.get_mut(launch);
-        let child = child.with_context(|| format!("no clone was started for launch {launch}"))?;
-        if child.try_wait().context("ask after the clone")?.is_none() {
+        let making = self.running.get_mut(launch);
+        let making = making.with_context(|| format!("no clone was started for launch {launch}"))?;
+        if making
+            .child
+            .try_wait()
+            .context("ask after the clone")?
+            .is_none()
+        {
             return Ok(None);
         }
-        let child = self
+        let making = self
             .running
             .remove(launch)
             .expect("the clone was just found");
-        let output = child
+        let output = making
+            .child
             .wait_with_output()
             .context("read the clone's answer")?;
         let said = |bytes: &[u8]| String::from_utf8_lossy(bytes).trim().to_owned();
@@ -104,11 +137,12 @@ impl Clones {
         Ok(Some(base))
     }
 
-    /// Ends the clone being made for `launch`, if one is.
+    /// Ends the clone being made for `launch`, if one is, with its Git.
     pub fn forget(&mut self, launch: &str) {
-        if let Some(mut child) = self.running.remove(launch) {
-            let _ = child.kill();
-            let _ = child.wait();
+        if let Some(mut making) = self.running.remove(launch) {
+            making.job.terminate(GONE);
+            let _ = making.child.kill();
+            let _ = making.child.wait();
         }
     }
 }
@@ -253,6 +287,31 @@ mod tests {
                 .contains("no clone was started")
         );
         none.forget("l1");
+    }
+
+    /// A program that starts another one, which keeps `held` open for half
+    /// a minute, as a clone's Git keeps its pack.
+    fn holder(dir: &Path, held: &Path) -> PathBuf {
+        let script = dir.join("holder.cmd");
+        let line = format!("@ping -n 30 127.0.0.1 > \"{}\"\r\n", held.display());
+        std::fs::write(&script, line).unwrap();
+        script
+    }
+
+    #[test]
+    fn a_clone_that_is_given_up_leaves_no_program_holding_its_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let tree = dir.path().join("tree");
+        std::fs::create_dir(&tree).unwrap();
+        let held = tree.join("pack");
+        let mut clones = Clones::run_by(Some(settings()), &holder(dir.path(), &held));
+        clones.start("l1", &main(), Path::new("x")).unwrap();
+        while std::fs::metadata(&held).map_or(0, |file| file.len()) == 0 {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(std::fs::remove_file(&held).is_err(), "the control: held");
+        clones.forget("l1");
+        std::fs::remove_dir_all(&tree).unwrap();
     }
 
     #[test]

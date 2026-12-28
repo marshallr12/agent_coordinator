@@ -9,6 +9,7 @@
 //! take is there and stays what it was, whatever the remote does next. The
 //! runner asks for the commit, not for a branch.
 use super::candidates::{RemoteCandidates, plain_candidate};
+use crate::service::interrupt::Interrupt;
 use anyhow::{Context, Result, ensure};
 use std::path::Path;
 use uuid::Uuid;
@@ -51,6 +52,12 @@ impl Mirror {
     /// This mirror, whose Git also looks for programs in `directory`.
     pub fn with_tools(mut self, directory: &Path) -> Self {
         self.store = self.store.with_tools(directory);
+        self
+    }
+
+    /// This mirror, whose Git is killed once `interrupt` says to stop.
+    pub fn interrupted_by(mut self, interrupt: Interrupt) -> Self {
+        self.store = self.store.interrupted_by(interrupt);
         self
     }
 

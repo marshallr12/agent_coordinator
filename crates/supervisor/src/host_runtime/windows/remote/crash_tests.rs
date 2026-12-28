@@ -155,7 +155,7 @@ impl Pace for Steps {
         self.0.get()
     }
 
-    fn pause(&mut self, duration: Duration, _stopping: bool) {
+    fn pause(&mut self, duration: Duration) {
         self.0.set(self.0.get() + duration.as_millis() as i64);
     }
 

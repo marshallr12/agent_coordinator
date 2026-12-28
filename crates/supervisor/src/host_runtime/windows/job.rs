@@ -18,11 +18,12 @@ use super::sys::{Handle, check};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::ffi::c_void;
+use std::os::windows::io::AsRawHandle;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::System::IO::{CreateIoCompletionPort, GetQueuedCompletionStatus};
 use windows_sys::Win32::System::JobObjects::{
-    CreateJobObjectW, IsProcessInJob, JOB_OBJECT_CPU_RATE_CONTROL_ENABLE,
+    AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JOB_OBJECT_CPU_RATE_CONTROL_ENABLE,
     JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
     JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION, JOB_OBJECT_LIMIT_JOB_MEMORY,
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_PROCESS_MEMORY,
@@ -133,6 +134,36 @@ impl Job {
     /// reporting to a completion port of its own.
     pub fn create(limits: Limits) -> Result<Self> {
         limits.validate()?;
+        let job = Self::unnamed()?;
+        job.report_to_port()?;
+        job.bound(limits)?;
+        job.cap_processor(limits.cpu_percent)?;
+        job.restrict_interface()?;
+        Ok(job)
+    }
+
+    /// Creates an unnamed job that only holds the host's own helpers
+    /// together: it ends them all when it is terminated or closed, and
+    /// bounds nothing.
+    pub fn holding() -> Result<Self> {
+        let job = Self::unnamed()?;
+        // SAFETY: the structure is plain data; all-zero is a valid value.
+        let mut information: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+        information.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let class = JobObjectExtendedLimitInformation;
+        job.set(class, &information, "job limits")?;
+        Ok(job)
+    }
+
+    /// Puts `process`, and whatever it starts from then on, into the job.
+    pub fn take(&self, process: &std::process::Child) -> Result<()> {
+        // SAFETY: both handles are live.
+        let taken = unsafe { AssignProcessToJobObject(self.job.raw(), process.as_raw_handle()) };
+        check(taken, "AssignProcessToJobObject")
+    }
+
+    /// An unnamed job without a limit, and a completion port for it.
+    fn unnamed() -> Result<Self> {
         // SAFETY: no attributes and no name: an unnamed job only this
         // process holds a handle to.
         let raw = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
@@ -142,12 +173,7 @@ impl Job {
         let raw =
             unsafe { CreateIoCompletionPort(INVALID_HANDLE_VALUE, std::ptr::null_mut(), 0, 1) };
         let port = Handle::owned(raw, "CreateIoCompletionPort")?;
-        let job = Self { job, port };
-        job.report_to_port()?;
-        job.bound(limits)?;
-        job.cap_processor(limits.cpu_percent)?;
-        job.restrict_interface()?;
-        Ok(job)
+        Ok(Self { job, port })
     }
 
     /// Has Windows post the job's messages to its port. Done while the job

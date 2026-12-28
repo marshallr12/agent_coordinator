@@ -4109,7 +4109,7 @@ owner's decision to accept the row as it is:
 | The launch shell refuses every Bash here-document, since Claude Code leaves `< /dev/null` out of its command form for one. A commit command with an address in `<` and `>` was refused the same way each time; that the `<` causes it there is inferred. In the launch outputs that were kept all 16 commands refused so had one, and no command without one was. It fails closed. One launch handed in nothing because of it | `666996db`: fixed on 2026-12-28, [the `<` was the cause](#the-forms-of-a-command-with-a--in-it-2026-12-28); not yet run on an installed host |
 | After a cold boot the first clone can fail: its 300 s limit includes the check of the pinned tools. The loop's next try works | `ce6e3332` |
 | At preshutdown the runner can be gone before the supervisor sees its launch end, so the release waits for recovery after the boot | `b6859bed` |
-| A stop is acted on only after a running check of the pinned tools, once about 9 minutes | `0d61e6a1` |
+| A stop is acted on only after a running check of the pinned tools, once about 9 minutes | `0d61e6a1`: fixed on 2026-12-28, see [a stop during a preparation](#a-stop-during-a-preparation-2026-12-28); not yet run on an installed host |
 | An implementer's own commands can open the processes that hold its provider token, as in step 8d | None: for the owner to judge |
 
 Faults of the kit, not of the host, are in its notes. The canary tasks with an
@@ -5332,8 +5332,8 @@ terminated launch is still not seen to end within 10 seconds, the loop returns
 without releasing it and leaves it to that recovery
 ([task `76685e6b`](#settling-a-launch-the-runner-no-longer-holds)). The
 service's driver, `LoopDriver`, only makes "stopping" follow the stop or
-preshutdown the control handler recorded, and reports a rising checkpoint
-while the loop drains. The service holds no launch: launches are requests to
+preshutdown the control handler recorded. From then until the loop has
+returned the service reports a rising checkpoint. The service holds no launch: launches are requests to
 the runner over its pipe.
 
 Where the work comes from is one of two things. Neither contacts a
@@ -5430,6 +5430,43 @@ command refuses from a console for both roles.
 both); a stand-in launch carried through a real runner; status reports
 reaching Windows during a drain; the event-log trace as a service account
 (the test writes one event as the test's own account).
+
+#### A stop during a preparation, 2026-12-28
+
+Preparing a harness launch checks the whole pinned tool tree twice, once in
+the supervisor and once in the runner's clone process, takes a commit into the
+mirror and waits for the clone. On the installed host of step 8h that took
+between 80 seconds and 9 minutes, and the loop looked for a stop only after
+it. The service stayed `RUNNING` meanwhile (task `0d61e6a1`).
+
+Each of these steps now asks whether the service is to end:
+
+| Step | How often it asks | What a stop does |
+| --- | --- | --- |
+| Preparing or starting a launch, claiming a review | Before each | It is refused |
+| The supervisor's check of the pinned tools | Before each file and each 64 KiB of one | The check ends as a refusal; it can never admit a tree |
+| Git for the mirror and for a review's clean clone | Every 50 ms | Git is killed. What a killed fetch had written stays in the mirror as a file no ref names |
+| The wait for the runner's clone | Every 250 ms | The launch is cleaned up |
+
+The clean-up has the runner end the clone process and the Git it started,
+which are in a job of their own, and remove the launch's directories. The
+runner allows them 5 seconds to be gone.
+
+**The bound: a preparation has ended, clean-up included, 30 seconds after the
+stop.** An update waits 150 seconds for the service and preshutdown allows
+120. All steps but the removal of the launch's directories end within a second
+or two; the 30 seconds are for that removal. Nothing is claimed or started
+after the stop.
+
+The reports to the Service Control Manager come from a thread of their own
+(`service::stop_reports`), since the loop's thread may be inside one of those
+steps: `STOP_PENDING` at once and then every `status_interval_seconds`, each
+with a higher checkpoint. They say that the service has seen the request, not
+how far it has come. No report extends the time Windows gives at preshutdown.
+
+Tests stop the loop during a clone that never ends and during the check of a
+3 GiB tool, and find nothing claimed. This has not yet been timed on an
+installed host.
 
 #### Owner runbook for phase 4c
 

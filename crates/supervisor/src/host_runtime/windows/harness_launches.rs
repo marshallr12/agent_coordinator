@@ -26,6 +26,7 @@ use crate::service::coordinator::mirror::Mirror;
 use crate::service::coordinator::reviews::{HostReviewer, Naming, Parts, ReviewApi, Tick};
 use crate::service::coordinator::{Api, CoordinatorSettings};
 use crate::service::harness_settings::HarnessSettings;
+use crate::service::interrupt::Interrupt;
 use crate::service::lifecycle::Signal;
 use crate::service::supervisor::SupervisorSettings;
 use anyhow::{Context, Result, ensure};
@@ -151,8 +152,10 @@ pub fn reviewer(
     let harness = &settings.harness;
     let reviewed = Reviewed::default();
     let planner = reviewer_planner(settings, side.remote, reviewed.clone());
+    let interrupt = Interrupt::by(side.signal.clone());
     let planner = planner.holding(side.held.clone());
-    let host = RemoteHost::new(planner, PipeLink::new(pipe, sid));
+    let planner = planner.interrupted_by(interrupt.clone());
+    let host = RemoteHost::new(planner, PipeLink::new(pipe, sid)).interrupted_by(interrupt);
     let cli = side.cli.clone().with_git(&harness.git_dir);
     let parts = parts(settings, side, reviewed);
     Some(Box::new(HostReviewer::new(host, cli, parts)))
@@ -165,9 +168,11 @@ pub fn reviewer(
 fn parts(settings: &SupervisorSettings, side: ReviewerSide<'_>, reviewed: Reviewed) -> Parts {
     let harness = &settings.harness;
     let store = settings.state_dir.join(STORE);
+    let interrupt = Interrupt::by(side.signal.clone());
     let reader = RemoteCandidates::new(side.remote, &store)
         .with_git(&harness.git())
-        .with_tools(&harness.tools_dir);
+        .with_tools(&harness.tools_dir)
+        .interrupted_by(interrupt.clone());
     let branch = side.branch.to_owned();
     Parts {
         project: settings.coordinator.project_id.clone(),
@@ -177,6 +182,7 @@ fn parts(settings: &SupervisorSettings, side: ReviewerSide<'_>, reviewed: Review
         workstation: harness.workstation(),
         name: naming(reviewed),
         tick: tick(side.signal),
+        interrupt,
         config: side.config.clone(),
     }
 }
@@ -204,7 +210,7 @@ fn naming(reviewed: Reviewed) -> Naming {
 fn tick(signal: Arc<Signal>) -> Tick {
     Box::new(move || {
         std::thread::sleep(std::time::Duration::from_secs(1));
-        !(signal.stop_requested() || signal.preshutdown_requested())
+        !signal.ending()
     })
 }
 

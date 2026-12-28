@@ -39,6 +39,7 @@ use crate::host_runtime::{HostRuntime, Observation};
 use crate::run_loop::review::{self, Review, ReviewClaim, ReviewDriver, Strikes};
 use crate::run_loop::select::Choice;
 use crate::run_loop::{Launch, Suggestion};
+use crate::service::interrupt::Interrupt;
 use anyhow::{Context, Result, bail, ensure};
 use coordinator_core::workflow::ReviewInput;
 use serde_json::{Value, json};
@@ -92,6 +93,8 @@ pub struct Parts {
     pub workstation: String,
     pub name: Naming,
     pub tick: Tick,
+    /// Refuses a claim once the host is to end.
+    pub interrupt: Interrupt,
     pub config: Config,
 }
 
@@ -150,6 +153,7 @@ impl<H: HostRuntime, C: Cli> HostReviewer<H, C> {
             workstation,
         ];
         self.call(session, &connect, b"")?;
+        self.parts.interrupt.check()?;
         self.call(session, &claim_args(review, checkout), b"")
     }
 

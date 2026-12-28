@@ -81,6 +81,10 @@ pub struct Host {
     shared: &'static Shared,
 }
 
+// SAFETY: a status handle is a process-wide value that is never closed, and
+// SetServiceStatus may be called from any thread of the service.
+unsafe impl Sync for Host {}
+
 /// The status a report becomes. While the service is stopping it still
 /// accepts stop and preshutdown, so a preshutdown that arrives during a stop
 /// is recorded and can shorten the drain.
