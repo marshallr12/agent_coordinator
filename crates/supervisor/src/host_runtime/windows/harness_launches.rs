@@ -155,7 +155,8 @@ pub fn reviewer(
     let interrupt = Interrupt::by(side.signal.clone());
     let planner = planner.holding(side.held.clone());
     let planner = planner.interrupted_by(interrupt.clone());
-    let host = RemoteHost::new(planner, PipeLink::new(pipe, sid)).interrupted_by(interrupt);
+    let link = PipeLink::new(pipe, sid).interrupted_by(interrupt.clone());
+    let host = RemoteHost::new(planner, link).interrupted_by(interrupt);
     let cli = side.cli.clone().with_git(&harness.git_dir);
     let parts = parts(settings, side, reviewed);
     Some(Box::new(HostReviewer::new(host, cli, parts)))

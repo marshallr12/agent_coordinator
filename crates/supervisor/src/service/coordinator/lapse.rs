@@ -12,9 +12,10 @@
 //! It never recovers another holder's attempt ([`newest`]), and a project
 //! whose recovery is manual refuses the claim: the task then waits for a
 //! person, as before.
-use super::{Api, Cli, CoordinatorWork, attempt_args, bounded};
+use super::{Api, Cli, CoordinatorWork, LATE_CLAIM, attempt_args, bounded};
 use crate::run_loop::Launch;
 use crate::run_loop::lease::Lease;
+use crate::service::interrupt::Limit;
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 
@@ -26,10 +27,16 @@ const INSPECTED: &str = "agentc-supervisor recovered its own attempt after its l
 
 impl<A: Api, C: Cli> CoordinatorWork<A, C> {
     /// Recovers and releases `lease`'s lapsed attempt, with the `summary`
-    /// its own release would have carried. What came of it is recorded and
-    /// logged, never returned: the launch is settled either way.
-    pub(super) fn settle_lapse(&self, launch: &Launch, lease: &Lease, summary: &str) {
-        let settled = self.recover(launch, lease, summary);
+    /// its own release would have carried, within `limit`. What came of it is
+    /// recorded and logged, never returned: the launch is settled either way.
+    pub(super) fn settle_lapse(
+        &self,
+        limit: &Limit,
+        launch: &Launch,
+        lease: &Lease,
+        summary: &str,
+    ) {
+        let settled = self.recover(limit, launch, lease, summary);
         let fields = match &settled {
             Ok(recovery) => json!({"ok": true, "recovery": recovery}),
             Err(error) => json!({"ok": false, "error": format!("{error:#}")}),
@@ -42,21 +49,30 @@ impl<A: Api, C: Cli> CoordinatorWork<A, C> {
     /// Claims the recovery of `lease`'s attempt in the launch's session,
     /// resolves it and releases it; returns the recovery attempt's id. The
     /// claim names the task's revision, so a task that changed since it was
-    /// read is refused by the service.
-    fn recover(&self, launch: &Launch, lease: &Lease, summary: &str) -> Result<String> {
+    /// read is refused by the service. Like every claim it is not sent after
+    /// a stop.
+    fn recover(
+        &self,
+        limit: &Limit,
+        launch: &Launch,
+        lease: &Lease,
+        summary: &str,
+    ) -> Result<String> {
         let detail = self.api.task(&self.project, &launch.suggestion.task)?;
         let held = newest(&detail) == Some(lease.attempt.as_str());
         ensure!(held, "the task's newest attempt is not the lapsed one");
         let revision = detail["revision"].as_u64().context("no task revision")?;
         let args = recovery_claim(&launch.suggestion.task, revision);
-        let recovery = Lease::parse(&self.call(launch, &args, b"")?)?;
+        let claiming = self.interrupt.letting_end(LATE_CLAIM);
+        let recovery = Lease::parse(&self.call(&claiming, launch, &args, b"")?)?;
         let resolve = json!({"saved_work_checked": true, "running_jobs_checked": true,
                              "disposition": "restart", "summary": INSPECTED});
         let mut args = vec!["recovery".to_owned()];
         args.extend(attempt_args("resolve", &recovery, true));
-        self.call(launch, &args, &serde_json::to_vec(&resolve)?)?;
+        self.call(limit, launch, &args, &serde_json::to_vec(&resolve)?)?;
         let release = serde_json::to_vec(&json!({"summary": bounded(summary)}))?;
-        self.call(launch, &attempt_args("release", &recovery, true), &release)?;
+        let args = attempt_args("release", &recovery, true);
+        self.call(limit, launch, &args, &release)?;
         Ok(recovery.attempt)
     }
 }

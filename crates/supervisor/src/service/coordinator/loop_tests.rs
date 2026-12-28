@@ -8,7 +8,8 @@ use crate::host_runtime::{
 };
 use crate::run_loop::record::LaunchRecord;
 use crate::run_loop::{Outcome, iterate};
-use crate::service::lifecycle::Signal;
+use crate::service::interrupt::STOPPING;
+use crate::service::lifecycle::{Request, Signal};
 use crate::service::stand_in::{Recorded, judge, judge_coordinator};
 use crate::service::supervisor::{LoopDriver, Pace};
 use std::cell::{Cell, RefCell};
@@ -120,6 +121,10 @@ impl Api for Queue {
 /// else with success. Every call is recorded by its command.
 #[derive(Default)]
 struct Commands {
+    /// The stop signal the loop under test watches.
+    signal: Arc<Signal>,
+    /// The command during which the service is asked to stop.
+    stop_during: Option<&'static str>,
     releases: RefCell<VecDeque<CliOutput>>,
     calls: Rc<RefCell<Vec<String>>>,
 }
@@ -127,6 +132,9 @@ struct Commands {
 impl Cli for Commands {
     fn run(&self, _session: &str, args: &[String], _input: &[u8]) -> Result<CliOutput> {
         self.calls.borrow_mut().push(args[0].clone());
+        if self.stop_during == Some(args[0].as_str()) {
+            self.signal.request(Request::Stop);
+        }
         let answer = match args[0].as_str() {
             "claim" | "renew" => ok(lease_body()),
             "release" => (self.releases.borrow_mut().pop_front()).unwrap_or_else(|| ok(json!({}))),
@@ -188,14 +196,11 @@ fn driver(root: &Path, tasks: &[&str], host: Scripted, cli: Commands) -> UnderTe
         tasks: tasks.iter().map(|t| (*t).to_owned()).collect(),
         asked: Mutex::default(),
     };
-    let work = CoordinatorWork::new("p1", Arc::new(api), cli, ledger.clone());
+    let signal = cli.signal.clone();
+    let work = CoordinatorWork::new("p1", Arc::new(api), cli, ledger.clone())
+        .interrupted_by(Interrupt::by(signal.clone()));
     let host = Recorded::new(host, ledger);
-    LoopDriver::new(
-        host,
-        work,
-        Clock(Cell::new(1_000_000)),
-        Arc::new(Signal::default()),
-    )
+    LoopDriver::new(host, work, Clock(Cell::new(1_000_000)), signal)
 }
 
 fn scripted(behaviour: Behaviour, recovery: Recovery) -> Scripted {
@@ -270,6 +275,29 @@ fn a_round_claims_launches_checkpoints_and_releases_then_the_task_is_left_out() 
     assert_eq!(calls.borrow().len(), 5);
     assert!(LaunchRecord::load_all(&config).is_empty());
     assert_eq!(judged(dir.path()), Vec::<String>::new());
+}
+
+#[test]
+fn a_stop_while_the_session_connects_claims_no_task_and_cleans_the_launch_up() {
+    let (dir, config) = setup();
+    let calls = Rc::new(RefCell::new(Vec::new()));
+    let cli = Commands {
+        calls: calls.clone(),
+        stop_during: Some("connect"),
+        ..Commands::default()
+    };
+    let host = scripted(Behaviour::Exits, Recovery::Ended);
+    let mut driver = driver(dir.path(), &["t1"], host, cli);
+    let outcome = iterate(&mut driver, &config);
+    assert_eq!(*calls.borrow(), ["connect"]);
+    assert!(
+        matches!(&outcome, Outcome::Failed(why) if why.contains(STOPPING)),
+        "{outcome:?}"
+    );
+    assert_eq!(events(dir.path()), Vec::<String>::new());
+    let all = Ledger::at(&dir.path().join("ledger.jsonl")).events();
+    assert!(all.iter().any(|e| e["event"] == "cleanup"), "{all:?}");
+    assert!(LaunchRecord::load_all(&config).is_empty());
 }
 
 /// Whether each start the ledger in `root` asked of the runner succeeded.

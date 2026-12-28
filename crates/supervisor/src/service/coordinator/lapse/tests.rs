@@ -1,7 +1,10 @@
 use super::super::tests::{FakeApi, FakeCli, claimed, events, launch, lease, ok, refused, work};
 use super::*;
 use crate::service::coordinator::CliOutput;
+use crate::service::interrupt::Interrupt;
+use crate::service::lifecycle::{Request, Signal};
 use crate::service::supervisor::Work;
+use std::sync::Arc;
 
 /// A task at revision 7 whose attempts are `attempts`, as id and generation.
 fn task(attempts: &[(&str, u64)]) -> FakeApi {
@@ -114,4 +117,18 @@ fn a_task_that_cannot_be_read_is_left_as_it_is() {
     let seen = released(FakeApi::default(), LAPSED, Vec::new());
     assert_eq!(seen.after(), ["session close --yes"]);
     assert_eq!(seen.recovery.unwrap()["ok"], false);
+}
+
+#[test]
+fn a_lapsed_attempt_is_left_to_the_next_start_once_the_service_is_to_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let answers = vec![refused(5, LAPSED), refused(5, LAPSED)];
+    let signal = Arc::new(Signal::default());
+    let mut work = work(&dir, task(&[("a1", 2)]), FakeCli::answering(answers))
+        .interrupted_by(Interrupt::by(signal.clone()));
+    signal.request(Request::Stop);
+    let kept = work.release(&launch(), &lease(), "the network was away");
+    assert!(kept.is_err(), "the launch's record must stay");
+    assert_eq!(work.cli.commands(), ["checkpoint", "release"]);
+    assert_eq!(events(&work), ["checkpoint"]);
 }

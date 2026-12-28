@@ -1,9 +1,13 @@
 use super::*;
 use crate::config::Config;
 use crate::run_loop::Suggestion;
+use crate::service::interrupt::{OVERDUE, STOPPING};
+use crate::service::lifecycle::{Request, Signal};
 use std::cell::RefCell;
 use std::collections::VecDeque;
+use std::path::Path;
 use std::sync::Mutex;
+use std::time::Instant;
 
 /// A coordinator whose `next` and task details are fixed, recording the
 /// projects it was asked about.
@@ -47,7 +51,7 @@ impl FakeCli {
     }
 
     /// The commands run, by their first argument.
-    fn commands(&self) -> Vec<String> {
+    pub(super) fn commands(&self) -> Vec<String> {
         self.calls.borrow().iter().map(|c| c.1[0].clone()).collect()
     }
 }
@@ -542,6 +546,119 @@ fn a_reviewer_credential_gets_its_own_cli_state_and_gate_and_is_never_shown() {
     for shown in [format!("{access:?}"), format!("{reviewer:?}")] {
         assert!(!shown.contains("-token"), "{shown}");
     }
+}
+
+#[test]
+fn a_stop_while_a_run_waits_for_its_turn_keeps_the_cli_from_starting() {
+    let dir = tempfile::tempdir().unwrap();
+    let settings = CoordinatorSettings {
+        cli: dir.path().join("no-such-cli"),
+        ..with_implementer(&dir)
+    };
+    let cli = Access::open(&settings).unwrap().cli(&settings);
+    let signal = Arc::new(Signal::default());
+    let interrupt = Interrupt::by(signal.clone());
+    let turn = cli.hold_gate();
+    let refused = std::thread::scope(|scope| {
+        let run = scope.spawn(|| {
+            let limit = interrupt.letting_end(LATE_CLAIM);
+            cli.run_within(&limit, "s1", &["claim".to_owned()], b"")
+        });
+        // Time for the run to reach its wait; the test holds without it too.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        signal.request(Request::Stop);
+        drop(turn);
+        run.join().unwrap().unwrap_err()
+    });
+    // A run that started would have failed on the missing program instead.
+    assert_eq!(refused.to_string(), STOPPING);
+}
+
+/// A CLI in `dir` that notes each command it was run with in `runs` and
+/// takes half a minute to answer.
+fn slow_cli(dir: &Path) -> PathBuf {
+    let runs = dir.join("runs");
+    let (name, script) = if cfg!(windows) {
+        let wait = "@ping -n 31 127.0.0.1 >nul";
+        let line = format!("@echo %*>>\"{}\"\r\n{wait}\r\n", runs.display());
+        ("slow.cmd", line)
+    } else {
+        let line = format!("echo \"$*\" >>'{}'\nsleep 30\n", runs.display());
+        ("slow.sh", format!("#!/bin/sh\n{line}"))
+    };
+    let program = dir.join(name);
+    std::fs::write(&program, script).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let all = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions(&program, all).unwrap();
+    }
+    program
+}
+
+/// Asks `signal` to stop once a program has written to `runs`, or after
+/// half a minute, and says when that was.
+fn stop_once_it_runs(signal: &Arc<Signal>, runs: PathBuf) -> std::thread::JoinHandle<Instant> {
+    let signal = signal.clone();
+    std::thread::spawn(move || {
+        let began = Instant::now();
+        let written = || std::fs::metadata(&runs).is_ok_and(|file| file.len() > 0);
+        while !written() && began.elapsed() < Duration::from_secs(30) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        signal.request(Request::Stop);
+        Instant::now()
+    })
+}
+
+/// Asks `signal` to stop a second from now.
+fn stop_in_a_second(signal: &Arc<Signal>) -> std::thread::JoinHandle<()> {
+    let signal = signal.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(1));
+        signal.request(Request::Stop);
+    })
+}
+
+#[test]
+fn a_stop_ends_a_connect_that_takes_long_and_no_claim_follows() {
+    let dir = tempfile::tempdir().unwrap();
+    let settings = CoordinatorSettings {
+        cli: slow_cli(dir.path()),
+        ..with_implementer(&dir)
+    };
+    std::fs::create_dir_all(settings.state()).unwrap();
+    let access = Access::open(&settings).unwrap();
+    let signal = Arc::new(Signal::default());
+    let ledger = Ledger::at(&dir.path().join("ledger.jsonl"));
+    let api = Arc::new(access.api().unwrap());
+    let mut work = CoordinatorWork::new("p1", api, access.cli(&settings), ledger)
+        .interrupted_by(Interrupt::by(signal.clone()));
+    let asker = stop_once_it_runs(&signal, dir.path().join("runs"));
+    let given_up = work.claim(&launch()).unwrap_err();
+    let stopped = asker.join().unwrap();
+    assert!(stopped.elapsed() < Duration::from_secs(10), "{given_up:#}");
+    assert_eq!(given_up.to_string(), STOPPING);
+    let runs = std::fs::read_to_string(dir.path().join("runs")).unwrap();
+    assert_eq!(runs.lines().count(), 1, "{runs}");
+    assert!(runs.contains("connect"), "{runs}");
+}
+
+#[test]
+fn a_stop_ends_a_read_for_new_work_that_is_never_answered() {
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("https://{}", silent.local_addr().unwrap());
+    let signal = Arc::new(Signal::default());
+    let api = ServiceApi::of_origin(&origin).interrupted_by(Interrupt::by(signal.clone()));
+    let began = Instant::now();
+    let asker = stop_in_a_second(&signal);
+    let given_up = api.next("p1", &[]).unwrap_err();
+    asker.join().unwrap();
+    assert_eq!(given_up.to_string(), STOPPING);
+    let late = reviews::ReviewApi::read(&api, "p1", "tasks/t1").unwrap_err();
+    assert_eq!(late.to_string(), OVERDUE, "it still had a little time");
+    assert!(began.elapsed() < Duration::from_secs(10));
 }
 
 #[test]
