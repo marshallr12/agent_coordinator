@@ -990,6 +990,25 @@ impl Runner {
         )
     }
 
+    /// Removes every launch this run prepared and never started, and says
+    /// for the log what came of each. Called once the client that prepared
+    /// them is gone: nobody will start them, and a client that gave up
+    /// waiting for its `prepare` or `clone` never asked for their removal.
+    /// One that cannot be removed stays journaled, for the next client's
+    /// leaving or the next runner's start.
+    pub fn remove_unstarted(&mut self) -> Vec<String> {
+        let unstarted = |launch: &&String| {
+            let entry = self.journal.load(launch);
+            entry.is_some_and(|entry| entry.stage == Stage::Prepared)
+        };
+        let launches: Vec<String> = self.mine.iter().filter(unstarted).cloned().collect();
+        let removed = launches.iter().map(|id| match self.cleanup(id, true) {
+            Ok(_) => format!("removed {id}, which its client left without a start"),
+            Err(error) => format!("could not remove {id}, which its client left: {error:#}"),
+        });
+        removed.collect()
+    }
+
     /// Judges every journaled launch. This run's launches are reported as
     /// held; an earlier runner's are judged from their saved identities.
     fn recover(&self) -> Result<Value> {
@@ -1255,7 +1274,7 @@ pub fn serve(input: impl BufRead, mut output: impl Write, state: &Path) -> Resul
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::broker::MAX_KNOWN_DIGESTS;
     use super::*;
 
@@ -1590,6 +1609,33 @@ mod tests {
         let entry = purpose.entry(launch, "agentc.test".into(), &prepared);
         runner.journal.save(&entry).unwrap();
         runner.mine.insert(launch.to_owned());
+    }
+
+    /// Has `runner` hold `launch` at `stage`, working in the directory
+    /// `work`, with nothing else made for it.
+    pub fn held_at(runner: &mut Runner, launch: &str, stage: Stage, work: &Path) {
+        held(runner, launch, &[]);
+        let mut entry = runner.entry(launch).unwrap();
+        (entry.stage, entry.work) = (stage, Some(work.to_owned()));
+        runner.journal.save(&entry).unwrap();
+    }
+
+    #[test]
+    fn a_launch_left_without_a_start_that_cannot_be_removed_is_tried_again() {
+        let state = tempfile::tempdir().unwrap();
+        let mut runner = Runner::new(state.path()).unwrap();
+        let (launch, work) = (unique("left"), tempfile::tempdir().unwrap());
+        held_at(&mut runner, &launch, Stage::Prepared, work.path());
+        let lock = lock_directory(work.path());
+        let said = runner.remove_unstarted();
+        assert!(said[0].starts_with("could not remove"), "{said:?}");
+        assert!(runner.journal.load(&launch).is_some(), "it was forgotten");
+        drop(lock);
+        let said = runner.remove_unstarted();
+        assert!(said[0].starts_with("removed"), "{said:?}");
+        assert!(runner.journal.load(&launch).is_none());
+        assert!(!work.path().exists());
+        assert!(runner.remove_unstarted().is_empty());
     }
 
     /// Hold a directory open without sharing delete access.

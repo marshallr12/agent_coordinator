@@ -116,6 +116,12 @@ impl Limit {
         Ok(())
     }
 
+    /// How much of its time this has used: how long ago it first saw that
+    /// the service is to end.
+    pub fn used(&self) -> Duration {
+        self.seen.get().map_or(Duration::ZERO, |at| at.elapsed())
+    }
+
     /// Whether this can ever end anything.
     pub(super) fn is_none(&self) -> bool {
         self.interrupt.0.is_none()

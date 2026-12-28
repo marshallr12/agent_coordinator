@@ -19,6 +19,9 @@
 //! hold the thread longer than that either: a wait a client asks for is cut
 //! to [`MAX_WAIT_MS`] whatever the service is doing ([`admitted`]), and the
 //! client asks again.
+//!
+//! When a client leaves, what it had prepared and not started is removed
+//! ([`Runner::remove_unstarted`]): nobody else knows of it.
 use super::clones::{CloneSettings, Clones};
 use super::egress_admission::{BrokerRoute, EgressRoute};
 use super::launch_coordinator_pipe::Route;
@@ -37,6 +40,9 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::Path;
 use std::time::{Duration, Instant};
+
+#[cfg(test)]
+mod left_tests;
 
 /// How often the worker looks at the service's life while it waits.
 pub const TICK: Duration = Duration::from_millis(250);
@@ -226,6 +232,7 @@ impl<'a> Hub<'a> {
                         .line(&format!("serving {account} (process {process})"));
                     self.serve_client(&mut session);
                     self.log.line("the client is gone");
+                    self.remove_unstarted();
                 }
                 Err(error) => {
                     self.log.line(&format!("the pipe failed: {error:#}"));
@@ -240,6 +247,18 @@ impl<'a> Hub<'a> {
             "stopped with launches whose end Windows did not confirm"
         });
         quiescent
+    }
+
+    /// Removes what the client that just left had prepared and not started.
+    /// A service that is itself to end leaves that to its next start, which
+    /// reclaims every launch that ended.
+    fn remove_unstarted(&mut self) {
+        if self.host.signal().ending() {
+            return;
+        }
+        for line in self.runner.remove_unstarted() {
+            self.log.line(&line);
+        }
     }
 
     /// Steps the service's life: takes in a recorded request, moves the

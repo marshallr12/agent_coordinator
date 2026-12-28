@@ -37,7 +37,7 @@ impl Link for Endless {
 }
 
 /// [`Fixed`]'s plan, each launch in a clone.
-struct Cloning;
+pub(super) struct Cloning;
 
 impl Planner for Cloning {
     fn plan(&self, launch: &Launch) -> Result<(LaunchSpec, Command)> {
@@ -53,7 +53,7 @@ impl Planner for Cloning {
 }
 
 /// The machine's own clock.
-struct Real;
+pub(super) struct Real;
 
 impl Pace for Real {
     fn now_ms(&self) -> i64 {
