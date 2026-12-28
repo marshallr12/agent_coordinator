@@ -52,6 +52,15 @@ pub const FAILED_TO_START: u32 = 2;
 /// An event handle. Any thread may set or wait on one.
 struct Event(Handle);
 
+impl Event {
+    /// A manual-reset event, not set.
+    fn new() -> Result<Self> {
+        // SAFETY: no attributes and no name.
+        let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        Ok(Self(Handle::owned(event, "CreateEventW")?))
+    }
+}
+
 // SAFETY: an event handle is a process-wide value; every operation on it is
 // thread-safe.
 unsafe impl Sync for Event {}
@@ -120,6 +129,20 @@ pub fn status_of(report: &Report) -> SERVICE_STATUS {
 }
 
 impl Host {
+    /// A binding with a signal of its own that no service manager hears:
+    /// every report fails.
+    #[cfg(test)]
+    pub fn unheard() -> &'static Self {
+        let shared = Box::leak(Box::new(Shared {
+            signal: Arc::new(Signal::default()),
+            wake: Event::new().unwrap(),
+        }));
+        Box::leak(Box::new(Self {
+            status: std::ptr::null_mut(),
+            shared,
+        }))
+    }
+
     /// The requests the control handler recorded.
     pub fn signal(&self) -> &Signal {
         &self.shared.signal
@@ -290,9 +313,7 @@ pub fn dispatch(
     let _ = NAME.set(service_name.clone());
     // The wake event exists before Windows can call the service's entry
     // point, so that entry point has nothing left that can fail unreported.
-    // SAFETY: no attributes and no name; a manual-reset event, not set.
-    let wake = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
-    let wake = Event(Handle::owned(wake, "CreateEventW")?);
+    let wake = Event::new()?;
     let _ = SHARED.set(Shared {
         signal: Arc::new(Signal::default()),
         wake,

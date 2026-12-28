@@ -15,7 +15,10 @@
 //! reaches the launches within one [`TICK`]: new `prepare`, `hold_file` and
 //! `start` requests are refused at once, launches are asked to stop, what
 //! remains is terminated at the deadline, and the service reports stopped
-//! only after every launch it held is journaled as ended. No request may
+//! only after every launch it held is journaled as ended. At preshutdown it
+//! also goes on serving a client that is still connected, until that leaves
+//! or the drain's deadline: the supervisor has yet to see its launch end
+//! and release its attempt. No request may
 //! hold the thread longer than that either: a wait a client asks for is cut
 //! to [`MAX_WAIT_MS`] whatever the service is doing ([`admitted`]), and the
 //! client asks again.
@@ -270,8 +273,16 @@ impl<'a> Hub<'a> {
         false
     }
 
-    /// Serves one admitted client until it leaves or the service stops.
+    /// Serves one admitted client until it leaves or the service stops,
+    /// which at preshutdown waits for it.
     fn serve_client(&mut self, session: &mut Session<'_>) {
+        self.drain.attend(true);
+        self.answer_client(session);
+        self.drain.attend(false);
+    }
+
+    /// Answers the client's requests until it leaves or the service stops.
+    fn answer_client(&mut self, session: &mut Session<'_>) {
         loop {
             if self.tick() {
                 return;
@@ -317,4 +328,107 @@ pub fn admitted<C: Clock>(
     life.admit(signal, request.kind())?;
     request.limit_wait(MAX_WAIT_MS);
     Ok(request)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::pipe_client::Client;
+    use super::*;
+    use crate::service::lifecycle::Request as Ending;
+    use serde_json::json;
+    use std::sync::mpsc::{Receiver, channel};
+
+    /// A runner service in a thread, reached at a pipe of its own.
+    struct Service {
+        host: &'static Host,
+        pipe: String,
+        account: String,
+        ended: Receiver<bool>,
+        _state: tempfile::TempDir,
+    }
+
+    impl Service {
+        /// The service with a preshutdown drain of `grace` seconds.
+        fn running(grace: u64) -> Self {
+            let state = tempfile::tempdir().unwrap();
+            let account = token::current_user_sid().unwrap();
+            let host = Host::unheard();
+            let pipe = format!("agentc-test-hub-{}", uuid::Uuid::new_v4().simple());
+            let settings = ServiceSettings {
+                preshutdown_grace_seconds: grace,
+                ..ServiceSettings::default()
+            };
+            let served = Pipe::create(&pipe, &account, &account, Some(host.wake())).unwrap();
+            let directory = state.path().to_owned();
+            let (tell, ended) = channel();
+            std::thread::spawn(move || {
+                let runner = Runner::new(&directory).unwrap();
+                let hub = Hub::new(&settings, host, runner, Log(None));
+                let _ = tell.send(hub.work(served));
+            });
+            Self {
+                host,
+                pipe,
+                account,
+                ended,
+                _state: state,
+            }
+        }
+
+        /// A client the service has answered once.
+        fn client(&self) -> Client {
+            let mut client = Client::connect(&self.pipe, &self.account).unwrap();
+            Self::asked(&mut client);
+            client
+        }
+
+        /// Asks a request every runner answers.
+        fn asked(client: &mut Client) {
+            let answer = client.ask(&json!({"op": "recover"})).unwrap();
+            assert_eq!(answer["ok"], true, "{answer}");
+        }
+
+        /// Whether the service ended within `patience`, in quiescence.
+        fn ended_within(&self, patience: Duration) -> bool {
+            self.ended.recv_timeout(patience).is_ok_and(|quiet| {
+                assert!(quiet);
+                true
+            })
+        }
+    }
+
+    const SHORT: Duration = Duration::from_secs(2);
+    const LONG: Duration = Duration::from_secs(10);
+
+    #[test]
+    fn at_preshutdown_a_connected_client_is_answered_until_it_leaves() {
+        let service = Service::running(60);
+        let mut client = service.client();
+        service.host.signal().request(Ending::Preshutdown);
+        assert!(!service.ended_within(SHORT), "it left its client behind");
+        Service::asked(&mut client);
+        drop(client);
+        assert!(service.ended_within(LONG), "it outlived its client");
+    }
+
+    #[test]
+    fn a_client_that_hangs_or_is_absent_does_not_keep_the_service_from_stopping() {
+        let service = Service::running(4);
+        let hung = service.client();
+        service.host.signal().request(Ending::Preshutdown);
+        assert!(!service.ended_within(SHORT));
+        assert!(service.ended_within(LONG), "a hung client holds it");
+        drop(hung);
+        let alone = Service::running(60);
+        alone.host.signal().request(Ending::Preshutdown);
+        assert!(alone.ended_within(LONG), "it waited for nobody");
+    }
+
+    #[test]
+    fn an_ordinary_stop_does_not_wait_for_a_connected_client() {
+        let service = Service::running(60);
+        let _client = service.client();
+        service.host.signal().request(Ending::Stop);
+        assert!(service.ended_within(LONG));
+    }
 }

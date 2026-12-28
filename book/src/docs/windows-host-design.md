@@ -4108,7 +4108,7 @@ owner's decision to accept the row as it is:
 | An update's rename of the program is refused when another program reads the file at that moment ("Access is denied"), and is asked for once only: 4 of 6 tries without a file trace and 1 of 18 under one, on the evening of 2026-12-26; none in `run4`; one more for certain in a rehearsal. Seen directly once, with Intel's `esrv_svc.exe` as the reader. Each refused update began to undo itself; the kit stopped it there, and the next update finished the undo. Nothing was lost. Once, in the rehearsal, the undo itself stopped, with every service stopped until the next update; that a refused rename caused it is inferred | `6bba4e5d`: fixed on 2026-12-28 by repeating the rename, see [step 7b](#step-7b-update-rollback-and-uninstall-2026-11-24); not yet run on an installed host |
 | The launch shell refuses every Bash here-document, since Claude Code leaves `< /dev/null` out of its command form for one. A commit command with an address in `<` and `>` was refused the same way each time; that the `<` causes it there is inferred. In the launch outputs that were kept all 16 commands refused so had one, and no command without one was. It fails closed. One launch handed in nothing because of it | `666996db`: fixed on 2026-12-28, [the `<` was the cause](#the-forms-of-a-command-with-a--in-it-2026-12-28); not yet run on an installed host |
 | After a cold boot the first clone can fail: its 300 s limit includes the check of the pinned tools. The loop's next try works | `ce6e3332`: fixed on 2026-12-28, see [the wait for a clone](#the-wait-for-a-clone-2026-12-28); not yet run on an installed host |
-| At preshutdown the runner can be gone before the supervisor sees its launch end, so the release waits for recovery after the boot | `b6859bed` |
+| At preshutdown the runner can be gone before the supervisor sees its launch end, so the release waits for recovery after the boot | `b6859bed`: changed on 2026-12-28, see [a runner at preshutdown](#a-runner-at-preshutdown-2026-12-28); no restart has shown it |
 | A stop is acted on only after a running check of the pinned tools, once about 9 minutes | `0d61e6a1`: fixed on 2026-12-28, see [a stop during a preparation](#a-stop-during-a-preparation-2026-12-28); not yet run on an installed host |
 | An implementer's own commands can open the processes that hold its provider token, as in step 8d | None: for the owner to judge |
 
@@ -5040,7 +5040,7 @@ Windows, against a fake clock.
 | --- | --- |
 | `lifecycle` | Running, a stop or preshutdown request that ends admission at once, a drain to a monotonic deadline, termination, and `Stopped { quiescent }`. A preshutdown that arrives during a stop's drain shortens the deadline and never lengthens it. After the deadline a termination has a patience; when it runs out the service stops with `quiescent: false`, which is never made clean later |
 | `control` | What the control handler does with a control code: record stop or preshutdown in an atomic signal and answer. Interrogate records nothing; every other control is "not implemented" |
-| `drain` | Carries a service's launches through the ending: asks each to stop once, kills one whose root ended, kills what remains at the deadline, and lets the service report stopped in quiescence only when every launch is confirmed ended. Killing does not wait: every remaining launch is killed in one step and later steps only look whether each job has emptied (changed by the second part of 4b; 4a waited for each in turn) |
+| `drain` | Carries a service's launches through the ending: asks each to stop once, kills one whose root ended, kills what remains at the deadline, and lets the service report stopped in quiescence only when every launch is confirmed ended. Killing does not wait: every remaining launch is killed in one step and later steps only look whether each job has emptied (changed by the second part of 4b; 4a waited for each in turn). At preshutdown it also waits for a client that is still served (task `b6859bed`) |
 | `startup` | Judges every journaled launch: one Windows says ended is reclaimed (its profile, its control and working directories and its entry; the directories since task `76685e6b`), one that may still run is left untouched and reported, a failed reclaim and an unreadable file are reported. Its journal interface has no way to start a launch |
 | `quiet` | Which log lines a service writes while one failure repeats: the first, then the same line once a minute with how often it was held back (task `76685e6b`) |
 | `pipe_policy` | The pipe's access list as SDDL text and the decision to admit a client from the facts Windows reported |
@@ -5506,6 +5506,37 @@ written, the system's cache trimmed, the standby list purged). That is a cold
 file cache without a restart, so what else a boot does at that time is not in
 the numbers. The check alone was over the old limit of 300 seconds in both
 cold runs, and it advanced all the time.
+
+#### A runner at preshutdown, 2026-12-28
+
+Windows sends preshutdown to all services at once. In the restart round of
+step 8h the supervisor terminated its launch after its 30-second drain, the
+runner's service saw its last launch end and stopped, and the supervisor could
+no longer ask about it. It left the attempt to recovery, which released it
+once, after the boot (task `b6859bed`).
+
+At preshutdown a runner now goes on serving the client that is connected,
+though its last launch has ended, until one of these:
+
+| What happens | When the runner stops |
+| --- | --- |
+| The supervisor is done and disconnects | At once |
+| The supervisor hangs with the connection open | At the end of `preshutdown_grace_seconds` (60) |
+| No supervisor is connected | As soon as its launches have ended, as before |
+
+The time Windows allows is 120 seconds, so the limits are as they were. The
+supervisor needs its drain of 30 seconds, up to 10 to see the launch end, and
+the release. A `[run] drain_seconds` set to 50 or more leaves it too little
+time, and the release then waits for recovery as before. An ordinary stop of a
+runner does not wait for its client: the supervisor is stopped first there.
+Ordering the services was not chosen, since Windows applies such an order to
+every shutdown of the machine and it is a machine-wide setting.
+
+The serving loop is tested over a real pipe with a client that stays, one that
+hangs and none. Only a restart of the machine makes Windows send preshutdown,
+and the owner decided on 2026-12-28 to accept this without one. So it is
+**not shown** that an installed host releases the attempt before it stops.
+Recovery after the boot is unchanged.
 
 #### Owner runbook for phase 4c
 
