@@ -430,6 +430,11 @@ file. As a result, `cd` does not persist between reviewer Bash commands. An
 instrumented owner run (a git shim logging its working directory) must still
 confirm this against the pinned Claude Code release.
 
+By default Claude Code moves a Bash call to the background after 10 minutes and
+stops it 10 minutes later, less than a cold build and test run can take. A
+reviewer launch therefore sets `BASH_MAX_TIMEOUT_MS` to a minute more than
+`candidate-shell`'s own limit on one command.
+
 Each command also gets its own sandbox and PID namespace, so a command a reviewer
 starts in the background (`cmd &`) is killed when its call returns. Every
 process other than the command's shell that is still alive when the command ends

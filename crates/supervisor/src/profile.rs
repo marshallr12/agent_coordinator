@@ -278,8 +278,20 @@ fn environment(spec: &LaunchSpec, config: &Config) -> Vec<(String, OsString)> {
             "CLAUDE_CODE_SHELL_PREFIX".into(),
             crate::candidate::shell_path(spec).into(),
         ));
+        env.push((BASH_MAX_TIMEOUT_ENV.into(), bash_max_timeout_ms().into()));
     }
     env
+}
+
+/// The longest `timeout` Claude Code accepts for one Bash call, in
+/// milliseconds. By default it is 10 minutes, after which the call is moved to
+/// the background and stopped 10 minutes later, too soon for a cold gate.
+const BASH_MAX_TIMEOUT_ENV: &str = "BASH_MAX_TIMEOUT_MS";
+
+/// A minute more than `candidate-shell` lets a command run, so that its limit
+/// ends a stuck command first and counts it.
+fn bash_max_timeout_ms() -> String {
+    ((crate::candidate::CALL_SECONDS + 60) * 1000).to_string()
 }
 
 /// Converts static strings to owned OS strings.
@@ -319,6 +331,19 @@ mod tests {
 
     fn has(command: &LaunchCommand, flag: &str) -> bool {
         command.args.iter().any(|arg| arg == flag)
+    }
+
+    #[test]
+    fn only_candidate_shell_launches_may_run_one_command_past_its_limit() {
+        let timeout = |role, harness| {
+            let command = command(&spec(role, harness), &Config::default());
+            let found = (command.env.iter()).find(|(name, _)| name == BASH_MAX_TIMEOUT_ENV);
+            found.map(|(_, value)| value.to_str().unwrap().parse::<u64>().unwrap())
+        };
+        let limit = crate::candidate::CALL_SECONDS * 1000;
+        assert!(timeout(Role::Reviewer, Harness::Claude).unwrap() > limit);
+        assert_eq!(timeout(Role::Reviewer, Harness::Codex), None);
+        assert_eq!(timeout(Role::Implementer, Harness::Claude), None);
     }
 
     #[test]
