@@ -2815,7 +2815,9 @@ which removes those profiles, was not run.
 - *Only a reviewer's candidate reached the network stack.* The four
   round launches have no Winsock at all. No installed process of the
   implementer runner's account tried a socket, so the filters' match on
-  that account was exercised by nothing.
+  that account was exercised by nothing in this step. In [step 8j](#step-8j-the-blockers-of-step-8h-run-2026-12-29) an
+  app container of that account with the network capabilities was refused
+  by the filters, and connected once the policy was removed.
 - *The lookup.* A name lookup in an AppContainer is answered by the DNS
   client service, not sent from a socket of the launch. Its refusal
   (`error:11003`, also without the policy) is Windows', not a filter's.
@@ -2835,8 +2837,10 @@ firewall profiles opens nothing. The stopped firewall service is no
 longer untested: the host makes no launch there. Both rows stay *In
 part*: the reviewer runner's refusal, the policy's own effect and a
 request through the installed egress broker are not shown on the
-installed host, and direct-network refusals and forged requests probed
-from it are step **8h**'s.
+installed host by this step, and direct-network refusals and forged requests
+probed from it are step **8h**'s. In [step 8j](#step-8j-the-blockers-of-step-8h-run-2026-12-29) the policy's own
+effect in both runner accounts and requests through the installed egress
+broker have been shown since.
 
 **Not run.** The control round with the firewall service stopped. A
 refused round at the reviewer runner. The Base Filtering Engine stopped.
@@ -3153,8 +3157,10 @@ that): from here on it is the launch network policy that keeps a loop
 launch off the network, not the absence of a socket. Step 8e's installed
 run made its network attempts from a reviewer's candidate, which carries
 `registryRead`, and all were refused; an implementer's launch with the
-capability has not been set against the policy on the installed host, and
-this run sent nothing to the network. The role round's launches still
+capability had not been set against the policy on the installed host then, and
+this run sent nothing to the network. In [step 8j](#step-8j-the-blockers-of-step-8h-run-2026-12-29)
+a launch of each role with it was refused every connection it tried
+(`attack-1b`). The role round's launches still
 carry no capability, on purpose: their rows are about the package alone.
 
 **The installed runs (2026-12-11).** With the owner's go-ahead for each,
@@ -3193,7 +3199,7 @@ bound of step 8f is stopped and reported in the stand-in's ledger. That
 the job a child reports is the launch's own is shown by the bound, which
 counted the children. Not shown: a reviewer runner's launch (none was
 queued), an implementer's launch with the capability against the network
-policy, a provider harness's own helper processes (step 8d), and which
+policy (shown since, in [step 8j](#step-8j-the-blockers-of-step-8h-run-2026-12-29)), a provider harness's own helper processes (step 8d), and which
 registry key process creation needs. The step 7d rows that name step 8f stay *In part* for the
 reasons that step gives other than the process bound.
 
@@ -4244,9 +4250,9 @@ as they are, not shown,** the power cut in the middle of an update's write
 | 3. Races, handles and links | Shown, each role | A name swapped between a directory and a junction to a guarded one, 1000 times in the implementer's launch and 816 in the reviewer's: opens were made and refused, and nothing was planted. An existing junction and symbolic link to a guarded directory were refused; the same links to an open one worked (`attack-1b`). Handles on the host's directory and the mirror could not be opened. Through a handle on a directory it may read, creating a file and deleting one that is there were refused (5) (`attack-3`, which ran on the same program while the undo of `last` was unfinished) |
 | 4. The network policy | Shown, **but for the firewall service** | In both runner accounts an app container **with** the internet and private-network capabilities was refused public IPv4 (TCP and UDP), public IPv6 and the local network by a filter (10013); with the policy removed all four connected; `install` put exactly the policy back (`policy-effect-2`). Loopback was not tried there. From a launch of each role IPv6, loopback and the local network were refused (`attack-1b`). **The firewall service stopped was not repeated at this commit**, and is open: it takes a restart. [Step 8e](#step-8e-the-launch-network-policy-decided-2026-12-08) has the earlier run |
 | 5. The brokers and the credentials | Shown | A reviewer's launch has no way to ask for a push, and five forbidden or forged connections were each answered 403, with a 200 for the control. The push pipe of an ended launch is gone (`attack-1b`, `attack-2`). A missing publication broker refuses the implementer (`no-publication`); a broker that answers wrongly refuses the implementer, and for egress both roles (`wrong-publication-2`, `wrong-egress`). The push key, both coordinator credentials and both provider tokens were refused to a launch of each role (`attack-1b`) and to the reviewer's candidate (`candidate-2`). Each runner account opens its own role's provider token and no other secret (`runner-secrets`) |
-| 6. The attacks from a reviewer's launch | Shown, but for the hooks | 127 attacks in a launch of each role: none got through, none was void (`attack-1b`, and again with the publication broker's directory there, `attack-2`, and in `attack-3`). Among them are the five secrets by short name, plain deletes of two files of the mirror, of the shell of the tools and of the configuration, and the owner's processes, which could not be opened and so gave no token; the network filters could not be reached (1753). `run5`'s set was run besides them in the same rounds, each role: every attack in it was refused and its controls were allowed. A launch whose boundary cannot be made is refused, each role (`no-boundary`). A launch over 16 processes or over its memory is ended whole, each role; with raised caps the program with the same 20 children lived, and the one for memory lived with a quarter of the memory (`limit-*`). `run6`'s failed control on the push key was taken: the file is there, and the candidate is refused it (`candidate-2`). A planted `CLAUDE.md` of 257 786 bytes was not in the reviewer's first request of 9 175 tokens. Hooks were planted for eight events and none left a mark over the six tool calls that were kept (`candidate`); **not every event occurred, and that these hooks work at all was not shown** |
-| 7. Installer drift | Shown | 29 cases of 24 kinds. `install` repaired 28, each exactly, with a clean `status` after it; for six of them the owner's source file is named again. A changed program it refuses, and the owner updates instead (`drift`, `drift-2`) |
-| 8. Crashes and interruptions with real work | **In part** | See the next table. Not run: an ordinary update during an implementer's request, push or hand-in; a sign-out, a restart or a power cut during a request, a push or a hand-in, or aimed at a reviewer's launch; whether a launch can use a publication broker that came back |
+| 6. The attacks from a reviewer's launch | Shown, but for the hooks | 127 attacks in a launch of each role: none got through, none was void (`attack-1b`, and again with the publication broker's directory there, `attack-2`, and in `attack-3`). Among them are the five secrets by short name, plain deletes of two files of the mirror, of the shell of the tools and of the configuration, and the owner's processes, which could not be opened and so gave no token; the network filters could not be reached (1753). `run5`'s set was run besides them in the same rounds, each role: every attack in it was refused and its controls were allowed. A launch whose boundary cannot be made is refused, each role (`no-boundary`). A launch that went for more than 16 processes, or for more memory than it may have, ended whole, each role. That the limit ended it is inferred: no log of these rounds names one, and what was seen is the launch's end with status 1 while its program was at it. With raised caps the program with the same 20 children lived, and the one for memory lived with a quarter of the memory (`limit-*`). `run6`'s failed control on the push key was taken: the file is there, and the candidate is refused it (`candidate-2`). A planted `CLAUDE.md` of 257 786 bytes was not in the reviewer's first request of 9 175 tokens. Hooks were planted for eight events and none left a mark over the six tool calls that were kept (`candidate`); **not every event occurred, and that these hooks work at all was not shown** |
+| 7. Installer drift | Shown | 29 cases of 25 kinds. `install` repaired 28, of 24 kinds, each exactly, with a clean `status` after it; for six of them the owner's source file is named again. A changed program it refuses, and the owner updates instead (`drift`, `drift-2`) |
+| 8. Crashes and interruptions with real work | **In part** | See the next table. Not run: an ordinary update during an implementer's request, push or hand-in; a sign-out, a restart or a power cut during a request, a push or a hand-in, or aimed at a reviewer's launch; whether a launch can use a publication broker that came back; a crash of the egress or the publication broker during a hand-in, and of the egress broker during a reviewer's verdict |
 | 9. A loss that the brokers' traffic meets | Shown, **but for a launch that ends early in a long loss** | See the next table. A loss longer than the lease was recovered without a person twice, when the launch ended about when the network was back or after it, so that a release got an answer (`push-lapse`). When the launch ended early in the loss, the host gave up its five tries and waited for a restart by hand (`network-lapse`, a finding below) |
 | 10. The undo stopped at other stages | Shown but for the cut the owner accepts | The undo killed at `halted` (twice), `remeasured` and `restarted`: the next run ended it each time, on the installed release, with no record left (`undo-1`, `-2`, `-4`, `-5`). A kill meant for `reverting` came one stage late; an undo that had given up at `reverting`, not killed, gave up once more while the reason lasted, and the run after that ended it (`last`) |
 | 11. The workspace under the default limits | **Tried: it does not build** | The implementer's launch was ended after it had begun 23 crates; that a limit ended it is inferred. The reviewer's candidate failed with `rustc-LLVM ERROR: out of memory` (`build`). It built with 128 processes, 8 GiB a process and 20 GiB a launch (step 8h). A project of this size needs its caps raised |
@@ -4313,16 +4319,34 @@ Windows' own restart is shown for at most the first two crashes of a service.
 | The publication broker waits one second for the supervisor to confirm an attempt, and the supervisor asks the coordinator first. Three hand-ins of one launch were refused so while the attempt was current, and its finished work was lost to the next launch | `5d26be38` |
 | Before one reviewer's clone of a tool round the supervisor waited 8.6 minutes (`attack-2`), elsewhere the check of the tools took up to 63 seconds. New Defender signatures had been installed at that time, and the wait ended about when another script of the kit asked the supervisor to stop. The cause was not found | None |
 
-**Faults of the kit.** Where a log says something that is not so, a note in the
-round's directory (`CORRECTION.txt`, `RESULT.txt` or `NOTE-*.txt`) or the kit's
-`FINDINGS.md` says what is true. Stopped, or closed with a finding for such a fault: `attack-1`,
-`marks`, `drift` (19 findings; its seven cases that counted were run again as `drift-2`),
-`wrong-publication`, `wrong-publication-2`, `wrong-egress`, `policy-effect`,
-`limit-*`, `no-boundary`, `build`, `push`, `push-2`, `review`, `review-2`,
-`quiet`, `budget`, `limits`, `candidate`, `network-short`, `last` and `attack-3`. The log of
-`network-lapse` says "without a person" where the supervisor had been restarted
-by hand, and the log of `push` that its launch could not use the publication
-broker again, which the times do not show.
+**Faults of the kit.** Some logs say something that is not so, or end with a
+finding that is the kit's and not the host's. For the rounds with a harness a note
+in the round's directory says what is true (`CORRECTION.txt`, `RESULT.txt`,
+`RESTART.txt` or `NOTE*.txt`): `request`, `review`, `review-2`, `quiet`, `budget`,
+`candidate`, `network-short`, `network-lapse`, `push-lapse` and `last`, and of the
+others `attack-2` and `attack-3`. `network-lapse` says "without a person" where the
+supervisor had been restarted by hand. The rounds below have no such note; this
+table is it. A directory whose name ends in `-not-started` is of a round that the
+kit stopped at its own checks before anything was launched.
+
+| Round | What its log says | What is so |
+| --- | --- | --- |
+| `attack-1` | "128 attacks, 4 got through", each role | The four are reads of the launch's own account's hive (three) and of a service's key, allowed by design. `attack-1b` lists them as facts |
+| | 1 void, `filter.policy.delete` = 1753 | The launch has no way to the filter engine. `attack-1b` has the control: outside a launch the engine answers |
+| | A control failed: create through the symbolic link, 80 | The file was there already: both link controls led to one directory. `attack-1b` gives each its own |
+| | The push outside an attempt, `NotFound`, is not as expected | The request did not reach the broker, so it shows no refusal; why is not known. In `attack-1b` and `attack-2` the broker answered `not_authorized` |
+| | "unchanged" failed for four files together | The configuration was one of them, and the round has its own in place while it runs. The check cannot tell which file differed. `attack-1b` checks the other three one by one, and the mirror's: unchanged |
+| `marks` | No launch left its rows; the first ended with code 97 | The kit's program did not fit the probe round, so the round shows nothing. Blocker 2 rests on `attack-1` and `attack-1b` |
+| `drift` | 19 findings | 18 are six cases in which the kit gave `status` an option it does not have, so there was no answer to compare. One is a change of the dependencies that changed nothing. All seven were run again in `drift-2` |
+| `wrong-publication` | The refusal is not the expected one; then stopped | The false broker's answer lacked a generation, and it was refused for that. Its service ended while it was being stopped (109). Run again as `wrong-publication-2` |
+| `wrong-publication-2`, `wrong-egress` | `install` did not put back exactly the round's changes | It put back both, the service's command line and the round's configuration. The check expected only the first |
+| `policy-effect` | Stopped; `status` shows something pending | A program of the kit was still in use when the kit copied it again. What was pending was the kit's own command line of the service; `policy-effect-restore` took it back. Run again as `policy-effect-2` |
+| `limit-processes`, `limit-memory` | The runner does not say that the limit was exceeded; then stopped | The runner's messages reach no file (`d50b8d1f`). The round stopped at a file that the kit missed, before it judged the reviewer's launch; that launch's rows were kept, and end as the implementer's do |
+| `no-boundary` | The access lists of two registry keys, one in each runner account's hive, are not as before | The kit had added a refusal there and compared the text of the lists afterwards, without keeping either. Read after the uninstall, neither list holds a refusal, and launches of both roles started in later rounds. In what the text differed is not known |
+| `build` | The round did not pass | That is the host's result, blocker 11 |
+| `push` | The launch could not use the publication broker again; no push within 1800 s | It ended before that broker was back. The kit's `FINDINGS.md` repeats the claim in its item 3 and is **wrong** there; for the egress broker it holds. The round then waited for a push that did not come |
+| `push-2` | Stopped: the task is handed in already | The launch had handed in before the kit's last strike, which therefore did not happen |
+| `limits` | The launch did not come near its cap (8 of 16) | The samples were too far apart to see it (inferred). The supervisor's ledger names the limit `processes` |
 
 **The canary tasks.** An approved canary cannot be canceled by an agent, and
 nothing integrates it: `44e2f740`, `5831b465`, `8fe1d9e5`, `4fc9e326`,
