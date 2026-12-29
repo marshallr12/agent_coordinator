@@ -15,18 +15,21 @@
 //! own state directory, through `--state-dir`. The CLI does not lock a
 //! session's saved state across processes, so every CLI of one role runs
 //! one at a time ([`ProcessCli::run`]).
-use super::{Api, Cli, CliOutput, CoordinatorSettings};
+use super::{Api, Cli, CliOutput, CoordinatorSettings, Interrupt};
+use crate::service::interrupt::{LOOK, Limit};
 use anyhow::{Context, Result, anyhow};
 use coordinator_client::CoordinatorClient;
 use serde_json::Value;
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::process::Command;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
+use std::time::Duration;
 
 /// The variables the CLI reads its credential from.
 const TOKEN: &str = "AGENT_COORDINATOR_TOKEN";
 const ORIGIN: &str = "AGENT_COORDINATOR_ORIGIN";
+/// How long a read that a claim may depend on still has after a stop.
+const LATE_READ: Duration = Duration::from_secs(5);
 /// The supervisor's own variables a CLI child keeps; every other one is
 /// cleared.
 pub(super) const KEPT: [&str; 6] = ["SystemRoot", "windir", "SystemDrive", "TEMP", "TMP", "PATH"];
@@ -164,6 +167,8 @@ fn write_binding(settings: &CoordinatorSettings) -> Result<()> {
 pub struct ServiceApi {
     client: CoordinatorClient,
     runtime: tokio::runtime::Runtime,
+    /// Gives up the reads for new work once the service was asked to end.
+    interrupt: Interrupt,
 }
 
 impl ServiceApi {
@@ -172,7 +177,30 @@ impl ServiceApi {
         let client = CoordinatorClient::new(origin, token.to_owned(), false)
             .map_err(|error| anyhow!("coordinator client: {error}"))?;
         let runtime = tokio::runtime::Runtime::new().context("start the client runtime")?;
-        Ok(Self { client, runtime })
+        Ok(Self {
+            client,
+            runtime,
+            interrupt: Interrupt::default(),
+        })
+    }
+
+    /// A client of `origin` with a token that is good for nothing.
+    #[cfg(test)]
+    pub(super) fn of_origin(origin: &str) -> Self {
+        Self::new(origin, "test-token").unwrap()
+    }
+
+    /// This client, giving up on `next` at once, and on a reviewer's other
+    /// reads soon, when `interrupt` says to stop. A read of a task or an
+    /// attempt goes on: a launch that is being drained needs it.
+    pub fn interrupted_by(mut self, interrupt: Interrupt) -> Self {
+        self.interrupt = interrupt;
+        self
+    }
+
+    /// Waits for `call` for as long as `limit` allows.
+    fn within<T>(&self, limit: &Limit, call: impl Future<Output = Result<T>>) -> Result<T> {
+        self.runtime.block_on(limit.call(call))
     }
 }
 
@@ -180,7 +208,7 @@ impl Api for ServiceApi {
     fn next(&self, project: &str, exclude: &[String]) -> Result<Value> {
         let held = ("exclude_tasks", exclude);
         let call = crate::shadow::fetch_next(&self.client, project, "implementer", held);
-        self.runtime.block_on(call)
+        self.within(&self.interrupt.at_once(), call)
     }
 
     fn task(&self, project: &str, task: &str) -> Result<Value> {
@@ -217,13 +245,13 @@ impl super::reviews::ReviewApi for ServiceApi {
     fn next_review(&self, project: &str, exclude: &[String]) -> Result<Value> {
         let held = ("exclude_submissions", exclude);
         let call = crate::shadow::fetch_next(&self.client, project, "reviewer", held);
-        self.runtime.block_on(call)
+        self.within(&self.interrupt.at_once(), call)
     }
 
     fn read(&self, project: &str, path: &str) -> Result<Value> {
         let path = format!("/api/v1/projects/{project}/{path}");
         let call = crate::shadow::get_data(&self.client, &path, &[]);
-        self.runtime.block_on(call)
+        self.within(&self.interrupt.closing(LATE_READ), call)
     }
 }
 
@@ -277,16 +305,41 @@ impl ProcessCli {
         if let Some(path) = self.path() {
             command.env("PATH", path);
         }
-        command.stdin(Stdio::piped()).stdout(Stdio::piped());
-        command.stderr(Stdio::piped());
         no_window(&mut command);
         command
+    }
+
+    /// Waits for every other run through the same gate to end, for as long
+    /// as `limit` allows, and asks `limit` once more when it is this run's
+    /// turn: a stop may come during that wait.
+    fn turn(&self, limit: &Limit) -> Result<MutexGuard<'_, ()>> {
+        if limit.is_none() {
+            return Ok(self.gate.lock().unwrap_or_else(PoisonError::into_inner));
+        }
+        loop {
+            let turn = match self.gate.try_lock() {
+                Ok(turn) => Some(turn),
+                Err(TryLockError::Poisoned(turn)) => Some(turn.into_inner()),
+                Err(TryLockError::WouldBlock) => None,
+            };
+            limit.begin()?;
+            if let Some(turn) = turn {
+                return Ok(turn);
+            }
+            std::thread::sleep(LOOK);
+        }
     }
 
     /// Whether this CLI and `other` wait for each other's runs.
     #[cfg(test)]
     pub(super) fn shares_gate_with(&self, other: &ProcessCli) -> bool {
         Arc::ptr_eq(&self.gate, &other.gate)
+    }
+
+    /// Keeps every run of this CLI waiting until the guard is dropped.
+    #[cfg(test)]
+    pub(super) fn hold_gate(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.gate.lock().unwrap()
     }
 }
 
@@ -296,14 +349,20 @@ impl Cli for ProcessCli {
     /// gate to end, so the loop and a launch's own call never change one
     /// session's saved state at once.
     fn run(&self, session: &str, args: &[String], input: &[u8]) -> Result<CliOutput> {
-        let _one_at_a_time = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
-        let shown = self.program.display();
-        let mut child =
-            (self.command(session, args).spawn()).with_context(|| format!("start {shown}"))?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(input).context("write the CLI's input")?;
-        }
-        let output = child.wait_with_output().context("wait for the CLI")?;
+        self.run_within(&Interrupt::default().at_once(), session, args, input)
+    }
+
+    /// A run that is over its limit is ended together with the Git it
+    /// started.
+    fn run_within(
+        &self,
+        limit: &Limit,
+        session: &str,
+        args: &[String],
+        input: &[u8],
+    ) -> Result<CliOutput> {
+        let _one_at_a_time = self.turn(limit)?;
+        let output = limit.output(&mut self.command(session, args), input)?;
         Ok(CliOutput {
             code: output.status.code(),
             stdout: output.stdout,

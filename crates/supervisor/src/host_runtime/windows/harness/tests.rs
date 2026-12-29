@@ -249,7 +249,7 @@ fn unrecorded_tools() -> tempfile::TempDir {
 fn a_harness_build_that_is_not_recorded_is_refused_for_either_role() {
     let dir = unrecorded_tools();
     for role in [Role::Implementer, Role::Reviewer] {
-        let refused = admitted(dir.path(), role, Harness::Claude, &me())
+        let refused = admitted(dir.path(), role, Harness::Claude, &me(), &|| Ok(()))
             .unwrap_err()
             .to_string();
         assert!(
@@ -267,13 +267,20 @@ fn a_harness_build_that_is_not_recorded_is_refused_for_either_role() {
 fn a_missing_harness_and_a_codex_launch_are_refused() {
     let dir = unrecorded_tools();
     for role in [Role::Implementer, Role::Reviewer] {
-        let refused = admitted(dir.path(), role, Harness::Codex, &me())
+        let refused = admitted(dir.path(), role, Harness::Codex, &me(), &|| Ok(()))
             .unwrap_err()
             .to_string();
         assert!(refused.contains("Codex"), "{refused}");
     }
     std::fs::remove_file(dir.path().join(HARNESS)).unwrap();
-    let refused = admitted(dir.path(), Role::Implementer, Harness::Claude, &me()).unwrap_err();
+    let refused = admitted(
+        dir.path(),
+        Role::Implementer,
+        Harness::Claude,
+        &me(),
+        &|| Ok(()),
+    )
+    .unwrap_err();
     assert_eq!(refused.to_string(), "the tool directory has no claude.exe");
 }
 
@@ -281,10 +288,12 @@ fn a_missing_harness_and_a_codex_launch_are_refused() {
 fn a_copy_of_another_program_in_the_tool_directory_is_refused() {
     let dir = unrecorded_tools();
     std::fs::write(dir.path().join(PROGRAM), "an older build").unwrap();
-    let refused = same_program(dir.path(), &me()).unwrap_err().to_string();
+    let refused = same_program(dir.path(), &me(), &|| Ok(()))
+        .unwrap_err()
+        .to_string();
     assert!(refused.contains("is not this program"), "{refused}");
     std::fs::copy(std::env::current_exe().unwrap(), dir.path().join(PROGRAM)).unwrap();
-    same_program(dir.path(), &me()).unwrap();
+    same_program(dir.path(), &me(), &|| Ok(())).unwrap();
 }
 
 #[test]

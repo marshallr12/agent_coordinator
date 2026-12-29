@@ -1,10 +1,12 @@
 //! A review driven through a fake coordinator, CLI and host.
+use super::super::CliOutput;
 use super::*;
 use crate::host_runtime::{LaunchIdentity, Recovery, Removed, StartIntent};
 use crate::run_loop::RunConfig;
 use crate::run_loop::record::LaunchRecord;
 use crate::run_loop::review::ReviewOutcome;
 use crate::service::lifecycle::{Request, Signal};
+use std::cell::Cell;
 use std::sync::Mutex;
 
 /// The candidate ref of the offered submission.
@@ -55,6 +57,25 @@ impl ReviewApi for Offers {
 struct Recording {
     seen: Seen,
     claim: Value,
+    /// Whether a decision loses its answer: it is then held, and every
+    /// other change refused, until `retry`.
+    loses_decision: bool,
+    held: Cell<bool>,
+}
+
+impl Recording {
+    /// The exit code of `args` while a decision may be held.
+    fn code(&self, args: &[String]) -> i32 {
+        let decides = args.get(1).is_some_and(|name| name == "decide");
+        if decides && self.loses_decision {
+            self.held.set(true);
+            return 7;
+        }
+        match args[0].as_str() {
+            "retry" => i32::from(!self.held.take()) * 2,
+            _ => i32::from(self.held.get()) * 2,
+        }
+    }
 }
 
 impl Cli for Recording {
@@ -62,7 +83,7 @@ impl Cli for Recording {
         let input = String::from_utf8_lossy(input);
         let line = format!("cli {} | {input} | {session}", args.join(" "));
         self.seen.lock().unwrap().push(line);
-        let claiming = args[..2] == ["reviews", "claim"];
+        let claiming = args.starts_with(&["reviews".to_owned(), "claim".to_owned()]);
         let answer = if claiming {
             self.claim.clone()
         } else {
@@ -70,7 +91,7 @@ impl Cli for Recording {
         };
         let stdout = serde_json::to_vec(&answer)?;
         Ok(CliOutput {
-            code: Some(0),
+            code: Some(self.code(args)),
             stdout,
             stderr: Vec::new(),
         })
@@ -175,6 +196,7 @@ struct Case {
     looks: u32,
     output: String,
     go_on: bool,
+    loses_decision: bool,
     /// What the host's stop is recorded in.
     signal: Arc<Signal>,
     /// Whether the host removes the launch when asked.
@@ -191,6 +213,7 @@ impl Default for Case {
             looks: 2,
             output,
             go_on: true,
+            loses_decision: false,
             removes: true,
             signal: Arc::default(),
         }
@@ -228,6 +251,8 @@ fn reviewer(case: Case) -> (HostReviewer<Scripted, Recording>, Seen, tempfile::T
     let cli = Recording {
         seen: seen.clone(),
         claim: case.claim,
+        loses_decision: case.loses_decision,
+        held: Cell::default(),
     };
     (HostReviewer::new(host, cli, parts), seen, work)
 }
@@ -355,6 +380,24 @@ fn a_launch_without_a_verdict_releases_the_review() {
 }
 
 #[test]
+fn a_decision_that_got_no_answer_is_sent_again_before_the_release() {
+    let case = Case {
+        loses_decision: true,
+        ..Case::default()
+    };
+    let (mut reviewer, seen, _work) = reviewer(case);
+    review::review(&mut reviewer, &RunConfig::default());
+    let lines = lines(&seen);
+    let asked = lines.iter().filter_map(|line| line.strip_prefix("cli "));
+    let asked: Vec<_> = asked
+        .map(|line| line.split(" --").next().unwrap().trim_end_matches(" | "))
+        .collect();
+    let after = asked.iter().position(|line| *line == "reviews decide");
+    let wanted = ["reviews release", "retry", "reviews release"];
+    assert_eq!(asked[after.unwrap() + 1..], wanted, "{lines:?}");
+}
+
+#[test]
 fn a_host_asked_to_stop_while_it_clones_claims_no_review() {
     let case = Case::default();
     case.signal.request(Request::Stop);
@@ -452,4 +495,14 @@ fn a_claim_reply_that_names_no_attempt_releases_what_the_activity_holds() {
         !lines.iter().any(|line| line.starts_with("host")),
         "a launch ran: {lines:?}"
     );
+}
+
+#[test]
+fn a_clean_clone_that_an_ended_service_left_is_removed_with_the_next_claim() {
+    let (mut reviewer, _seen, work) = reviewer(Case::default());
+    let left = work.path().join("left-behind");
+    std::fs::create_dir(&left).unwrap();
+    std::fs::write(left.join("pack"), b"x").unwrap();
+    review::review(&mut reviewer, &RunConfig::default());
+    assert_eq!(std::fs::read_dir(work.path()).unwrap().count(), 0);
 }

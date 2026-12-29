@@ -32,14 +32,14 @@
 //!
 //! The host keeps the first 64 MiB of a launch's output. A review that
 //! wrote more has lost its verdict, which is at the end, and is released.
+use super::Cli;
 use super::launch_calls::submit::CANDIDATE_REFS;
-use super::{Cli, CliOutput};
 use crate::config::Config;
 use crate::host_runtime::{HostRuntime, Observation};
 use crate::run_loop::review::{self, Review, ReviewClaim, ReviewDriver, Strikes};
 use crate::run_loop::select::Choice;
 use crate::run_loop::{Launch, Suggestion};
-use crate::service::interrupt::Interrupt;
+use crate::service::interrupt::{Interrupt, Limit};
 use anyhow::{Context, Result, bail, ensure};
 use coordinator_core::workflow::ReviewInput;
 use serde_json::{Value, json};
@@ -132,17 +132,11 @@ impl<H: HostRuntime, C: Cli> HostReviewer<H, C> {
         self
     }
 
-    /// Runs the CLI in `session` and parses its JSON, failing with the
-    /// CLI's own error when it did not succeed.
-    fn call(&self, session: Uuid, args: &[String], input: &[u8]) -> Result<Value> {
-        let output: CliOutput = self.cli.run(&session.to_string(), args, input)?;
-        ensure!(
-            output.succeeded(),
-            "{} failed: {}",
-            args[..2.min(args.len())].join(" "),
-            output.failure()
-        );
-        serde_json::from_slice(&output.stdout).context("the CLI printed no JSON")
+    /// Runs the CLI within `limit` in `session` and parses its JSON,
+    /// failing with the CLI's own error when it did not succeed.
+    fn call(&self, limit: &Limit, session: Uuid, args: &[String], input: &[u8]) -> Result<Value> {
+        let output = (self.cli).run_within(limit, &session.to_string(), args, input)?;
+        super::reply(&args[..2.min(args.len())].join(" "), &output)
     }
 
     /// Connects `session` and claims `review` with its pinned revisions,
@@ -154,13 +148,16 @@ impl<H: HostRuntime, C: Cli> HostReviewer<H, C> {
             format!("--harness={HARNESS}"),
             workstation,
         ];
-        self.call(session, &connect, b"")?;
-        self.parts.interrupt.check()?;
-        self.call(session, &claim_args(review, checkout), b"")
+        let interrupt = &self.parts.interrupt;
+        self.call(&interrupt.at_once(), session, &connect, b"")?;
+        let claiming = interrupt.letting_end(super::LATE_CLAIM);
+        self.call(&claiming, session, &claim_args(review, checkout), b"")
     }
 
     /// Releases `attempt` of `activity` in `session` with the handoff
-    /// `summary`.
+    /// `summary`. After a stop it has [`super::LATE_RELEASE`]. A decision
+    /// that got no answer is sent again first ([`super::pending`]); once it
+    /// stands, the service refuses the release.
     fn release(
         &self,
         session: Uuid,
@@ -171,7 +168,17 @@ impl<H: HostRuntime, C: Cli> HostReviewer<H, C> {
         let mut args = activity_args("release", activity, attempt);
         args.push("--input=-".into());
         let body = serde_json::to_vec(&json!({"summary": summary}))?;
-        self.call(session, &args, &body).map(drop)
+        let limit = self.parts.interrupt.closing(super::LATE_RELEASE);
+        let session = session.to_string();
+        let note = |ok: bool, exit: Option<i32>| {
+            eprintln!(
+                "agentc-supervisor windows-service: sent the review session's earlier request \
+                 again: ok={ok} exit={exit:?}"
+            );
+            Ok(())
+        };
+        let output = super::pending::change(&self.cli, &limit, &session, &args, &body, note)?;
+        super::reply("reviews release", &output).map(drop)
     }
 
     /// The attempt a claim `reply` names. A reply that names none may
@@ -264,6 +271,19 @@ impl<H: HostRuntime, C: Cli> HostReviewer<H, C> {
             eprintln!("agentc-supervisor run: review cleanup: {error:#}");
         }
         (self.parts.name)(launch.session_id, None);
+    }
+}
+
+/// Removes every clean clone in `work`. One review is claimed at a time,
+/// so any that is there is done with, or was left by a service that ended
+/// in the middle of a claim. One that cannot be removed is reported, and
+/// tried again with the next review.
+fn clear(work: &Path) {
+    for clone in std::fs::read_dir(work).into_iter().flatten().flatten() {
+        if let Err(error) = std::fs::remove_dir_all(clone.path()) {
+            let clone = clone.path();
+            eprintln!("agentc-supervisor run: remove {}: {error}", clone.display());
+        }
     }
 }
 
@@ -362,8 +382,10 @@ impl<H: HostRuntime, C: Cli> ReviewDriver for HostReviewer<H, C> {
             self.pass_over(&review.submission);
             return Err(unsupported);
         }
+        self.parts.interrupt.check()?;
         let task = api.read(project, &format!("tasks/{}", review.subject))?;
         let session = Uuid::new_v4();
+        clear(&self.parts.work);
         let checkout = self.parts.work.join(session.to_string());
         let made = self
             .parts
@@ -371,7 +393,7 @@ impl<H: HostRuntime, C: Cli> ReviewDriver for HostReviewer<H, C> {
             .make(&checkout)
             .context("clone for the claim");
         let claimed = made.and_then(|()| self.claim_in(review, session, &checkout));
-        let _ = std::fs::remove_dir_all(&checkout);
+        clear(&self.parts.work);
         let (attempt, generation) = self.held_attempt(review, session, &claimed?)?;
         let criteria = task["acceptance_criteria"].as_array();
         let criteria = review::strings(criteria.map_or(&[], |listed| listed));
@@ -409,8 +431,9 @@ impl<H: HostRuntime, C: Cli> ReviewDriver for HostReviewer<H, C> {
             format!("--submission={}", review.submission),
             "--input=-".into(),
         ]);
-        self.call(claim.session, &args, &serde_json::to_vec(&body)?)
-            .map(drop)
+        let limit = self.parts.interrupt.closing(super::LATE_RELEASE);
+        let body = serde_json::to_vec(&body)?;
+        self.call(&limit, claim.session, &args, &body).map(drop)
     }
 
     fn release_review(

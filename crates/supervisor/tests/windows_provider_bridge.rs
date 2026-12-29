@@ -775,7 +775,7 @@ mod harness {
             .admit(&launch)
             .expect("the recorded build is admitted");
         let (tools, role) = (trees.at("tools"), Role::Implementer);
-        let build = harness::admitted(&tools, role, Harness::Claude, program);
+        let build = harness::admitted(&tools, role, Harness::Claude, program, &|| Ok(()));
         for (file, text) in planner.staged(&launch).unwrap() {
             launcher.stage(&id, file, &text).unwrap();
         }

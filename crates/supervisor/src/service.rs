@@ -38,3 +38,4 @@ pub mod startup;
 pub mod stop_reports;
 pub mod supervisor;
 pub mod tool_probe;
+mod tree;

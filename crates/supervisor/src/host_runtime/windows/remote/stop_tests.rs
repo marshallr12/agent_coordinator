@@ -3,6 +3,7 @@
 //! claimed or started, and what was made is cleaned up.
 use super::super::harness::Harnessed;
 use super::super::launcher::LaunchSpec;
+use super::super::pipe::Pipe;
 use super::tests::{Fixed, launch};
 use super::*;
 use crate::config::Config;
@@ -36,7 +37,7 @@ impl Link for Endless {
 }
 
 /// [`Fixed`]'s plan, each launch in a clone.
-struct Cloning;
+pub(super) struct Cloning;
 
 impl Planner for Cloning {
     fn plan(&self, launch: &Launch) -> Result<(LaunchSpec, Command)> {
@@ -52,7 +53,7 @@ impl Planner for Cloning {
 }
 
 /// The machine's own clock.
-struct Real;
+pub(super) struct Real;
 
 impl Pace for Real {
     fn now_ms(&self) -> i64 {
@@ -146,6 +147,27 @@ fn a_stop_in_the_middle_of_the_tool_check_ends_the_preparation() {
 }
 
 #[test]
+fn a_stop_while_the_harness_itself_is_read_ends_the_preparation() {
+    let root = tempfile::tempdir().unwrap();
+    let harness = root
+        .path()
+        .join(crate::host_runtime::windows::harness::HARNESS);
+    let large = std::fs::File::create(harness).unwrap();
+    large.set_len(3 << 30).unwrap();
+    let signal = Arc::new(Signal::default());
+    let limits = Fixed.plan(&launch()).unwrap().0.limits;
+    let role = crate::profile::Role::Implementer;
+    // Without pins only the tools a launch runs are read.
+    let planner = Harnessed::new(role, root.path(), root.path(), limits)
+        .interrupted_by(Interrupt::by(signal.clone()));
+    let asked = stop_soon(&signal);
+    let refused = format!("{:#}", planner.admit(&launch()).unwrap_err());
+    let took = asked.join().unwrap().elapsed();
+    assert!(refused.contains(STOPPING), "{refused}");
+    assert!(took < SOON, "the reading went on for {took:?}");
+}
+
+#[test]
 fn once_the_stop_was_asked_for_nothing_is_prepared_or_started() {
     let (signal, link) = (Arc::new(Signal::default()), Endless::default());
     let interrupt = Interrupt::by(signal.clone());
@@ -157,4 +179,29 @@ fn once_the_stop_was_asked_for_nothing_is_prepared_or_started() {
     assert_eq!(refused, STOPPING);
     assert_eq!(host.prepare(&late).unwrap_err().to_string(), STOPPING);
     assert_eq!(*link.0.borrow(), ["prepare"]);
+}
+
+/// A runner's pipe that is there and whose client is never answered.
+fn silent_runner() -> (Pipe, String, String) {
+    let me = super::super::token::current_user_sid().unwrap();
+    let name = format!("agentc-test-silent-{}", Uuid::new_v4().simple());
+    let pipe = Pipe::create(&name, &me, &me, None).unwrap();
+    (pipe, name, me)
+}
+
+#[test]
+fn a_runner_that_never_answers_is_not_waited_for_long_after_a_stop() {
+    let (_pipe, name, me) = silent_runner();
+    let signal = Arc::new(Signal::default());
+    let mut link = PipeLink::new(&name, &me).interrupted_by(Interrupt::by(signal.clone()));
+    link.late = Duration::from_secs(1);
+    let asked = stop_soon(&signal);
+    let request = json!({"op": "recover"});
+    let given_up = link.ask(&request).unwrap_err();
+    let took = asked.join().unwrap().elapsed();
+    assert_eq!(given_up.to_string(), OVERDUE);
+    assert!(took >= link.late && took < SOON, "waited {took:?}");
+    let again = Instant::now();
+    assert_eq!(link.ask(&request).unwrap_err().to_string(), OVERDUE);
+    assert!(again.elapsed() < link.late, "it was asked again");
 }

@@ -17,11 +17,12 @@
 //! refusal while the launch still waits for its answer.
 use super::launch_calls::submit::CANDIDATE_REFS;
 use super::launch_calls::{Candidates, Published};
-use crate::service::interrupt::Interrupt;
+use crate::service::interrupt::{Interrupt, Limit};
 use anyhow::{Context, Result, bail, ensure};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 /// Clean clones of one repository at `branch`, for the CLI's check of a
 /// candidate before a review is claimed.
@@ -39,6 +40,8 @@ impl super::reviews::Checkouts for CleanClones {
 
 /// The ref a candidate is fetched to in the host's repository.
 const FETCHED: &str = "refs/agentc/fetched";
+/// How long a short step inside the store may still take after a stop.
+const LOCAL_GIT: Duration = Duration::from_secs(5);
 /// How long a transfer may stall before Git gives up on it.
 const STALL_SECONDS: &str = "30";
 
@@ -141,9 +144,31 @@ impl RemoteCandidates {
         command
     }
 
-    /// Runs Git in the store and returns its trimmed output.
+    /// Runs Git in the store and returns its trimmed output. A stop kills
+    /// it at once: right for what waits for the remote.
     pub(super) fn git(&self, arguments: &[&str]) -> Result<String> {
-        let output = self.interrupt.output(self.command().args(arguments));
+        self.run(&self.interrupt.at_once(), arguments)
+    }
+
+    /// As [`Self::git`] for a short step inside the store. One that is
+    /// running when the stop comes may end by itself: a Git that is killed
+    /// while it writes a setting or a ref leaves its lock file, and nothing
+    /// could write that setting or ref again.
+    pub(super) fn local(&self, arguments: &[&str]) -> Result<String> {
+        self.run(&self.interrupt.letting_end(LOCAL_GIT), arguments)
+    }
+
+    /// Removes the ref `name`, after a stop too: nothing else would.
+    pub(super) fn drop_ref(&self, name: &str) {
+        let limit = self.interrupt.closing(LOCAL_GIT);
+        if let Err(error) = self.run(&limit, &["update-ref", "-d", name]) {
+            eprintln!("agentc-supervisor: remove the fetched ref {name}: {error:#}");
+        }
+    }
+
+    /// Runs Git in the store within `limit`.
+    fn run(&self, limit: &Limit, arguments: &[&str]) -> Result<String> {
+        let output = limit.output(self.command().args(arguments), b"");
         let output = output.context("run git")?;
         if !output.status.success() {
             bail!(
@@ -188,7 +213,7 @@ impl RemoteCandidates {
     pub(super) fn prepare(&self) -> Result<()> {
         if !self.store.join("HEAD").is_file() {
             std::fs::create_dir_all(&self.store).context("make the candidate store")?;
-            self.git(&["init", "--bare", "--quiet", "."])?;
+            self.local(&["init", "--bare", "--quiet", "."])?;
         }
         Ok(())
     }
@@ -211,12 +236,12 @@ impl RemoteCandidates {
     fn read(&self, reference: &str, base: &str) -> Result<Published> {
         self.prepare()?;
         self.fetch(reference, FETCHED)?;
-        let id = |what: &str| self.git(&["rev-parse", "--verify", what]);
+        let id = |what: &str| self.local(&["rev-parse", "--verify", what]);
         let revision = id(&format!("{FETCHED}^{{commit}}"))?;
         let tree = id(&format!("{FETCHED}^{{tree}}"))?;
         ensure!(revision != base, "the candidate is the clone's own commit");
         let built_on = ["merge-base", "--is-ancestor", base, &revision];
-        self.git(&built_on)
+        self.local(&built_on)
             .context("the candidate is not built on the clone's commit")?;
         Ok(Published { revision, tree })
     }
@@ -246,7 +271,7 @@ impl Candidates for RemoteCandidates {
             "{base:?} is not a commit id"
         );
         let read = self.read(reference, base);
-        let _ = self.git(&["update-ref", "-d", FETCHED]);
+        self.drop_ref(FETCHED);
         read
     }
 }
@@ -254,7 +279,10 @@ impl Candidates for RemoteCandidates {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::service::lifecycle::{Request, Signal};
     use std::process::Command;
+    use std::sync::Arc;
+    use std::time::Instant;
 
     /// Runs Git in `directory` with a fixed identity and returns its
     /// trimmed output.
@@ -298,6 +326,75 @@ mod tests {
         ];
         git(&work, &["push", "--quiet", url, &pushed[0], &pushed[1]]);
         (bare, base, Published { revision, tree })
+    }
+
+    /// A Git in `dir` that notes that it began, takes about two seconds and
+    /// notes that it ended.
+    fn unhurried(dir: &Path) -> PathBuf {
+        let file = |name: &str| dir.join(name).display().to_string();
+        let (began, ended) = (file("began"), file("ended"));
+        let (name, script) = if cfg!(windows) {
+            let wait = "@ping -n 3 127.0.0.1 >nul";
+            let line = format!("@echo x>\"{began}\"\r\n{wait}\r\n@echo x>\"{ended}\"\r\n");
+            ("git.cmd", line)
+        } else {
+            let line = format!("echo x >'{began}'\nsleep 2\necho x >'{ended}'\n");
+            ("git.sh", format!("#!/bin/sh\n{line}"))
+        };
+        let program = dir.join(name);
+        std::fs::write(&program, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let all = std::fs::Permissions::from_mode(0o755);
+            std::fs::set_permissions(&program, all).unwrap();
+        }
+        program
+    }
+
+    /// Runs `step` with a Git during which the service is asked to stop, and
+    /// says whether that Git came to its own end.
+    fn stopped_during(step: impl Fn(&RemoteCandidates) -> Result<String>) -> bool {
+        let dir = tempfile::tempdir().unwrap();
+        let signal = Arc::new(Signal::default());
+        let store = RemoteCandidates::new("unused", dir.path())
+            .with_git(&unhurried(dir.path()))
+            .interrupted_by(Interrupt::by(signal.clone()));
+        let began = dir.path().join("began");
+        let asker = std::thread::spawn(move || {
+            let since = Instant::now();
+            while !began.exists() && since.elapsed() < Duration::from_secs(30) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            signal.request(Request::Stop);
+        });
+        let ran = step(&store);
+        asker.join().unwrap();
+        let ended = dir.path().join("ended").exists();
+        assert_eq!(ran.is_ok(), ended, "{ran:?}");
+        assert!(step(&store).is_err(), "nothing more begins after the stop");
+        ended
+    }
+
+    #[test]
+    fn a_stop_lets_a_step_inside_the_store_end_but_not_a_transfer() {
+        assert!(stopped_during(|store| store.local(&["config"])));
+        assert!(!stopped_during(|store| store.git(&["fetch"])));
+    }
+
+    #[test]
+    fn a_fetched_ref_is_removed_after_a_stop_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, base, _) = remote(dir.path());
+        let work = dir.path().join("work");
+        git(&work, &["update-ref", FETCHED, &base]);
+        let signal = Arc::new(Signal::default());
+        let store =
+            RemoteCandidates::new("unused", &work).interrupted_by(Interrupt::by(signal.clone()));
+        signal.request(Request::Stop);
+        assert!(store.local(&["rev-parse", FETCHED]).is_err());
+        store.drop_ref(FETCHED);
+        assert_eq!(git(&work, &["for-each-ref", FETCHED]), "");
     }
 
     #[test]
