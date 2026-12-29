@@ -404,6 +404,7 @@ impl<H: HostRuntime, C: Cli> ReviewDriver for HostReviewer<H, C> {
             criteria,
             submission,
             choice: choice.clone(),
+            lease: None,
         })
     }
 

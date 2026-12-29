@@ -1212,9 +1212,13 @@ reviewer contract (`crates/supervisor/contracts/reviewer.md`) with the
 criteria and submission as JSON data whose `<` are escaped, then the base
 revision's instruction files. The reviewer launch gets no coordinator
 credential. While it runs, the supervisor renews the review's lease at the
-service's cadence. The launch is killed after 90 minutes, ten minutes before a
-lease that could not be renewed runs out, or at once when the service says the
-review is no longer this reviewer's; the review is then released.
+service's cadence, trying a failed renewal again after a minute. The launch is
+killed after 90 minutes, or at once when the service says the review is no
+longer this reviewer's. It is also killed before the lease the service last
+granted, at the claim or at a renewal, can run out: ten minutes before, or with
+a quarter of the time left when that lease had less than 40 minutes to run. The
+review is then released. A renewal the service never answered is sent again
+before the verdict or the release.
 
 The reviewer judges the in-launch gate (formatter, linter and tests) with
 each nested-sandbox skip reported as skipped. Any other failure is a finding

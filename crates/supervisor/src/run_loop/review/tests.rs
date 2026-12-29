@@ -83,6 +83,7 @@ impl ReviewDriver for Fake {
             criteria: vec!["tests pass".into(), "docs updated".into()],
             submission: self.submission.clone(),
             choice: choice.clone(),
+            lease: None,
         })
     }
 

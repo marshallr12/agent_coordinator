@@ -10,7 +10,7 @@ use super::live;
 use super::live_evidence::{self, Caps, Target};
 use super::review::{self, Review, ReviewClaim, ReviewDriver, Strikes};
 use super::review_cost::{self, ReviewLaunch};
-use super::review_lease::{MAX_REVIEW, Renewal, ReviewLease};
+use super::review_lease::{ClaimedLease, MAX_REVIEW, Renewal, ReviewLease};
 use super::rooted;
 use super::select::{self, Choice, Mode};
 use crate::clone;
@@ -88,6 +88,36 @@ fn stop_reason(
     keep(elapsed).err()
 }
 
+/// The CLI's exit code when it refuses a command by itself.
+const LOCAL_EXIT: i32 = 2;
+
+/// Runs `change`, the verdict or a release. The CLI refuses either while it
+/// holds a renewal the service never answered ([`LOCAL_EXIT`]); `retry` then
+/// sends that renewal again, and the change is run once more.
+fn after_pending(
+    mut change: impl FnMut() -> Result<Output>,
+    retry: impl FnOnce() -> Result<Output>,
+) -> Result<Output> {
+    let first = change()?;
+    if first.status.code() != Some(LOCAL_EXIT) {
+        return Ok(first);
+    }
+    retry()?;
+    change()
+}
+
+/// The JSON a finished CLI printed for `args`; an error if it failed.
+fn reply(args: &[String], output: &Output) -> Result<Value> {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    ensure!(
+        output.status.success(),
+        "{} failed: {}",
+        args.join(" "),
+        stderr.trim()
+    );
+    serde_json::from_slice(&output.stdout).context("the CLI printed no JSON")
+}
+
 /// The largest final output read back from a launch.
 const MAX_OUTPUT: u64 = 64 * 1024 * 1024;
 
@@ -153,15 +183,18 @@ impl LiveReviewer {
     /// Runs the coordinator CLI as root in the review's own session with the
     /// reviewer principal's home, `input` on standard input; its JSON output.
     fn cli(&self, session: Uuid, args: &[String], input: &[u8]) -> Result<Value> {
-        let output = self.cli_output(session, args, input)?;
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        ensure!(
-            output.status.success(),
-            "{} failed: {}",
-            args.join(" "),
-            stderr.trim()
-        );
-        serde_json::from_slice(&output.stdout).context("the CLI printed no JSON")
+        reply(args, &self.cli_output(session, args, input)?)
+    }
+
+    /// [`Self::cli`] for the verdict or a release, past a renewal the CLI
+    /// still holds ([`after_pending`]).
+    fn cli_after_renewals(&self, session: Uuid, args: &[String], input: &[u8]) -> Result<Value> {
+        let retry = ["--json".into(), "retry".into()];
+        let output = after_pending(
+            || self.cli_output(session, args, input),
+            || self.cli_output(session, &retry, b""),
+        )?;
+        reply(args, &output)
     }
 
     /// As [`Self::cli`], but the finished CLI's status and whatever it printed.
@@ -197,15 +230,6 @@ impl LiveReviewer {
         match self.cli_output(claim.session, &args, b"") {
             Ok(output) => Renewal::of(&output),
             Err(error) => Renewal::Failed(format!("{error:#}")),
-        }
-    }
-
-    /// Sends again a renewal the service never answered: while the CLI holds
-    /// one it refuses the session's verdict or release.
-    fn settle_renewal(&self, claim: &ReviewClaim) {
-        let args = ["--json".into(), "retry".into()];
-        if let Err(error) = self.cli(claim.session, &args, b"") {
-            eprintln!("agentc-supervisor run: settle the review's renewal: {error:#}");
         }
     }
 
@@ -349,15 +373,12 @@ impl LiveReviewer {
     /// group after [`MAX_REVIEW`], on a stop request or when the review's
     /// lease cannot be kept.
     fn run_launch(&self, paths: &Paths, review: &Review, claim: &ReviewClaim) -> Result<()> {
+        let claimed = claim.lease.context("the claim kept no lease")?;
         let mut child = self.spawn_launch(paths, claim)?;
-        let mut lease = ReviewLease::default();
+        let mut lease = ReviewLease::claimed(claimed.left, claimed.asked.elapsed());
         let mut beat = || self.beat(review, claim);
         let mut keep = |ran| lease.keep(ran, &mut || self.renew(claim));
-        let ended = wait_beating(&mut child, MAX_REVIEW, Waits::LIVE, &mut beat, &mut keep);
-        if lease.unsettled() {
-            self.settle_renewal(claim);
-        }
-        ended
+        wait_beating(&mut child, MAX_REVIEW, Waits::LIVE, &mut beat, &mut keep)
     }
 
     /// Starts `launch-root` for the review in a process group of its own.
@@ -476,7 +497,7 @@ impl LiveReviewer {
         let mut args = Self::activity_args("release", activity, attempt.0, attempt.1);
         args.push("--input=-".into());
         let body = serde_json::to_vec(&json!({"summary": summary}))?;
-        self.cli(session, &args, &body).map(drop)
+        self.cli_after_renewals(session, &args, &body).map(drop)
     }
 }
 
@@ -542,6 +563,7 @@ impl ReviewDriver for LiveReviewer {
         let checkout = verdict_home(&self.config)
             .join("checkouts")
             .join(session.to_string());
+        let asked = Instant::now();
         let claimed = self
             .checkout(&checkout)
             .and_then(|()| self.claim_in(review, session, &checkout, choice));
@@ -551,7 +573,8 @@ impl ReviewDriver for LiveReviewer {
         let release = |attempt: &str, generation| {
             self.release_attempt(session, &review.activity, (attempt, generation), summary)
         };
-        let (attempt, generation) = held_attempt(&claimed?, lookup, release)?;
+        let claimed = claimed?;
+        let (attempt, generation) = held_attempt(&claimed, lookup, release)?;
         Ok(ReviewClaim {
             attempt,
             generation,
@@ -559,6 +582,7 @@ impl ReviewDriver for LiveReviewer {
             criteria: review::strings(task["acceptance_criteria"].as_array().map_or(&[], |v| v)),
             submission,
             choice: choice.clone(),
+            lease: Some(ClaimedLease::of(&claimed, asked)),
         })
     }
 
@@ -599,7 +623,7 @@ impl ReviewDriver for LiveReviewer {
             format!("--submission={}", review.submission),
             "--input=-".into(),
         ]);
-        self.cli(claim.session, &args, &serde_json::to_vec(&body)?)
+        self.cli_after_renewals(claim.session, &args, &serde_json::to_vec(&body)?)
             .map(drop)
     }
 
@@ -943,6 +967,43 @@ mod tests {
         let result = wait_beating(&mut child, MAX_REVIEW, waits, &mut || {}, &mut keep);
         assert!(format!("{:#}", result.unwrap_err()).ends_with("its review was lost"));
         assert!(started.elapsed() < Duration::from_secs(20));
+    }
+
+    /// [`after_pending`] over a change that exits with each of `codes` in
+    /// turn: the last exit code, and the calls made in order.
+    fn settled(codes: &[i32]) -> (Option<i32>, Vec<&'static str>) {
+        use std::os::unix::process::ExitStatusExt;
+        let exited = |code: i32| Output {
+            status: std::process::ExitStatus::from_raw(code << 8),
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        };
+        let calls = std::cell::RefCell::new(Vec::new());
+        let mut codes = codes.iter();
+        let change = || {
+            calls.borrow_mut().push("change");
+            Ok(exited(*codes.next().unwrap()))
+        };
+        let retry = || {
+            calls.borrow_mut().push("retry");
+            Ok(exited(0))
+        };
+        let code = after_pending(change, retry).unwrap().status.code();
+        (code, calls.into_inner())
+    }
+
+    #[test]
+    fn an_unanswered_renewal_is_sent_again_before_the_verdict_or_release() {
+        let resent = vec!["change", "retry", "change"];
+        assert_eq!(settled(&[LOCAL_EXIT, 0]), (Some(0), resent.clone()));
+        assert_eq!(
+            settled(&[LOCAL_EXIT, LOCAL_EXIT]),
+            (Some(LOCAL_EXIT), resent)
+        );
+        // Done, or refused by the service: nothing is held.
+        for code in [0, 5, 7] {
+            assert_eq!(settled(&[code]), (Some(code), vec!["change"]));
+        }
     }
 
     #[test]
