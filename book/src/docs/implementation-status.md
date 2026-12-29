@@ -748,7 +748,8 @@ defined by [PLAN.md](../PLAN.md); this document records current behavior.
   project settings). Later tasks are created `planned`; the response, task views
   (`held_by_limit`), digest (`held_agent_tasks`, each with its `not_before`) and dashboard
   name the limit. The service admits held supervisor-eligible tasks oldest first once a new
-  ISO week has started; held human-delivered ones wait for a human. An agent's
+  ISO week has started; held human-delivered ones wait for a human, and clearing a held
+  task's schedule ends the hold so that it stays planned. An agent's
   human-delivered mark on an open task, or a granted agent's edit opening a planned one,
   needs a place of the limit. The dashboard shows a held badge in the queue and on task
   detail, lists the held tasks in the digest and gives a human a Release button that reads

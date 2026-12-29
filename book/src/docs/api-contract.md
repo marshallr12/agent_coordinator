@@ -369,8 +369,8 @@ longer planned.
 read shows it (`null` when none) beside `not_before_by`, the principal who set it. Set,
 change or clear it with the task `PATCH` (`TaskEdit`, also `agent-coordinator tasks edit`
 and MCP `coordinator_task_edit`): `"not_before": "2026-12-01T09:00:00Z"` sets it, `null`
-clears it and leaves the task planned, and omitting the field keeps the current schedule
-and old saved request fingerprints. A time that does not parse is `invalid_request`
+clears it and leaves the task planned (ending a budget hold, see *Held tasks*), and omitting
+the field keeps the current schedule and old saved request fingerprints. A time that does not parse is `invalid_request`
 (400); a non-null `not_before` together with `"planned": false` is
 `not_before_requires_planned` (409), because admitting the task by hand ends its schedule.
 Only a human may set, change or clear `not_before` on a human-origin or service-origin
@@ -497,8 +497,10 @@ clears the hold in the same transaction, so a restart admits nothing twice. Thos
 not fit stay held until a later week; raising a limit does not admit them sooner. A held
 task with a `not_before` follows its schedule instead (above). A held human-delivered task
 stays `planned` until a human edits it to `planned: false`, or gives it a new `not_before`,
-which ends the hold and applies the limit again at that time. Cancel or archive a held
-task that should not run.
+which ends the hold and applies the limit again at that time. Clearing the `not_before` of a
+held task (`"not_before": null`) ends the hold too, whether the task was held at creation or
+when its schedule came due: it stays `planned`, `held_by_budget` is false, and the service
+does not admit it at a later week. Cancel or archive a held task that should not run.
 
 **Changing the mark, and agent edits.** A place once taken is not given back. When an agent
 session marks an open task `human_delivered`, the task takes a place of the human-delivered

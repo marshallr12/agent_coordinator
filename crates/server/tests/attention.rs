@@ -3056,6 +3056,84 @@ async fn a_granted_agent_cannot_open_or_schedule_past_a_limit() {
 }
 
 #[tokio::test]
+async fn clearing_a_schedule_leaves_the_task_planned() {
+    let f = Fixture::new().await;
+    let p = f.project("clear").await;
+    f.limits(&p, json!(1), json!(1)).await;
+    let parked = [false, true]
+        .map(|human_delivered| json!({"planned":true,"human_delivered":human_delivered}));
+    let mut cleared = Vec::new();
+    for extra in parked {
+        cleared.push(f.create_task(&f.a, &p, "Parked", extra).await);
+        assert_eq!(cleared.last().unwrap()["held_by_budget"], false);
+    }
+    f.admitted(&p, 1).await;
+    f.admitted_human_delivered(&p, 1).await;
+    // One held at creation, which a human then schedules later and clears.
+    cleared.push(f.create_task(&f.a, &p, "Held", json!({})).await);
+
+    let at = f.now() + HOUR;
+    for (task, not_before) in cleared.iter().zip([at, at, at + 30 * DAY]) {
+        let current = f.read_task(&f.admin, &p, task).await;
+        let schedule = json!({"not_before":coordinator_core::timestamp(not_before)});
+        f.ok(
+            &f.admin,
+            "PATCH",
+            &Fixture::task_path(&p, task),
+            Fixture::edit_body(&current, schedule),
+        )
+        .await;
+    }
+    f.clock.0.fetch_add(HOUR, Ordering::SeqCst);
+    for task in &cleared {
+        let held = f.read_task(&f.admin, &p, task).await;
+        assert_eq!(held["held_by_budget"], true, "{held}");
+        let after = f
+            .ok(
+                &f.admin,
+                "PATCH",
+                &Fixture::task_path(&p, task),
+                Fixture::edit_body(&held, json!({"not_before":null})),
+            )
+            .await;
+        assert_eq!(after["held_by_budget"], false, "{after}");
+    }
+
+    f.next_week().await;
+    for task in &cleared {
+        let task = f.read_task(&f.admin, &p, task).await;
+        assert_eq!(task["lifecycle"], "planned", "{task}");
+        assert_eq!(task["held_by_budget"], false, "{task}");
+    }
+    assert_eq!(f.used(&p).await, (0, 0));
+}
+
+#[tokio::test]
+async fn an_archived_project_keeps_its_limits() {
+    let f = Fixture::new().await;
+    let p = f.project("archived-limits").await;
+    sqlx::query("UPDATE projects SET archived_at=1 WHERE id=?")
+        .bind(&p)
+        .execute(&f.state.pool)
+        .await
+        .unwrap();
+    let path = format!("/api/v1/projects/{p}/admission-budget");
+    let (status, refused) = f
+        .call(
+            &f.admin,
+            "PUT",
+            &path,
+            json!({"human_delivered":1,"supervisor_eligible":1}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["error"]["code"], "project_archived", "{refused}");
+    let unchanged = f.ok(&f.admin, "GET", &path, Value::Null).await;
+    assert_eq!(unchanged["human_delivered"]["override"], Value::Null);
+    assert_eq!(unchanged["supervisor_eligible"]["override"], Value::Null);
+}
+
+#[tokio::test]
 async fn the_split_budget_migration_keeps_places_and_holds_by_their_mark() {
     let f = Fixture::new().await;
     let p = f.project("split-migration").await;
@@ -3064,6 +3142,29 @@ async fn the_split_budget_migration_keeps_places_and_holds_by_their_mark() {
     f.limits(&p, json!(0), json!(0)).await;
     let held = f.create_task(&f.a, &p, "Held", json!({})).await;
     let held_by_hand = f.human_delivered(&p, "Held by hand").await;
+    // A held task whose schedule a human cleared, and one whose schedule a human moved.
+    let parked = f.create_task(&f.a, &p, "Cleared", json!({})).await;
+    let moved = f.create_task(&f.a, &p, "Moved", json!({})).await;
+    for (task, then) in [(&parked, None), (&moved, Some(f.now() + 2 * HOUR))] {
+        for not_before in [Some(f.now() + HOUR), then] {
+            let current = f.read_task(&f.admin, &p, task).await;
+            let schedule = json!({"not_before":not_before.map(coordinator_core::timestamp)});
+            f.ok(
+                &f.admin,
+                "PATCH",
+                &Fixture::task_path(&p, task),
+                Fixture::edit_body(&current, schedule),
+            )
+            .await;
+        }
+    }
+    // The older service kept the hold when the schedule was cleared.
+    sqlx::query("UPDATE tasks SET budget_held_at=? WHERE id=?")
+        .bind(f.now())
+        .bind(parked["id"].as_str().unwrap())
+        .execute(&f.state.pool)
+        .await
+        .unwrap();
 
     // Rows as the single budget left them: one place column, no limit names.
     let mut c = f.state.pool.acquire().await.unwrap();
@@ -3089,6 +3190,8 @@ async fn the_split_budget_migration_keeps_places_and_holds_by_their_mark() {
         (&by_hand, Value::Null),
         (&held, json!("supervisor_eligible")),
         (&held_by_hand, json!("human_delivered")),
+        (&parked, Value::Null),
+        (&moved, json!("supervisor_eligible")),
     ] {
         assert_eq!(f.read_task(&f.a, &p, task).await["held_by_limit"], limit);
     }

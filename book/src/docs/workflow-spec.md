@@ -242,12 +242,16 @@ integrator may not. Otherwise the service settings apply:
 every unclassed agent task of that kind. The older
 `COORDINATOR_AGENT_TASK_WEEKLY_BUDGET` stands in for whichever of the two is not
 set, so an upgrade never raises the limit a deployment chose for either kind.
+The two are counted apart, so such a deployment can admit up to that number of
+each.
 
 A held supervisor-eligible task is admitted by the service once a new ISO week
 has started, oldest first, up to that week's limit, and only once. A held
 human-delivered task waits for a human, who releases it (`planned: false`) or
 schedules it. A held task that carries a `not_before` follows its schedule: it is
-tried again after each ISO week starts, unless it is human-delivered.
+tried again after each ISO week starts, unless it is human-delivered. Clearing
+that schedule ends the hold, also for a task held at creation: the task stays
+planned until a human admits or schedules it, and no new week admits it.
 
 Changing `human_delivered` is no way around either limit. A place once taken is
 not given back; an agent that marks an open task human-delivered needs a place of

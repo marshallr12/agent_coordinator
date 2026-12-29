@@ -2076,7 +2076,10 @@ async fn edit_task(
         && current.human_delivered
         && schedule_changed
         && scheduled.is_some();
-    if !input.planned || rescheduled {
+    // Clearing a schedule parks the task. A hold left behind would let the service admit it at
+    // the next ISO week.
+    let unscheduled = schedule_changed && scheduled.is_none();
+    if !input.planned || rescheduled || unscheduled {
         sqlx::query("UPDATE tasks SET budget_held_at=NULL WHERE id=?")
             .bind(&id)
             .execute(&mut *m.tx)

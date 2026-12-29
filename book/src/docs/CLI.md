@@ -1664,9 +1664,10 @@ planned tasks may be edited, subject to workflow and policy checks. Changing
 A task edit may also carry `"not_before": "2026-12-01T09:00:00Z"` (RFC 3339) to schedule
 a planned task: once that time passes the service opens it by itself, with no admission
 or claim, and records the opening as a task revision and a `task.opened_by_schedule`
-event. `"not_before": null` clears the schedule and leaves the task planned; omitting the
-field keeps it. `tasks show` prints `not_before` and `not_before_by`. Only a human may
-set, change or clear it on a human-origin task (an agent gets `task_schedule_human_only`);
+event. `"not_before": null` clears the schedule and leaves the task planned, ending a
+budget hold so that no new week admits it; omitting the field keeps it. `tasks show`
+prints `not_before` and `not_before_by`. Only a human may set, change or clear it on a
+human-origin task (an agent gets `task_schedule_human_only`);
 a scheduled agent-origin task over its weekly limit is held, and a supervisor-eligible
 one is retried the next ISO week while a human-delivered one waits for a human. It cannot be combined with `"planned": false`.
 

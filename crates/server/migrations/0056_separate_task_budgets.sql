@@ -17,6 +17,13 @@ ALTER TABLE projects ADD COLUMN supervisor_task_weekly_limit INTEGER
 -- marked for.
 UPDATE tasks SET budget_human_admitted_at=budget_admitted_at, budget_admitted_at=NULL
     WHERE human_delivered=1 AND budget_admitted_at IS NOT NULL;
+-- Clearing the schedule of a held task parks it, but the service used to keep
+-- the hold. End those holds, so that a new week does not admit the task.
+UPDATE tasks SET budget_held_at=NULL
+    WHERE budget_held_at IS NOT NULL AND lifecycle='planned' AND not_before IS NULL
+    AND id IN (SELECT record_id FROM events WHERE kind='task.edited'
+        AND json_extract(data_json,'$.previous_not_before') IS NOT NULL
+        AND json_extract(data_json,'$.not_before') IS NULL);
 UPDATE tasks SET budget_held_limit=CASE WHEN human_delivered=1 THEN 'human_delivered' ELSE 'supervisor_eligible' END
     WHERE budget_held_at IS NOT NULL;
 

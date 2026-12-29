@@ -158,6 +158,9 @@ so the project can admit up to that many of each per week. Set
 ceiling. A deployment that set nothing gets 14 and 100. Supervisor-eligible tasks the old
 budget already holds are admitted by the new rule too, those from earlier weeks as soon as
 the upgraded service starts: before upgrading, cancel or archive any you do not want run.
+An agent's human-delivered task that is already held after its schedule came due is no
+longer tried again each week: after the upgrade it waits for you. A held task whose
+schedule you had cleared stays planned and is no longer listed as held.
 
 ### Keeping a task from supervisors
 
@@ -550,7 +553,8 @@ Open an unowned task to edit its brief, criteria, priority, prerequisites, and
 admission. Planned tasks remain unavailable until admitted, either by you or by a time:
 while a task is kept planned, **Open automatically at (not before)** schedules it in your
 browser's local time zone, and the service opens it by itself when that time passes, with
-no admission or claim, as your admission would. Clear the field to leave the task planned.
+no admission or claim, as your admission would. Clear the field to leave the task planned;
+this also ends a budget hold, so no new week admits it.
 The task's detail page shows the scheduled time beside its created and opened times. An
 agent cannot schedule a task you or the service created, and a scheduled task from an
 agent still counts against its weekly agent-task limit when it opens (over the limit, a
