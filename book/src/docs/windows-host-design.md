@@ -5533,8 +5533,8 @@ The time Windows allows is 120 seconds, so the limits are as they were. The
 supervisor needs its drain of 30 seconds, up to 10 to see the launch end, and
 the release. The runner removes no launch at preshutdown: removing a large
 build tree could take longer than Windows waits. It refuses that request, and
-its next start removes what has ended, as before. The supervisor keeps the
-record of a task's launch until then. A `[run] drain_seconds` set to 50 or more leaves it too little
+its next start removes what has ended, as before. The refusal is logged and
+does not hold up the release of a task or a review. A `[run] drain_seconds` set to 50 or more leaves it too little
 time, and the release then waits for recovery as before. An ordinary stop of a
 runner does not wait for its client: the supervisor is stopped first there.
 Ordering the services was not chosen, since Windows applies such an order to
