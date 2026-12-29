@@ -169,6 +169,14 @@ fn a_task_that_cannot_be_read_is_tried_again_later() {
 }
 
 #[test]
+fn a_detail_that_does_not_say_how_the_task_stands_settles_the_attempt() {
+    let unsaid = json!({"revision": 7, "attempts": [{"id": "a1", "generation": 2}]});
+    for detail in [json!({}), unsaid] {
+        assert!(matches!(standing(&detail, &lease()), Standing::Settled(_)));
+    }
+}
+
+#[test]
 fn a_recovery_step_whose_answer_was_lost_keeps_the_launch_for_another_try() {
     let steps = [ok(json!({})), ok(recovery()), ok(json!({})), ok(json!({}))];
     for lost in 0..steps.len() {

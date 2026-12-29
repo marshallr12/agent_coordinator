@@ -204,6 +204,28 @@ pub(crate) async fn fetch_next(
     get_data(client, &path, &query).await
 }
 
+/// The service refused a read for good: asking again changes nothing.
+#[derive(Debug)]
+pub(crate) struct ReadRefused(pub(crate) String);
+
+impl std::fmt::Display for ReadRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ReadRefused {}
+
+/// The error of a read answered with `status`: [`ReadRefused`] unless the
+/// service may answer otherwise later.
+fn read_error(status: u16, text: String) -> anyhow::Error {
+    match status {
+        408 | 429 => anyhow::anyhow!(text),
+        400..=499 => ReadRefused(text).into(),
+        _ => anyhow::anyhow!(text),
+    }
+}
+
 /// GETs `path` and returns the envelope's `data`, or the service error code.
 pub(crate) async fn get_data(
     client: &CoordinatorClient,
@@ -216,7 +238,8 @@ pub(crate) async fn get_data(
         .map_err(|error| anyhow::anyhow!("GET {path}: {error}"))?;
     if response.status != 200 {
         let code = response.body["error"]["code"].as_str().unwrap_or("unknown");
-        bail!("GET {path}: HTTP {} {code}", response.status);
+        let text = format!("GET {path}: HTTP {} {code}", response.status);
+        return Err(read_error(response.status, text));
     }
     Ok(response.body["data"].clone())
 }
@@ -384,6 +407,13 @@ mod tests {
     /// A `next` response for `role` with `action` and two human-gated tasks.
     fn next(role: &str, action: Value) -> Value {
         json!({"role": role, "action": action, "human_queue": 2, "skipped": {}, "caller_steps": []})
+    }
+
+    #[test]
+    fn only_a_read_the_service_refused_for_good_is_a_refusal() {
+        let refused = |status| read_error(status, "GET x".into()).is::<ReadRefused>();
+        assert!([400, 401, 403, 404].into_iter().all(refused));
+        assert!(![302, 408, 429, 500, 503].into_iter().any(refused));
     }
 
     /// Logs `next` for the implementer slot of project `p`.

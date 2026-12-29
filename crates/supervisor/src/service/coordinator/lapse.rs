@@ -21,6 +21,7 @@ use super::{attempt_args, bounded, reply};
 use crate::run_loop::Launch;
 use crate::run_loop::lease::Lease;
 use crate::service::interrupt::Limit;
+use crate::shadow::ReadRefused;
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
@@ -47,9 +48,9 @@ enum Standing {
     Settled(&'static str),
 }
 
-/// What a recovery that got its final answer came to: the attempt that was
-/// released, or why there was none.
-type Outcome = std::result::Result<String, String>;
+/// A final answer of the service: what was asked for, or its refusal. An
+/// `Err` around it means that there was none yet.
+type Answer<T> = std::result::Result<T, String>;
 
 impl<A: Api, C: Cli> CoordinatorWork<A, C> {
     /// Recovers and releases `lease`'s lapsed attempt, with the `summary`
@@ -76,39 +77,29 @@ impl<A: Api, C: Cli> CoordinatorWork<A, C> {
     }
 
     /// Takes the recovery of `lease`'s attempt, or the one an earlier try
-    /// took, resolves it and releases it.
+    /// took, and finishes it: the recovery attempt's id.
     fn recover(
         &self,
         limit: &Limit,
         launch: &Launch,
         lease: &Lease,
         summary: &str,
-    ) -> Result<Outcome> {
-        let detail = self.api.task(&self.project, &launch.suggestion.task)?;
-        let (recovery, resolved) = match standing(&detail, lease)? {
-            Standing::Settled(why) => return Ok(Err(why.to_owned())),
-            Standing::Recovering { lease, resolved } => (lease, resolved),
-            Standing::Lapsed(revision) => match self.take_recovery(launch, lease, revision)? {
-                Ok(taken) => (taken, false),
-                Err(refusal) => return Ok(Err(refusal)),
-            },
+    ) -> Result<Answer<String>> {
+        let detail = match self.api.task(&self.project, &launch.suggestion.task) {
+            Err(error) if error.is::<ReadRefused>() => return Ok(Err(format!("{error:#}"))),
+            read => read?,
         };
-        let resolve = json!({"saved_work_checked": true, "running_jobs_checked": true,
-                             "disposition": "restart", "summary": INSPECTED});
-        let mut resolving = vec!["recovery".to_owned()];
-        resolving.extend(attempt_args("resolve", &recovery, true));
-        let releasing = attempt_args("release", &recovery, true);
-        let steps = [
-            (resolving, resolve),
-            (releasing, json!({"summary": bounded(summary)})),
-        ];
-        for (args, body) in steps.into_iter().skip(usize::from(resolved)) {
-            let input = serde_json::to_vec(&body)?;
-            if let Err(refusal) = self.asked(limit, launch, lease, &args, &input)? {
-                return Ok(Err(refusal));
+        let taken = match standing(&detail, lease) {
+            Standing::Settled(why) => Err(why.to_owned()),
+            Standing::Recovering { lease, resolved } => Ok((lease, resolved)),
+            Standing::Lapsed(revision) => {
+                (self.take_recovery(launch, lease, revision)?).map(|recovery| (recovery, false))
             }
+        };
+        match taken {
+            Ok((recovery, resolved)) => self.finish(limit, launch, &recovery, resolved, summary),
+            Err(refusal) => Ok(Err(refusal)),
         }
-        Ok(Ok(recovery.attempt))
     }
 
     /// Claims the recovery at `revision` in the launch's session, which is
@@ -119,14 +110,38 @@ impl<A: Api, C: Cli> CoordinatorWork<A, C> {
         launch: &Launch,
         lease: &Lease,
         revision: u64,
-    ) -> Result<std::result::Result<Lease, String>> {
-        self.connect(launch)?;
+    ) -> Result<Answer<Lease>> {
+        let connecting = self.interrupt.at_once();
+        let connected = self.asked(&connecting, launch, lease, &self.connect_args(), b"")?;
+        if let Err(refusal) = connected {
+            return Ok(Err(refusal));
+        }
         let claiming = self.interrupt.letting_end(LATE_CLAIM);
         let args = recovery_claim(&launch.suggestion.task, revision);
         match self.asked(&claiming, launch, lease, &args, b"")? {
             Ok(claimed) => Lease::parse(&claimed).map(Ok),
             Err(refusal) => Ok(Err(refusal)),
         }
+    }
+
+    /// Resolves `recovery` unless that was `resolved` before, and releases
+    /// it.
+    fn finish(
+        &self,
+        limit: &Limit,
+        launch: &Launch,
+        recovery: &Lease,
+        resolved: bool,
+        summary: &str,
+    ) -> Result<Answer<String>> {
+        let steps = [resolution(recovery), handoff(recovery, summary)];
+        for (args, body) in steps.into_iter().skip(usize::from(resolved)) {
+            let input = serde_json::to_vec(&body)?;
+            if let Err(refusal) = self.asked(limit, launch, recovery, &args, &input)? {
+                return Ok(Err(refusal));
+            }
+        }
+        Ok(Ok(recovery.attempt.clone()))
     }
 
     /// Runs one step of the recovery: its answer or the service's refusal.
@@ -138,7 +153,7 @@ impl<A: Api, C: Cli> CoordinatorWork<A, C> {
         lease: &Lease,
         args: &[String],
         input: &[u8],
-    ) -> Result<std::result::Result<Value, String>> {
+    ) -> Result<Answer<Value>> {
         let output = self.change(limit, launch, lease, args, input)?;
         let answer = reply(&args[0], &output);
         if unanswered(&output) {
@@ -146,6 +161,22 @@ impl<A: Api, C: Cli> CoordinatorWork<A, C> {
         }
         Ok(answer.map_err(|refusal| format!("{refusal:#}")))
     }
+}
+
+/// `recovery resolve` of `recovery` and its input: nothing of the launch is
+/// kept, so the work starts again.
+fn resolution(recovery: &Lease) -> (Vec<String>, Value) {
+    let mut args = vec!["recovery".to_owned()];
+    args.extend(attempt_args("resolve", recovery, true));
+    let body = json!({"saved_work_checked": true, "running_jobs_checked": true,
+                      "disposition": "restart", "summary": INSPECTED});
+    (args, body)
+}
+
+/// `release` of `recovery` and its input, with the first release's `summary`.
+fn handoff(recovery: &Lease, summary: &str) -> (Vec<String>, Value) {
+    let args = attempt_args("release", recovery, true);
+    (args, json!({"summary": bounded(summary)}))
 }
 
 /// Whether `output` says nothing final about what was asked: the answer was
@@ -160,43 +191,48 @@ fn unanswered(output: &CliOutput) -> bool {
 }
 
 /// How the task in `detail` stands for the host, whose attempt `lease` was
-/// refused with [`LAPSED`]. The newest attempt is the host's when it is that
-/// one or belongs to the same session, which only this launch uses.
-fn standing(detail: &Value, lease: &Lease) -> Result<Standing> {
-    let attempts = detail["attempts"]
-        .as_array()
-        .context("the task names no attempts")?;
-    let newest = (attempts.iter().max_by_key(|a| a["generation"].as_u64()))
-        .context("the task has no attempt")?;
-    let mine = attempts.iter().find(|a| a["id"] == lease.attempt.as_str());
-    let same = newest["id"] == lease.attempt.as_str();
-    let ours = mine.is_some_and(|mine| {
-        mine["session_id"].is_string() && mine["session_id"] == newest["session_id"]
-    });
-    if !(same || ours) {
-        return Ok(Standing::Settled("another holder has taken the task since"));
-    }
-    match newest["state"].as_str() {
-        Some("active") if !same && detail["work_status"] != "recovery_required" => {
-            let lease = held(newest)?;
-            let resolved = newest["mode"] != "recovery";
-            Ok(Standing::Recovering { lease, resolved })
-        }
-        Some("active" | "expired") => {
-            let revision = detail["revision"].as_u64();
-            Ok(Standing::Lapsed(revision.context("no task revision")?))
-        }
-        Some(_) => Ok(Standing::Settled("the attempt has ended already")),
-        None => bail!("the task's newest attempt has no state"),
-    }
+/// refused with [`LAPSED`]. A detail that does not say it settles the
+/// attempt: asking again would show the same.
+fn standing(detail: &Value, lease: &Lease) -> Standing {
+    let Some((newest, first)) = own_newest(detail, lease) else {
+        return Standing::Settled("another holder has taken the task since");
+    };
+    let holding = !first && detail["work_status"] != "recovery_required";
+    let known = match newest["state"].as_str() {
+        Some("active") if holding => held(newest).map(|lease| Standing::Recovering {
+            lease,
+            resolved: newest["mode"] != "recovery",
+        }),
+        Some("active" | "expired") => detail["revision"].as_u64().map(Standing::Lapsed),
+        Some(_) => Some(Standing::Settled("the attempt has ended already")),
+        None => None,
+    };
+    known.unwrap_or(Standing::Settled(
+        "the task's detail does not say how it stands",
+    ))
+}
+
+/// The task's newest attempt when it is the host's, and whether it is
+/// `lease`'s own. It is the host's, too, when it belongs to the same
+/// session, which only this launch uses.
+fn own_newest<'a>(detail: &'a Value, lease: &Lease) -> Option<(&'a Value, bool)> {
+    let attempts = detail["attempts"].as_array()?;
+    let newest = attempts.iter().max_by_key(|a| a["generation"].as_u64())?;
+    let mine = attempts
+        .iter()
+        .find(|a| a["id"] == lease.attempt.as_str())?;
+    let first = newest["id"] == mine["id"];
+    let session = mine["session_id"].as_str();
+    let ours = session.is_some() && session == newest["session_id"].as_str();
+    (first || ours).then_some((newest, first))
 }
 
 /// The lease of `attempt`, which the host holds, as a task's detail shows
 /// it. It is only released, so nothing here says when to renew it.
-fn held(attempt: &Value) -> Result<Lease> {
-    Ok(Lease {
-        attempt: attempt["id"].as_str().context("no attempt id")?.to_owned(),
-        generation: attempt["generation"].as_u64().context("no generation")?,
+fn held(attempt: &Value) -> Option<Lease> {
+    Some(Lease {
+        attempt: attempt["id"].as_str()?.to_owned(),
+        generation: attempt["generation"].as_u64()?,
         renew_after_seconds: 60,
         progress_age_ms: 0,
     })

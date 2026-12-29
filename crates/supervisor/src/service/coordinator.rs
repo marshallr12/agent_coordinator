@@ -336,7 +336,7 @@ impl<A: Api, C: Cli> Work for CoordinatorWork<A, C> {
     /// while, and no claim is sent after it; one that is being sent has
     /// [`LATE_CLAIM`] left.
     fn claim(&mut self, launch: &Launch) -> Result<Lease> {
-        self.connect(launch)?;
+        self.call(&self.interrupt.at_once(), launch, &self.connect_args(), b"")?;
         let claiming = self.interrupt.letting_end(LATE_CLAIM);
         let lease = Lease::parse(&self.call(&claiming, launch, &claim_args(launch), b"")?)?;
         self.record("claim", launch, &lease, json!({}))?;
@@ -401,14 +401,13 @@ impl<A: Api, C: Cli> Work for CoordinatorWork<A, C> {
 }
 
 impl<A: Api, C: Cli> CoordinatorWork<A, C> {
-    /// Connects `launch`'s session, or connects it again: the CLI then has
-    /// the project's present policy.
-    fn connect(&self, launch: &Launch) -> Result<()> {
+    /// `connect` of a launch's session. Connecting again gives the CLI the
+    /// project's present policy.
+    fn connect_args(&self) -> Vec<String> {
         let mut connect = vec!["connect".to_owned(), format!("--harness={HARNESS}")];
         let workstation = self.workstation.as_ref();
         connect.extend(workstation.map(|name| format!("--workstation={name}")));
-        self.call(&self.interrupt.at_once(), launch, &connect, b"")?;
-        Ok(())
+        connect
     }
 
     /// Closes `launch`'s coordinator session at the service, so its proof
