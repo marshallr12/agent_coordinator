@@ -103,6 +103,8 @@ struct Scripted {
     seen: Seen,
     looks: u32,
     output: String,
+    /// Whether a launch is removed when that is asked for.
+    removes: bool,
 }
 
 impl Scripted {
@@ -147,6 +149,7 @@ impl HostRuntime for Scripted {
 
     fn cleanup(&mut self, launch: &Launch) -> Result<Removed> {
         self.note("cleanup", launch);
+        ensure!(self.removes, "Windows is shutting down");
         Ok(Removed::Launch)
     }
 
@@ -196,6 +199,8 @@ struct Case {
     loses_decision: bool,
     /// What the host's stop is recorded in.
     signal: Arc<Signal>,
+    /// Whether the host removes the launch when asked.
+    removes: bool,
 }
 
 impl Default for Case {
@@ -209,6 +214,7 @@ impl Default for Case {
             output,
             go_on: true,
             loses_decision: false,
+            removes: true,
             signal: Arc::default(),
         }
     }
@@ -240,6 +246,7 @@ fn reviewer(case: Case) -> (HostReviewer<Scripted, Recording>, Seen, tempfile::T
         seen: seen.clone(),
         looks: case.looks,
         output: case.output,
+        removes: case.removes,
     };
     let cli = Recording {
         seen: seen.clone(),
@@ -455,6 +462,21 @@ fn a_launch_whose_preparation_used_up_the_limit_is_not_started() {
     let lines = lines(&seen);
     assert!(!lines.contains(&"host start".to_owned()), "{lines:?}");
     assert!(lines.contains(&"host cleanup".to_owned()), "{lines:?}");
+}
+
+#[test]
+fn a_launch_the_runner_does_not_remove_at_preshutdown_still_gives_its_review_back() {
+    let case = Case {
+        go_on: false,
+        removes: false,
+        ..Case::default()
+    };
+    let (mut reviewer, seen, _work) = reviewer(case);
+    review::review(&mut reviewer, &RunConfig::default());
+    let lines = lines(&seen);
+    let at = |start: &str| lines.iter().position(|line| line.starts_with(start));
+    let (cleanup, release) = (at("host cleanup"), at("cli reviews release"));
+    assert!(cleanup.is_some() && cleanup < release, "{lines:?}");
 }
 
 #[test]

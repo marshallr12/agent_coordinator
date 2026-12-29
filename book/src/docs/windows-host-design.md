@@ -5631,8 +5631,8 @@ The time Windows allows is 120 seconds, so the limits are as they were. The
 supervisor needs its drain of 30 seconds, up to 10 to see the launch end, and
 the release. The runner removes no launch at preshutdown: removing a large
 build tree could take longer than Windows waits. It refuses that request, and
-its next start removes what has ended, as before. The supervisor keeps the
-record of a task's launch until then. A `[run] drain_seconds` set to 50 or more leaves it too little
+its next start removes what has ended, as before. The refusal is logged and
+does not hold up the release of a task or a review. A `[run] drain_seconds` set to 50 or more leaves it too little
 time, and the release then waits for recovery as before. An ordinary stop of a
 runner does not wait for its client: the supervisor is stopped first there.
 Ordering the services was not chosen, since Windows applies such an order to
@@ -5675,9 +5675,9 @@ The recovery is an attempt too, and it can be cut off: the host may be ended in
 the middle, or an answer may be lost. The launch's record therefore stays until
 the service has given a final answer. As with any release that failed, the
 launch counts against the concurrency limit until then, and it is tried at five
-polls and again after a restart. A later try finds the recovery attempt by the launch's session and goes on with
-the step that is missing. If that attempt lapsed as well, it is recovered in the
-same way.
+polls and again after a restart. A later try finds the recovery attempt by the
+launch's session and goes on with the step that is missing. If that attempt
+lapsed as well, it is recovered in the same way.
 
 The ledger's `lapse_recovery` line says what came of each try. A refusal by the
 service is final: the launch then counts as settled. A project whose
@@ -5685,14 +5685,19 @@ service is final: the launch then counts as settled. A project whose
 A task with an open decision refuses the resolution after the claim was made, so
 the host's recovery attempt holds it until that lease has run out, and then the
 task waits for another recovery. The launch's session stays open in both cases,
-since the service closes none that has an unresolved attempt. The same path runs when a supervisor that was down
-for longer than the lease settles its record at its next start. A service that
-was asked to stop claims no recovery: it keeps the launch's record, and its
-next start settles that.
+since the service closes none that has an unresolved attempt. The same path runs
+when a supervisor that was down for longer than the lease settles its record at
+its next start. A service that was asked to stop claims no recovery: it keeps
+the launch's record, and its next start settles that.
 
 A reviewer's lapsed review needs none of this: unless the project's recovery is
 manual, the service offers it to reviewers again. A candidate that the launch had
-already pushed stays on its own reference and is not handed in. This is tested with a scripted CLI; no
+already pushed stays on its own reference and is not handed in.
+
+The host's part is tested with a scripted CLI. The same commands were run by
+hand with the real CLI on a local server with a lease of 30 seconds, with the
+CLI ended while it waited for the claim, for the resolution and for the release,
+and with a recovery that lapsed: each time the task was ready at the end. No
 installed host has done it yet.
 
 #### Owner runbook for phase 4c
