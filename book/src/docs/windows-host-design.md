@@ -5664,7 +5664,7 @@ launch's session:
    claims the task with `--mode=recovery` at the revision it read.
 3. It resolves the recovery with the disposition `restart`, since nothing of the
    launch is kept.
-4. It releases the attempt with the summary the first release carried. The task
+4. It releases the attempt with the summary of the refused release. The task
    is then ready, and the next launch begins afresh.
 
 The service gives the same answer about an attempt that was released, such as
@@ -5673,11 +5673,17 @@ attempt's state first and recovers none that was released.
 
 The recovery is an attempt too, and it can be cut off: the host may be ended in
 the middle, or an answer may be lost. The launch's record therefore stays until
-the service has given a final answer. As with any release that failed, the
-launch counts against the concurrency limit until then, and it is tried at five
-polls and again after a restart. A later try finds the recovery attempt by the
-launch's session and goes on with the step that is missing. If that attempt
-lapsed as well, it is recovered in the same way.
+the service has given a final answer. A later try finds the recovery attempt by
+the launch's session and goes on with the step that is missing. If that attempt
+lapsed as well, it is recovered in the same way. A later try releases with the
+text of a recovered launch; the first summary is in the ledger.
+
+As with any release that failed, there are five tries, one at each poll, and
+five more after a restart. Until one gets its final answer the launch counts
+against the concurrency limit, which is one: the host claims nothing meanwhile,
+and after five failed tries nothing until it is restarted. A CLI of another
+build than the service wants is such a failure, since it sends nothing: the host
+goes on after its restart with the right CLI.
 
 The ledger's `lapse_recovery` line says what came of each try. A refusal by the
 service is final: the launch then counts as settled. A project whose

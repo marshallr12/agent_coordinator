@@ -140,6 +140,7 @@ fn an_attempt_that_ended_otherwise_is_not_recovered() {
 fn only_what_the_cli_did_not_send_or_saw_unanswered_is_tried_again() {
     let again = |exit, code| unanswered(&refused(exit, code));
     assert!(again(LOST_EXIT, "transport_failure") && again(LOCAL_EXIT, NOT_SENT));
+    assert!(again(6, OTHER_CLI) && !again(6, "validation_failed"));
     assert!(!again(LOCAL_EXIT, "not_found") && !again(5, "policy_changed"));
 }
 
@@ -164,7 +165,9 @@ fn a_refused_recovery_is_recorded_and_the_launch_still_counts_as_released() {
 fn a_task_that_cannot_be_read_is_tried_again_later() {
     let seen = released(FakeApi::default(), LAPSED, Vec::new());
     assert!(!seen.settled && seen.after().is_empty());
-    assert_eq!(seen.recovery.unwrap()["again"], true);
+    let recovery = seen.recovery.unwrap();
+    assert_eq!(recovery["again"], true);
+    assert_eq!(recovery["summary"], "the network was away");
     assert_eq!(seen.events, ["checkpoint", "lapse_recovery"]);
 }
 

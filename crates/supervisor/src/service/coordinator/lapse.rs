@@ -31,6 +31,9 @@ use serde_json::{Value, json};
 pub(super) const LAPSED: &str = "lease_expired";
 /// The CLI's code for a request it refused by itself.
 const NOT_SENT: &str = "invalid_client_input";
+/// The CLI's code when the service wants another build of it. Nothing was
+/// sent, and a restart with the right CLI can go on.
+const OTHER_CLI: &str = "client_upgrade_required";
 /// What the host says of the attempt it recovers.
 const INSPECTED: &str = "agentc-supervisor recovered its own attempt after its lease ran out: \
      the launch has ended, its files are not kept and it registered no job.";
@@ -65,11 +68,12 @@ impl<A: Api, C: Cli> CoordinatorWork<A, C> {
         summary: &str,
     ) -> Result<()> {
         let settled = self.recover(limit, launch, lease, summary);
-        let fields = match &settled {
+        let mut fields = match &settled {
             Ok(Ok(recovery)) => json!({"ok": true, "recovery": recovery}),
             Ok(Err(why)) => json!({"ok": false, "error": why}),
             Err(error) => json!({"ok": false, "again": true, "error": format!("{error:#}")}),
         };
+        fields["summary"] = json!(summary);
         self.record("lapse_recovery", launch, lease, fields)?;
         settled
             .map(drop)
@@ -181,12 +185,13 @@ fn handoff(recovery: &Lease, summary: &str) -> (Vec<String>, Value) {
 
 /// Whether `output` says nothing final about what was asked: the answer was
 /// lost, the service was unavailable, or the CLI did not send it
-/// ([`NOT_SENT`]). Any other [`LOCAL_EXIT`] is a refusal by the service.
+/// ([`NOT_SENT`], [`OTHER_CLI`]). Any other answer is a refusal by the
+/// service.
 fn unanswered(output: &CliOutput) -> bool {
     match output.code {
         None | Some(LOST_EXIT) => true,
         Some(LOCAL_EXIT) => output.failure().code == NOT_SENT,
-        Some(_) => false,
+        Some(_) => output.failure().code == OTHER_CLI,
     }
 }
 
