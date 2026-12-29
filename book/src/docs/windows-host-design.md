@@ -5531,14 +5531,18 @@ though its last launch has ended, until one of these:
 
 The time Windows allows is 120 seconds, so the limits are as they were. The
 supervisor needs its drain of 30 seconds, up to 10 to see the launch end, and
-the release. A `[run] drain_seconds` set to 50 or more leaves it too little
+the release. The runner removes no launch at preshutdown: removing a large
+build tree could take longer than Windows waits. It refuses that request, and
+its next start removes what has ended, as before. The supervisor keeps the
+record of a task's launch until then. A `[run] drain_seconds` set to 50 or more leaves it too little
 time, and the release then waits for recovery as before. An ordinary stop of a
 runner does not wait for its client: the supervisor is stopped first there.
 Ordering the services was not chosen, since Windows applies such an order to
 every shutdown of the machine and it is a machine-wide setting.
 
 The serving loop is tested over a real pipe with a client that stays, one that
-hangs and none. Only a restart of the machine makes Windows send preshutdown,
+hangs and none, with a runner that has no launch. That a drain waits for its
+client after its last launch ended is tested with a scripted fleet. Only a restart of the machine makes Windows send preshutdown,
 and the owner decided on 2026-12-28 to accept this without one. So it is
 **not shown** that an installed host releases the attempt before it stops.
 Recovery after the boot is unchanged.
