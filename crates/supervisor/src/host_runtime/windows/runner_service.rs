@@ -37,7 +37,7 @@ use crate::service::drain::Drain;
 use crate::service::lifecycle::{Clock, Lifecycle, Monotonic, Phase, Report, Signal};
 use crate::service::settings::ServiceSettings;
 use crate::service::startup;
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -328,9 +328,24 @@ impl<'a> Hub<'a> {
 
     /// The answer to one request line.
     fn respond(&mut self, line: &[u8]) -> Value {
-        let request = admitted(&mut self.life, self.host.signal(), line);
+        let signal = self.host.signal();
+        let request =
+            admitted(&mut self.life, signal, line).and_then(|request| removable(signal, request));
         answer(request.and_then(|request| self.runner.handle(request)))
     }
+}
+
+/// `request`, unless it removes a launch at preshutdown. Removing a build
+/// tree takes as long as it takes, and this one thread could then neither
+/// report nor end in the time Windows gives. The launch's end is journaled,
+/// so the next start removes it.
+fn removable(signal: &Signal, request: Request) -> Result<Request> {
+    let removes = matches!(request, Request::Cleanup { .. } | Request::Reclaim { .. });
+    ensure!(
+        !(removes && signal.preshutdown_requested()),
+        "Windows is shutting down: the launch is removed after the next start"
+    );
+    Ok(request)
 }
 
 /// The request in `line` as the service will carry it out, or why it will
@@ -428,6 +443,21 @@ mod tests {
         Service::asked(&mut client);
         drop(client);
         assert!(service.ended_within(LONG), "it outlived its client");
+    }
+
+    #[test]
+    fn at_preshutdown_a_launch_is_not_removed_but_left_to_the_next_start() {
+        let service = Service::running(60);
+        let mut client = service.client();
+        let mut removal = || {
+            let request = json!({"op": "cleanup", "launch": "l1", "remove_directories": true});
+            client.ask(&request).unwrap().to_string()
+        };
+        let before = removal();
+        assert!(!before.contains("after the next start"), "{before}");
+        service.host.signal().request(Ending::Preshutdown);
+        let during = removal();
+        assert!(during.contains("after the next start"), "{during}");
     }
 
     #[test]

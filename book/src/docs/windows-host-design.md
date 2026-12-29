@@ -5587,12 +5587,17 @@ a report can only lengthen the wait. A check that advances has no limit of its
 own, since an implementer's task is claimed only after the preparation. A
 review is claimed before it, and its lease of one hour is not renewed, so a
 review's 45 minutes now count from the start of the preparation instead of
-from the launch's start. A preparation that used them up starts no launch.
+from the launch's start. A preparation that used them up starts no launch. This
+is looked at when the preparation ends: one that advances is not ended at 45
+minutes. On a disk so slow that it takes longer than the lease, the review's
+lease runs out and another reviewer may be given the review; the release that
+follows here is then refused.
 
-For each clone the supervisor's log gives the time of both parts.
+For each clone that was made the supervisor's log gives the time of both parts.
+One that failed is logged with its error.
 
 Measured on MiniAir on 2026-12-28 with the real clone process, a pinned copy
-of step 8h's tools (28 350 files) and this repository's mirror:
+of step 8h's tools (28,352 files) and this repository's mirror:
 
 | File cache | Check of the tools | Git |
 | --- | --- | --- |
@@ -5624,14 +5629,18 @@ though its last launch has ended, until one of these:
 
 The time Windows allows is 120 seconds, so the limits are as they were. The
 supervisor needs its drain of 30 seconds, up to 10 to see the launch end, and
-the release. A `[run] drain_seconds` set to 50 or more leaves it too little
+the release. The runner removes no launch at preshutdown: removing a large
+build tree could take longer than Windows waits. It refuses that request, and
+its next start removes what has ended, as before. The supervisor keeps the
+record of a task's launch until then. A `[run] drain_seconds` set to 50 or more leaves it too little
 time, and the release then waits for recovery as before. An ordinary stop of a
 runner does not wait for its client: the supervisor is stopped first there.
 Ordering the services was not chosen, since Windows applies such an order to
 every shutdown of the machine and it is a machine-wide setting.
 
 The serving loop is tested over a real pipe with a client that stays, one that
-hangs and none. Only a restart of the machine makes Windows send preshutdown,
+hangs and none, with a runner that has no launch. That a drain waits for its
+client after its last launch ended is tested with a scripted fleet. Only a restart of the machine makes Windows send preshutdown,
 and the owner decided on 2026-12-28 to accept this without one. So it is
 **not shown** that an installed host releases the attempt before it stops.
 Recovery after the boot is unchanged.
