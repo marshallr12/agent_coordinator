@@ -5658,8 +5658,10 @@ launch has ended, it keeps none of the launch's files, and it registers no job.
 So after a release refused with `lease_expired` it now does this in the
 launch's session:
 
-1. It reads the task. If the newest attempt is not its own, it stops here.
-2. It claims the task with `--mode=recovery` at the revision it read.
+1. It reads the task. If the newest attempt is another session's, or has ended,
+   it stops here.
+2. It connects the session again, to have the project's present policy, and
+   claims the task with `--mode=recovery` at the revision it read.
 3. It resolves the recovery with the disposition `restart`, since nothing of the
    launch is kept.
 4. It releases the attempt with the summary the first release carried. The task
@@ -5669,17 +5671,28 @@ The service gives the same answer about an attempt that was released, such as
 one whose release arrived although its answer was lost. The host reads the
 attempt's state first and recovers none that was released.
 
-The ledger's `lapse_recovery` line says what came of it. A failure is logged and
-does not hold up the loop: the launch counts as settled, and the task waits as
-before. A project whose `recovery_mode` is `manual` refuses the claim, and the
-task waits for a person. The same path runs when a supervisor that was down
+The recovery is an attempt too, and it can be cut off: the host may be ended in
+the middle, or an answer may be lost. The launch's record therefore stays until
+the service has given a final answer. As with any release that failed, the
+launch counts against the concurrency limit until then, and it is tried at five
+polls and again after a restart. A later try finds the recovery attempt by the launch's session and goes on with
+the step that is missing. If that attempt lapsed as well, it is recovered in the
+same way.
+
+The ledger's `lapse_recovery` line says what came of each try. A refusal by the
+service is final: the launch then counts as settled. A project whose
+`recovery_mode` is `manual` refuses the claim, and the task waits for a person.
+A task with an open decision refuses the resolution after the claim was made, so
+the host's recovery attempt holds it until that lease has run out, and then the
+task waits for another recovery. The launch's session stays open in both cases,
+since the service closes none that has an unresolved attempt. The same path runs when a supervisor that was down
 for longer than the lease settles its record at its next start. A service that
 was asked to stop claims no recovery: it keeps the launch's record, and its
 next start settles that.
 
 A reviewer's lapsed review needs none of this: unless the project's recovery is
-manual, the service offers it to reviewers again. A candidate that the launch had already pushed stays on
-its own reference and is not handed in. This is tested with a scripted CLI; no
+manual, the service offers it to reviewers again. A candidate that the launch had
+already pushed stays on its own reference and is not handed in. This is tested with a scripted CLI; no
 installed host has done it yet.
 
 #### Owner runbook for phase 4c

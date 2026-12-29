@@ -336,10 +336,7 @@ impl<A: Api, C: Cli> Work for CoordinatorWork<A, C> {
     /// while, and no claim is sent after it; one that is being sent has
     /// [`LATE_CLAIM`] left.
     fn claim(&mut self, launch: &Launch) -> Result<Lease> {
-        let mut connect = vec!["connect".to_owned(), format!("--harness={HARNESS}")];
-        let workstation = self.workstation.as_ref();
-        connect.extend(workstation.map(|name| format!("--workstation={name}")));
-        self.call(&self.interrupt.at_once(), launch, &connect, b"")?;
+        self.connect(launch)?;
         let claiming = self.interrupt.letting_end(LATE_CLAIM);
         let lease = Lease::parse(&self.call(&claiming, launch, &claim_args(launch), b"")?)?;
         self.record("claim", launch, &lease, json!({}))?;
@@ -393,17 +390,27 @@ impl<A: Api, C: Cli> Work for CoordinatorWork<A, C> {
         if lapsed {
             (self.interrupt.check()).context("leave the lapsed attempt to the next start")?;
         }
+        if lapsed {
+            self.settle_lapse(&limit, launch, lease, summary)?;
+        }
         let fields = json!({"summary": summary, "ended": ended});
         self.record("release", launch, lease, fields)?;
-        if lapsed {
-            self.settle_lapse(&limit, launch, lease, summary);
-        }
         self.close_session(&limit, launch, lease);
         Ok(())
     }
 }
 
 impl<A: Api, C: Cli> CoordinatorWork<A, C> {
+    /// Connects `launch`'s session, or connects it again: the CLI then has
+    /// the project's present policy.
+    fn connect(&self, launch: &Launch) -> Result<()> {
+        let mut connect = vec!["connect".to_owned(), format!("--harness={HARNESS}")];
+        let workstation = self.workstation.as_ref();
+        connect.extend(workstation.map(|name| format!("--workstation={name}")));
+        self.call(&self.interrupt.at_once(), launch, &connect, b"")?;
+        Ok(())
+    }
+
     /// Closes `launch`'s coordinator session at the service, so its proof
     /// is refused from now on. What came of it is recorded and logged,
     /// never returned: the release stands either way.

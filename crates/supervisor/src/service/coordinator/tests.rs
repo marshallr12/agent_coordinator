@@ -292,8 +292,8 @@ fn a_release_checkpoints_the_summary_then_releases() {
 fn a_refused_checkpoint_still_releases_and_a_conflict_counts_as_released() {
     let dir = tempfile::tempdir().unwrap();
     let cli = FakeCli::answering(vec![
-        refused(5, "lease_expired"),
-        refused(5, "lease_expired"),
+        refused(5, "attempt_not_active"),
+        refused(5, "attempt_not_active"),
     ]);
     let mut work = work(&dir, FakeApi::default(), cli);
     work.release(&launch(), &lease(), "drained").unwrap();
