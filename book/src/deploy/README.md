@@ -436,7 +436,7 @@ process other than the command's shell that is still alive when the command ends
 is named in a warning on stderr (`Background jobs do not survive a
 candidate-shell call`); the exit status is unchanged. The reviewer contract tells
 reviewers to run the gate in the foreground with the Bash tool's maximum
-`timeout`. A command running past 45 minutes is stopped with exit status 252 and a
+`timeout`. A command running past 35 minutes is stopped with exit status 252 and a
 message, and once two commands in a row were stopped, `candidate-shell` refuses
 every further command (exit status 126) and tells the reviewer to return its
 verdict, so a review that cannot make progress ends in bounded time. The count
@@ -1211,7 +1211,10 @@ as `refs/heads/agentc-review/<session>` and, as `agentc-rev`, clones it to
 reviewer contract (`crates/supervisor/contracts/reviewer.md`) with the
 criteria and submission as JSON data whose `<` are escaped, then the base
 revision's instruction files. The reviewer launch gets no coordinator
-credential and is killed after 45 minutes, inside the unrenewed one-hour lease.
+credential. While it runs, the supervisor renews the review's lease at the
+service's cadence. The launch is killed after 90 minutes, ten minutes before a
+lease that could not be renewed runs out, or at once when the service says the
+review is no longer this reviewer's; the review is then released.
 
 The reviewer judges the in-launch gate (formatter, linter and tests) with
 each nested-sandbox skip reported as skipped. Any other failure is a finding

@@ -519,7 +519,7 @@ fn stale_launch_directories_are_swept_only_when_owned_unlocked_directories() {
     let stale = root.path().join("stale");
     fs::create_dir_all(stale.join("sock")).unwrap();
     fs::write(stale.join(".lock"), "").unwrap();
-    let _listener = std::os::unix::net::UnixListener::bind(stale.join("sock/push.sock")).unwrap();
+    let _listener = crate::test_support::bind_deep(&stale.join("sock/push.sock"));
     let live = root.path().join("live");
     fs::create_dir(&live).unwrap();
     let held = fs::File::create(live.join(".lock")).unwrap();
@@ -565,7 +565,7 @@ fn a_new_launch_sweeps_what_a_killed_one_left() {
     fs::create_dir_all(stale.join("sock")).unwrap();
     fs::set_permissions(stale.parent().unwrap(), fs::Permissions::from_mode(0o711)).unwrap();
     fs::write(stale.join(".lock"), "").unwrap();
-    let _listener = std::os::unix::net::UnixListener::bind(stale.join("sock/push.sock")).unwrap();
+    let _listener = crate::test_support::bind_deep(&stale.join("sock/push.sock"));
     assert_eq!(run(&fixture.plan()).unwrap(), 0);
     assert!(
         fixture.push_entries().is_empty(),

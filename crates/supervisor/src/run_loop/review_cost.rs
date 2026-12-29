@@ -10,6 +10,7 @@
 //! it twice.
 use super::cost;
 use super::health::Vendor;
+use super::review_lease::MAX_REVIEW;
 use crate::config::Config;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -19,8 +20,8 @@ use std::path::PathBuf;
 use uuid::Uuid;
 
 /// How long a record may belong to a launch the supervisor still waits for:
-/// the live reviewer kills a launch after 45 minutes, plus a grace period.
-pub const LIVE_MS: i64 = 50 * 60 * 1000;
+/// the live reviewer kills a launch after [`MAX_REVIEW`], plus a grace period.
+pub const LIVE_MS: i64 = (MAX_REVIEW.as_secs() as i64 + 5 * 60) * 1000;
 
 /// One reviewer launch, as persisted before it is spawned.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

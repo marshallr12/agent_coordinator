@@ -10,6 +10,7 @@ use super::live;
 use super::live_evidence::{self, Caps, Target};
 use super::review::{self, Review, ReviewClaim, ReviewDriver, Strikes};
 use super::review_cost::{self, ReviewLaunch};
+use super::review_lease::{MAX_REVIEW, Renewal, ReviewLease};
 use super::rooted;
 use super::select::{self, Choice, Mode};
 use crate::clone;
@@ -22,13 +23,10 @@ use coordinator_core::workflow::ReviewInput;
 use serde_json::{Value, json};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
-/// How long a reviewer launch may run before it is killed and its review
-/// released (well inside the one-hour activity lease, which is not renewed).
-const MAX_REVIEW: Duration = Duration::from_secs(45 * 60);
 /// The most artifact bytes staged into one reviewer's `$RUN/evidence`.
 const MAX_EVIDENCE_BYTES: u64 = 64 * 1024 * 1024;
 /// How [`wait_beating`] paces itself.
@@ -48,20 +46,23 @@ impl Waits {
 }
 
 /// Waits for `child` to exit, calling `beat` first and then every
-/// `waits.beat`; kills its process group after `limit` or on a stop request.
+/// `waits.beat`; kills its process group after `limit`, on a stop request, or
+/// when `keep`, told every tick how long the launch has run, says it may not
+/// go on.
 fn wait_beating(
-    child: &mut std::process::Child,
+    child: &mut Child,
     limit: Duration,
     waits: Waits,
     beat: &mut impl FnMut(),
+    keep: &mut impl FnMut(Duration) -> Result<(), String>,
 ) -> Result<()> {
     let started = Instant::now();
     let mut last: Option<Instant> = None;
     while child.try_wait()?.is_none() {
-        if started.elapsed() > limit || live::stop_requested() {
+        if let Some(why) = stop_reason(started.elapsed(), limit, keep) {
             kill_group(child.id());
             child.wait()?;
-            anyhow::bail!("the reviewer launch was stopped before it finished");
+            anyhow::bail!("the reviewer launch was stopped before it finished: {why}");
         }
         if last.is_none_or(|at| at.elapsed() >= waits.beat) {
             beat();
@@ -70,6 +71,21 @@ fn wait_beating(
         std::thread::sleep(waits.tick);
     }
     Ok(())
+}
+
+/// Why a launch that has run for `elapsed` must stop now, if it must.
+fn stop_reason(
+    elapsed: Duration,
+    limit: Duration,
+    keep: &mut impl FnMut(Duration) -> Result<(), String>,
+) -> Option<String> {
+    if live::stop_requested() {
+        return Some("the supervisor is stopping".into());
+    }
+    if elapsed > limit {
+        return Some(format!("it ran past {} minutes", limit.as_secs() / 60));
+    }
+    keep(elapsed).err()
 }
 
 /// The largest final output read back from a launch.
@@ -137,6 +153,19 @@ impl LiveReviewer {
     /// Runs the coordinator CLI as root in the review's own session with the
     /// reviewer principal's home, `input` on standard input; its JSON output.
     fn cli(&self, session: Uuid, args: &[String], input: &[u8]) -> Result<Value> {
+        let output = self.cli_output(session, args, input)?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        ensure!(
+            output.status.success(),
+            "{} failed: {}",
+            args.join(" "),
+            stderr.trim()
+        );
+        serde_json::from_slice(&output.stdout).context("the CLI printed no JSON")
+    }
+
+    /// As [`Self::cli`], but the finished CLI's status and whatever it printed.
+    fn cli_output(&self, session: Uuid, args: &[String], input: &[u8]) -> Result<Output> {
         let mut command = Command::new(self.config.bin_dir.join("agent-coordinator"));
         command
             .args(args)
@@ -154,15 +183,30 @@ impl LiveReviewer {
             .stderr(Stdio::piped());
         let mut child = command.spawn().context("run agent-coordinator")?;
         child.stdin.take().context("stdin")?.write_all(input)?;
-        let output = child.wait_with_output()?;
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        ensure!(
-            output.status.success(),
-            "{} failed: {}",
-            args.join(" "),
-            stderr.trim()
-        );
-        serde_json::from_slice(&output.stdout).context("the CLI printed no JSON")
+        Ok(child.wait_with_output()?)
+    }
+
+    /// Renews the review's lease once.
+    fn renew(&self, claim: &ReviewClaim) -> Renewal {
+        let args = [
+            "--json".into(),
+            "renew".into(),
+            format!("--attempt={}", claim.attempt),
+            format!("--generation={}", claim.generation),
+        ];
+        match self.cli_output(claim.session, &args, b"") {
+            Ok(output) => Renewal::of(&output),
+            Err(error) => Renewal::Failed(format!("{error:#}")),
+        }
+    }
+
+    /// Sends again a renewal the service never answered: while the CLI holds
+    /// one it refuses the session's verdict or release.
+    fn settle_renewal(&self, claim: &ReviewClaim) {
+        let args = ["--json".into(), "retry".into()];
+        if let Err(error) = self.cli(claim.session, &args, b"") {
+            eprintln!("agentc-supervisor run: settle the review's renewal: {error:#}");
+        }
     }
 
     /// Clones the mirror into a root-owned checkout the CLI fetches the
@@ -302,26 +346,40 @@ impl LiveReviewer {
     }
 
     /// Runs `launch-root` for the review until it exits, killing its process
-    /// group after [`MAX_REVIEW`] or on a stop request, and refreshing the
-    /// heartbeat meanwhile.
+    /// group after [`MAX_REVIEW`], on a stop request or when the review's
+    /// lease cannot be kept.
     fn run_launch(&self, paths: &Paths, review: &Review, claim: &ReviewClaim) -> Result<()> {
-        let choice = claim.choice.recorded();
+        let mut child = self.spawn_launch(paths, claim)?;
+        let mut lease = ReviewLease::default();
+        let mut beat = || self.beat(review, claim);
+        let mut keep = |ran| lease.keep(ran, &mut || self.renew(claim));
+        let ended = wait_beating(&mut child, MAX_REVIEW, Waits::LIVE, &mut beat, &mut keep);
+        if lease.unsettled() {
+            self.settle_renewal(claim);
+        }
+        ended
+    }
+
+    /// Starts `launch-root` for the review in a process group of its own.
+    fn spawn_launch(&self, paths: &Paths, claim: &ReviewClaim) -> Result<Child> {
         use std::os::unix::process::CommandExt;
         let mut args = self.config_arg.clone();
         args.push("launch-root".into());
         args.extend(self.spec_flags(paths, claim));
         let mut command = Command::new(crate::relay::program(&self.config));
         command.args(&args).stdin(Stdio::null()).process_group(0);
-        let mut child = command.spawn().context("spawn launch-root")?;
+        command.spawn().context("spawn launch-root")
+    }
+
+    /// Refreshes the heartbeat while the review's launch runs.
+    fn beat(&self, review: &Review, claim: &ReviewClaim) {
         let path = super::heartbeat_path(&self.config);
-        let mut beat = || {
-            let role = Role::Reviewer.slug();
-            let beat = super::beat_busy_with(&path, role, &review.subject, choice.as_ref());
-            if let Err(error) = beat {
-                eprintln!("agentc-supervisor run: heartbeat: {error:#}");
-            }
-        };
-        wait_beating(&mut child, MAX_REVIEW, Waits::LIVE, &mut beat)
+        let choice = claim.choice.recorded();
+        let role = Role::Reviewer.slug();
+        let beat = super::beat_busy_with(&path, role, &review.subject, choice.as_ref());
+        if let Err(error) = beat {
+            eprintln!("agentc-supervisor run: heartbeat: {error:#}");
+        }
     }
 
     /// The record of the launch `claim` is about to start.
@@ -843,7 +901,14 @@ mod tests {
         };
         let mut beats = 0;
         let limit = Duration::from_secs(30);
-        wait_beating(&mut child, limit, waits, &mut || beats += 1).unwrap();
+        wait_beating(
+            &mut child,
+            limit,
+            waits,
+            &mut || beats += 1,
+            &mut |_| Ok(()),
+        )
+        .unwrap();
         assert!((3..=11).contains(&beats), "{beats} beats in about a second");
     }
 
@@ -860,8 +925,24 @@ mod tests {
             beat: Duration::from_millis(100),
         };
         let limit = Duration::from_millis(300);
-        let result = wait_beating(&mut child, limit, waits, &mut || {});
+        let result = wait_beating(&mut child, limit, waits, &mut || {}, &mut |_| Ok(()));
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn a_reviewer_launch_whose_lease_is_lost_is_stopped() {
+        use std::os::unix::process::CommandExt;
+        let mut sleep = Command::new("sleep");
+        let mut child = sleep.arg("30").process_group(0).spawn().unwrap();
+        let waits = Waits {
+            tick: Duration::from_millis(10),
+            beat: Duration::from_millis(100),
+        };
+        let mut keep = |_| Err("its review was lost".to_owned());
+        let started = Instant::now();
+        let result = wait_beating(&mut child, MAX_REVIEW, waits, &mut || {}, &mut keep);
+        assert!(format!("{:#}", result.unwrap_err()).ends_with("its review was lost"));
+        assert!(started.elapsed() < Duration::from_secs(20));
     }
 
     #[test]

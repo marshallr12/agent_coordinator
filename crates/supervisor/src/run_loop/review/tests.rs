@@ -298,8 +298,10 @@ fn the_reviewer_contract_says_to_run_the_gate_in_the_foreground_and_why() {
         "a command started in the background",
         "is killed when that call returns",
         "its log stays empty",
-        "never a shell loop",
-        "stopped after 45 minutes",
+        "do not start it again",
+        "wait for its completion notice",
+        "never with `sleep` or a shell loop",
+        "cargo test --workspace --locked --no-fail-fast",
         "further commands are refused",
         "return your verdict then",
     ] {
@@ -308,6 +310,19 @@ fn the_reviewer_contract_says_to_run_the_gate_in_the_foreground_and_why() {
     let minutes = crate::candidate::CALL_SECONDS / 60;
     assert!(flat.contains(&format!("stopped after {minutes} minutes")));
     assert!(flat.contains(&format!("exit {})", 252)));
+    let review = super::super::review_lease::MAX_REVIEW.as_secs() / 60;
+    assert!(flat.contains(&format!(
+        "The whole review is stopped after {review} minutes"
+    )));
+}
+
+/// A reviewer refused after its stuck commands must still have time to answer.
+#[test]
+fn the_stuck_commands_of_a_review_end_well_before_the_review_does() {
+    use crate::candidate::{CALL_SECONDS, STUCK_CALLS};
+    let stuck = CALL_SECONDS * u64::from(STUCK_CALLS);
+    let review = super::super::review_lease::MAX_REVIEW.as_secs();
+    assert!(stuck + 15 * 60 <= review, "{stuck} of {review} seconds");
 }
 
 #[test]
