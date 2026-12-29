@@ -53,7 +53,8 @@ use uuid::Uuid;
 pub const HARNESS: &str = "agentc-supervisor-windows-reviewer";
 /// The longest a review's launch may take, its preparation included, before
 /// it is ended and its review released: well inside the one-hour review
-/// lease, which is not renewed.
+/// lease, which is not renewed. A preparation is not ended at this limit; one
+/// that took longer starts no launch.
 pub const MAX_REVIEW: Duration = Duration::from_secs(45 * 60);
 /// The most refused submissions remembered; one more forgets them all,
 /// so each is looked at again.

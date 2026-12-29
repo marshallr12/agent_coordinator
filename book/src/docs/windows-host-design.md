@@ -5489,12 +5489,17 @@ a report can only lengthen the wait. A check that advances has no limit of its
 own, since an implementer's task is claimed only after the preparation. A
 review is claimed before it, and its lease of one hour is not renewed, so a
 review's 45 minutes now count from the start of the preparation instead of
-from the launch's start. A preparation that used them up starts no launch.
+from the launch's start. A preparation that used them up starts no launch. This
+is looked at when the preparation ends: one that advances is not ended at 45
+minutes. On a disk so slow that it takes longer than the lease, the review's
+lease runs out and another reviewer may be given the review; the release that
+follows here is then refused.
 
-For each clone the supervisor's log gives the time of both parts.
+For each clone that was made the supervisor's log gives the time of both parts.
+One that failed is logged with its error.
 
 Measured on MiniAir on 2026-12-28 with the real clone process, a pinned copy
-of step 8h's tools (28 350 files) and this repository's mirror:
+of step 8h's tools (28,352 files) and this repository's mirror:
 
 | File cache | Check of the tools | Git |
 | --- | --- | --- |
