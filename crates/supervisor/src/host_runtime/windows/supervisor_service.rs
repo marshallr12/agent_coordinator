@@ -27,8 +27,12 @@
 //! and names every credential it holds in each launch's `prepare` so that
 //! no candidate may carry one. With neither the
 //! service claims nothing, because no provider harness is supported on
-//! Windows; it still writes its heartbeat, and it never opens the runner's
-//! pipe.
+//! Windows; it still writes its heartbeat, and it never opens the
+//! implementer runner's pipe.
+//!
+//! In every mode the review launches an earlier supervisor left are ended
+//! and removed before another launch starts, also when this one has no
+//! reviewer side ([`left_reviews`]).
 use super::Planner;
 use super::authority_pipe::AuthorityServer;
 use super::harness_launches::{self, ReviewerSide, Submissions};
@@ -45,7 +49,8 @@ use super::tool_round;
 use crate::config::Config;
 use crate::host_runtime::{HostRuntime, Refusing};
 use crate::run_loop::Launch;
-use crate::run_loop::review::ReviewDriver;
+use crate::run_loop::await_left_reviews;
+use crate::run_loop::review::{LeftReviews, ReviewDriver};
 use crate::service::authority::{AttemptReader, Authority};
 use crate::service::caps::Caps;
 use crate::service::coordinator::launch_calls::{Answerer, Judge, Live, Role, RoleAccess};
@@ -103,22 +108,42 @@ fn serve(config: &Config, host: &Host) -> Result<bool> {
 }
 
 /// Runs the loop, with what the settings enable, until the service is asked
-/// to end.
+/// to end. A probe starts its launches before the loop, so it waits first
+/// for the review launches that were left.
 fn supervise(config: &Config, settings: &SupervisorSettings, host: &Host) -> Result<()> {
     let pace = ServicePace(settings.state_dir.clone());
-    if settings.probe.enabled {
-        probe(settings)?;
-        without_harness(config, host, pace)
-    } else if settings.tool_probe.enabled {
-        tool_round::serve(settings, &config.windows_publication.remote)?;
-        without_harness(config, host, pace)
+    if settings.probe.enabled || settings.tool_probe.enabled {
+        let mut left = left_reviews(config, settings, host);
+        if !await_left_reviews(left.as_mut(), config, || host.signal().ending()) {
+            return Ok(());
+        }
+        probe_round(config, settings)?;
+        without_harness(config, settings, host, pace)
     } else if settings.stand_in.enabled {
         with_stand_in(config, settings, host, pace)
     } else if settings.coordinator.enabled {
         with_coordinator(config, settings, host, pace)
     } else {
-        without_harness(config, host, pace)
+        without_harness(config, settings, host, pace)
     }
+}
+
+/// What settles the review launches an earlier supervisor left, for a loop
+/// without a reviewer side and for a probe.
+fn left_reviews(
+    config: &Config,
+    settings: &SupervisorSettings,
+    host: &Host,
+) -> Box<dyn LeftReviews> {
+    harness_launches::left_reviews(settings, config, host.shared_signal())
+}
+
+/// Runs the enabled probe round once.
+fn probe_round(config: &Config, settings: &SupervisorSettings) -> Result<()> {
+    if settings.probe.enabled {
+        return probe(settings);
+    }
+    tool_round::serve(settings, &config.windows_publication.remote)
 }
 
 /// Runs the probe round once, serving the launch-calls pipe meanwhile with
@@ -171,7 +196,9 @@ fn with_stand_in(
         .interrupted_by(interrupt);
     let recorded = Recorded::new(remote, ledger.clone());
     let work = StandIn::new(&stand_in.queue_dir, ledger.clone());
-    let driver = LoopDriver::new(recorded, work, pace, host.shared_signal()).with_limits(settings);
+    let driver = LoopDriver::new(recorded, work, pace, host.shared_signal())
+        .with_limits(settings)
+        .with_left(left_reviews(config, settings, host));
     run_with_authority(driver, settings, Box::new(ledger), config)
 }
 
@@ -279,7 +306,10 @@ impl Coordinated<'_> {
         }
         let _calls = Serving::launch_calls(settings, Arc::new(judge))?;
         let signal = self.host.shared_signal();
-        let mut driver = LoopDriver::new(recorded, work, pace, signal).with_live(live);
+        let left = left_reviews(self.config, settings, self.host);
+        let mut driver = LoopDriver::new(recorded, work, pace, signal)
+            .with_live(live)
+            .with_left(left);
         let mut config = self.config.clone();
         config.run.reviewer = self.reviewer.is_some();
         if let Some(reviewer) = self.reviewer {
@@ -397,9 +427,15 @@ impl Drop for Serving {
 
 /// Runs the loop with no work: every poll is refused and the heartbeat
 /// says why.
-fn without_harness(config: &Config, host: &Host, pace: ServicePace) -> Result<()> {
+fn without_harness(
+    config: &Config,
+    settings: &SupervisorSettings,
+    host: &Host,
+    pace: ServicePace,
+) -> Result<()> {
     let refusing = Refusing::new(NO_HARNESS);
-    let mut driver = LoopDriver::new(refusing, NoHarness, pace, host.shared_signal());
+    let mut driver = LoopDriver::new(refusing, NoHarness, pace, host.shared_signal())
+        .with_left(left_reviews(config, settings, host));
     crate::run_loop::run(&mut driver, config, false)
 }
 

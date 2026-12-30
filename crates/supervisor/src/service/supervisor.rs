@@ -28,7 +28,7 @@ use super::tool_probe::ToolProbeSettings;
 use crate::host_runtime::HostRuntime;
 use crate::profile::{Harness, Role};
 use crate::run_loop::lease::Lease;
-use crate::run_loop::review::ReviewDriver;
+use crate::run_loop::review::{LeftReviews, ReviewDriver};
 use crate::run_loop::{Driver, Launch};
 use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -415,6 +415,8 @@ pub struct LoopDriver<H: HostRuntime, W: Work, P: Pace> {
     written: RefCell<BTreeMap<Uuid, (u64, i64)>>,
     /// The host's reviewer side; `None` on a host that reviews nothing.
     reviewer: Option<Box<dyn ReviewDriver>>,
+    /// What settles the reviewer launches that were left when it has none.
+    left: Option<Box<dyn LeftReviews>>,
 }
 
 impl<H: HostRuntime, W: Work, P: Pace> LoopDriver<H, W, P> {
@@ -433,6 +435,7 @@ impl<H: HostRuntime, W: Work, P: Pace> LoopDriver<H, W, P> {
             refused: None,
             written: RefCell::default(),
             reviewer: None,
+            left: None,
         }
     }
 
@@ -474,6 +477,13 @@ impl<H: HostRuntime, W: Work, P: Pace> LoopDriver<H, W, P> {
     /// a task, when the loop's settings say it reviews.
     pub fn with_reviewer(mut self, reviewer: Box<dyn ReviewDriver>) -> Self {
         self.reviewer = Some(reviewer);
+        self
+    }
+
+    /// This driver, settling with `left` before each poll the reviewer
+    /// launches that were left, while it takes no reviews.
+    pub fn with_left(mut self, left: Box<dyn LeftReviews>) -> Self {
+        self.left = Some(left);
         self
     }
 
@@ -558,6 +568,14 @@ impl<H: HostRuntime, W: Work, P: Pace> Driver for LoopDriver<H, W, P> {
     fn reviewer(&mut self) -> Option<&mut dyn ReviewDriver> {
         match &mut self.reviewer {
             Some(reviewer) => Some(reviewer.as_mut()),
+            None => None,
+        }
+    }
+
+    /// What the service was given for the reviewer launches that were left.
+    fn left_reviews(&mut self) -> Option<&mut dyn LeftReviews> {
+        match &mut self.left {
+            Some(left) => Some(left.as_mut()),
             None => None,
         }
     }
@@ -1464,5 +1482,29 @@ mod tests {
             reviewer.reviewer_runner(),
             Some(("agentc-runner-reviewer", "S-1-5-21-1-2-3-1002"))
         );
+    }
+
+    /// A left review launch that may still run at the first look.
+    struct LeftOnce(bool);
+
+    impl LeftReviews for LeftOnce {
+        fn recover(&mut self) -> Option<String> {
+            std::mem::take(&mut self.0).then(|| "review launch r1 may still run".to_owned())
+        }
+    }
+
+    #[test]
+    fn a_service_without_a_reviewer_side_starts_nothing_beside_a_left_review_launch() {
+        let (dir, config) = fixture(&["item-a"]);
+        let driver = driver(dir.path(), Behaviour::Exits, None);
+        let mut driver = driver.with_left(Box::new(LeftOnce(true)));
+        let refused = crate::run_loop::iterate(&mut driver, &config);
+        assert!(
+            matches!(&refused, crate::run_loop::Outcome::Refused(why) if why.contains("r1")),
+            "{refused:?}"
+        );
+        assert!(events(dir.path(), "claim").is_empty());
+        crate::run_loop::iterate(&mut driver, &config);
+        assert_eq!(events(dir.path(), "claim").len(), 1);
     }
 }

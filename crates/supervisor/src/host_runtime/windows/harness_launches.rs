@@ -18,11 +18,12 @@ use super::remote::{PipeLink, RemoteHost};
 use super::supervisor_service::limits_of;
 use crate::config::Config;
 use crate::profile::Role;
-use crate::run_loop::review::ReviewDriver;
+use crate::run_loop::review::{LeftReviews, ReviewDriver};
 use crate::service::coordinator::ProcessCli;
 use crate::service::coordinator::candidates::{CleanClones, RemoteCandidates};
 use crate::service::coordinator::launch_calls::Candidates;
 use crate::service::coordinator::mirror::Mirror;
+use crate::service::coordinator::reviews::recovery::LeftBehind;
 use crate::service::coordinator::reviews::{HostReviewer, Naming, Parts, ReviewApi, Tick};
 use crate::service::coordinator::{Api, CoordinatorSettings};
 use crate::service::harness_settings::HarnessSettings;
@@ -160,6 +161,25 @@ pub fn reviewer(
     let cli = side.cli.clone().with_git(&harness.git_dir);
     let parts = parts(settings, side, reviewed);
     Some(Box::new(HostReviewer::new(host, cli, parts)))
+}
+
+/// What settles the review launches an earlier supervisor left while this
+/// one takes no reviews. It needs no credential and asks only the reviewer
+/// runner. When none is named any more nothing answers for it, and Windows
+/// is asked whether such a launch ended, as for a runner that stays away.
+pub fn left_reviews(
+    settings: &SupervisorSettings,
+    config: &Config,
+    signal: Arc<Signal>,
+) -> Box<dyn LeftReviews> {
+    let unnamed = (settings.reviewer_runner_pipe.as_str(), "");
+    let (pipe, sid) = settings.reviewer_runner().unwrap_or(unnamed);
+    let remote = &config.windows_publication.remote;
+    let planner = reviewer_planner(settings, remote, Reviewed::default());
+    let interrupt = Interrupt::by(signal.clone());
+    let link = PipeLink::new(pipe, sid).interrupted_by(interrupt.clone());
+    let host = RemoteHost::new(planner, link).interrupted_by(interrupt);
+    Box::new(LeftBehind::new(host, config.clone(), tick(signal)))
 }
 
 /// What the reviewer is made of besides its host and CLI: its clean
@@ -354,5 +374,54 @@ mod tests {
         assert!(unmirrored.contains("no mirror"), "{unmirrored}");
         name(launch.session_id, None);
         assert_eq!(planner.clone_at(&launch).unwrap(), None);
+    }
+
+    /// A review launch that `config`'s supervisor left, of a runner process
+    /// and a root that are gone.
+    fn leave(config: &Config, unstarted: bool) {
+        use crate::run_loop::review_cost::ReviewLaunch;
+        let record = ReviewLaunch {
+            session: uuid::Uuid::new_v4(),
+            project: "p".into(),
+            task: "t".into(),
+            activity: "a".into(),
+            attempt: "at".into(),
+            vendor: crate::run_loop::health::Vendor::primary(&config.run),
+            choice: None,
+            boot_id: String::new(),
+            recorded_ms: 1,
+            job: None,
+            root: None,
+            unstarted,
+        };
+        record.save(config).unwrap();
+    }
+
+    #[test]
+    fn left_reviews_are_looked_for_with_and_without_a_named_reviewer_runner() {
+        use crate::service::lifecycle::Request;
+        let state = tempfile::tempdir().unwrap();
+        let config = Config {
+            state_dir: state.path().to_path_buf(),
+            ..Config::default()
+        };
+        let mut settings = SupervisorSettings {
+            reviewer_runner_pipe: format!("agentc-test-none-{}", uuid::Uuid::new_v4().simple()),
+            ..SupervisorSettings::default()
+        };
+        // The wait for its end is over at once.
+        let signal = Arc::new(Signal::default());
+        signal.request(Request::Stop);
+        for sid in ["", "S-1-5-18"] {
+            settings.reviewer_runner_sid = sid.to_owned();
+            let mut left = left_reviews(&settings, &config, signal.clone());
+            assert_eq!(left.recover(), None, "nothing was left");
+            leave(&config, true);
+            assert_eq!(left.recover(), None, "it was never started");
+            leave(&config, false);
+            let reason = left.recover().expect("nobody said that it ended");
+            assert!(reason.contains("may still run"), "{reason}");
+            std::fs::remove_dir_all(state.path().join("reviews")).unwrap();
+        }
     }
 }

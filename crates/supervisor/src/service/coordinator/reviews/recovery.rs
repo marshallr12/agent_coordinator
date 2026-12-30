@@ -5,7 +5,8 @@
 //! record goes once the launch is removed and its cost is in the ledger, so
 //! a record that is there between two reviews belongs to a launch nobody
 //! looked after: its supervisor stopped, or it could not be removed then.
-//! [`HostReviewer::settle_earlier`] ends such a launch and removes it.
+//! [`Settling::settle_earlier`] ends such a launch and removes it, for a host
+//! that reviews and, through [`LeftBehind`], for one that does not now.
 //!
 //! Its verdict is not read. The supervisor that claimed the review is gone,
 //! the review's lease is not renewed, and whoever claims the review next
@@ -15,16 +16,18 @@
 //! ([`ReviewLaunch::unstarted`]). Such a launch cannot run, also when nobody
 //! can be asked about it, so it is removed when that is possible and holds
 //! nothing else back.
-use super::HostReviewer;
+use super::{HostReviewer, Tick};
+use crate::config::Config;
 use crate::host_runtime::{HostRuntime, Recovery, StartIntent};
 use crate::run_loop::cost;
 use crate::run_loop::lease::Lease;
 use crate::run_loop::record::LaunchRecord;
-use crate::run_loop::review::{Review, ReviewClaim};
+use crate::run_loop::review::{LeftReviews, Review, ReviewClaim};
 use crate::run_loop::review_cost::{self, ReviewLaunch};
 use crate::run_loop::{Launch, Suggestion};
 use crate::service::coordinator::Cli;
 use anyhow::{Context, Result};
+use std::collections::BTreeSet;
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
@@ -94,11 +97,82 @@ impl<H: HostRuntime, C: Cli> HostReviewer<H, C> {
         saved.context("record the start of the review launch")
     }
 
+    /// What settles this reviewer's launches.
+    fn settling(&mut self) -> Settling<'_, H> {
+        Settling {
+            host: &mut self.host,
+            config: &self.parts.config,
+            tick: &mut self.parts.tick,
+            uncosted: &mut self.uncosted,
+        }
+    }
+
+    /// Records what the ended `launch` cost and removes it
+    /// ([`Settling::settle`]), and forgets what was held for it.
+    pub(super) fn settle(&mut self, launch: &Launch, recorded: &ReviewLaunch) {
+        self.settling().settle(launch, recorded);
+        (self.parts.name)(launch.session_id, None);
+    }
+
+    /// Ends and removes every launch an earlier supervisor left. Says why no
+    /// other launch may start yet when one of them may still run.
+    pub(super) fn settle_earlier(&mut self) -> Option<String> {
+        self.settling().settle_earlier()
+    }
+}
+
+/// Settles the launches that were left on a host that takes no reviews now:
+/// its harness is off, a probe runs, or it has no reviewer credential. It
+/// makes no coordinator call.
+pub struct LeftBehind<H: HostRuntime> {
+    host: H,
+    config: Config,
+    tick: Tick,
+    uncosted: BTreeSet<Uuid>,
+}
+
+impl<H: HostRuntime> LeftBehind<H> {
+    /// The launches recorded in `config`'s state directory, which ran at
+    /// `host`; a wait for their end goes on while `tick` says so.
+    pub fn new(host: H, config: Config, tick: Tick) -> Self {
+        Self {
+            host,
+            config,
+            tick,
+            uncosted: BTreeSet::new(),
+        }
+    }
+}
+
+impl<H: HostRuntime> LeftReviews for LeftBehind<H> {
+    fn recover(&mut self) -> Option<String> {
+        let mut settling = Settling {
+            host: &mut self.host,
+            config: &self.config,
+            tick: &mut self.tick,
+            uncosted: &mut self.uncosted,
+        };
+        settling.settle_earlier()
+    }
+}
+
+/// What it takes to end, pay for and remove a recorded launch: the host it
+/// ran at and this host's files, but neither a credential nor the
+/// coordinator.
+struct Settling<'a, H: HostRuntime> {
+    host: &'a mut H,
+    config: &'a Config,
+    tick: &'a mut Tick,
+    /// The launches it was said of that no cost is recorded for them.
+    uncosted: &'a mut BTreeSet<Uuid>,
+}
+
+impl<H: HostRuntime> Settling<'_, H> {
     /// Records what the ended `launch` cost, once, and removes it. Its
     /// record stays when either fails, and the next poll tries again.
-    pub(super) fn settle(&mut self, launch: &Launch, recorded: &ReviewLaunch) {
+    fn settle(&mut self, launch: &Launch, recorded: &ReviewLaunch) {
         if self.paid(launch, recorded) && self.discard(launch) {
-            ReviewLaunch::remove(&self.parts.config, &launch.session_id);
+            ReviewLaunch::remove(self.config, &launch.session_id);
             self.uncosted.remove(&launch.session_id);
         }
     }
@@ -108,7 +182,7 @@ impl<H: HostRuntime, C: Cli> HostReviewer<H, C> {
     /// output can still be read later: a cost is recorded once, so a part of
     /// the output would leave it too low for good.
     fn paid(&mut self, launch: &Launch, recorded: &ReviewLaunch) -> bool {
-        if recorded.unstarted || cost::review_settled(&self.parts.config, recorded) {
+        if recorded.unstarted || cost::review_settled(self.config, recorded) {
             return true;
         }
         let session = launch.session_id;
@@ -125,8 +199,7 @@ impl<H: HostRuntime, C: Cli> HostReviewer<H, C> {
         if output.is_none() {
             self.say_uncosted(session);
         }
-        let config = &self.parts.config;
-        review_cost::settle(config, recorded, output.as_deref(), now_ms())
+        review_cost::settle(self.config, recorded, output.as_deref(), now_ms())
     }
 
     /// Says once that the launch `session` has no cost to record.
@@ -141,8 +214,8 @@ impl<H: HostRuntime, C: Cli> HostReviewer<H, C> {
 
     /// Ends and removes every launch an earlier supervisor left. Says why no
     /// other launch may start yet when one of them may still run.
-    pub(super) fn settle_earlier(&mut self) -> Option<String> {
-        let left = ReviewLaunch::load_all(&self.parts.config);
+    fn settle_earlier(&mut self) -> Option<String> {
+        let left = ReviewLaunch::load_all(self.config);
         left.iter().find_map(|recorded| self.settle_left(recorded))
     }
 
@@ -165,7 +238,7 @@ impl<H: HostRuntime, C: Cli> HostReviewer<H, C> {
             revision: 0,
             title: String::new(),
         };
-        let (config, session) = (&self.parts.config, recorded.session);
+        let (config, session) = (self.config, recorded.session);
         let mut launch = Launch::at(config, &recorded.project, suggestion, session);
         launch.vendor = recorded.vendor.clone();
         launch
@@ -176,18 +249,27 @@ impl<H: HostRuntime, C: Cli> HostReviewer<H, C> {
     fn ended(&mut self, launch: &Launch, recorded: &ReviewLaunch) -> bool {
         let record = asked(launch, recorded);
         let over = |host: &H| host.recover(&record, now_ms()) == Recovery::Ended;
-        if over(&self.host) {
+        if over(self.host) {
             return true;
         }
         self.host.terminate(launch);
         for _ in 0..LOOKS {
-            if over(&self.host) {
+            if over(self.host) {
                 return true;
             }
-            if !(self.parts.tick)() {
+            if !(self.tick)() {
                 return false;
             }
         }
         false
+    }
+
+    /// Removes the launch and says whether it is gone.
+    fn discard(&mut self, launch: &Launch) -> bool {
+        let removed = self.host.cleanup(launch);
+        if let Err(error) = &removed {
+            eprintln!("agentc-supervisor run: review cleanup: {error:#}");
+        }
+        removed.is_ok()
     }
 }

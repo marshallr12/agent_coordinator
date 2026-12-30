@@ -1,10 +1,11 @@
 //! A review driven through a fake coordinator, CLI and host.
 use super::super::CliOutput;
+use super::recovery::LeftBehind;
 use super::*;
 use crate::host_runtime::{LaunchIdentity, Recovery, Removed, StartIntent};
 use crate::run_loop::RunConfig;
 use crate::run_loop::record::LaunchRecord;
-use crate::run_loop::review::ReviewOutcome;
+use crate::run_loop::review::{LeftReviews, ReviewOutcome};
 use crate::run_loop::review_cost::ReviewLaunch;
 use crate::service::lifecycle::{Request, Signal};
 use std::cell::Cell;
@@ -675,7 +676,7 @@ fn a_launch_that_ended_while_no_supervisor_ran_is_removed_and_paid_for_once() {
     assert_eq!(reviewer.recover(), None);
     assert_eq!(kept(&reviewer), (0, 1));
     // No CLI call: its verdict is not sent, whatever its lease says.
-    assert_eq!(lines(&seen), ["host cleanup", "named None"]);
+    assert_eq!(lines(&seen), ["host cleanup"]);
 }
 
 #[test]
@@ -686,7 +687,7 @@ fn a_launch_that_still_runs_is_ended_before_it_is_removed() {
     });
     assert_eq!(reviewer.recover(), None);
     assert_eq!(kept(&reviewer), (0, 1));
-    let ended = ["host terminate", "host cleanup", "named None"];
+    let ended = ["host terminate", "host cleanup"];
     assert_eq!(lines(&seen), ended);
 }
 
@@ -779,7 +780,7 @@ fn a_launch_whose_output_is_not_read_to_its_end_is_kept_until_it_is() {
     assert_eq!(lines(&seen), Vec::<String>::new(), "it was removed");
     assert_eq!(reviewer.recover(), None);
     assert_eq!(kept(&reviewer), (0, 1));
-    assert_eq!(lines(&seen), ["host cleanup", "named None"]);
+    assert_eq!(lines(&seen), ["host cleanup"]);
 }
 
 #[test]
@@ -815,4 +816,41 @@ fn a_launch_without_an_output_is_said_once_to_have_no_cost_and_is_removed() {
     assert_eq!(reviewer.recover(), None);
     assert_eq!(kept(&reviewer), (0, 0));
     assert!(reviewer.uncosted.is_empty(), "it is gone");
+}
+
+/// The host of `case` that takes no reviews now, with a launch that was
+/// left; also what it saw and its configuration.
+fn without_reviews(case: Case) -> (LeftBehind<Scripted>, Seen, Config, tempfile::TempDir) {
+    let (reviewer, seen, work) = left_with(case);
+    let HostReviewer { host, parts, .. } = reviewer;
+    let left = LeftBehind::new(host, parts.config.clone(), parts.tick);
+    (left, seen, parts.config, work)
+}
+
+#[test]
+fn a_host_that_takes_no_reviews_now_ends_pays_for_and_removes_what_was_left() {
+    let (mut left, seen, config, _work) = without_reviews(Case {
+        lingers: 3,
+        ..Case::default()
+    });
+    assert_eq!(left.recover(), None);
+    assert_eq!(ReviewLaunch::load_all(&config).len(), 0);
+    let ledger = std::fs::read_to_string(crate::run_loop::cost::ledger(&config)).unwrap();
+    assert_eq!(ledger.lines().count(), 1);
+    // Neither the coordinator nor its CLI was asked for anything.
+    assert_eq!(lines(&seen), ["host terminate", "host cleanup"]);
+    assert_eq!(left.recover(), None);
+    assert_eq!(lines(&seen).len(), 2, "nothing is left to ask about");
+}
+
+#[test]
+fn a_host_that_takes_no_reviews_now_says_when_what_was_left_may_still_run() {
+    let (mut left, _seen, config, _work) = without_reviews(Case {
+        lingers: u32::MAX,
+        go_on: false,
+        ..Case::default()
+    });
+    let reason = left.recover().expect("another launch may start");
+    assert!(reason.contains("may still run"), "{reason}");
+    assert_eq!(ReviewLaunch::load_all(&config).len(), 1);
 }

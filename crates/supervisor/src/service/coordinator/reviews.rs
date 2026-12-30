@@ -48,7 +48,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
-mod recovery;
+pub mod recovery;
 
 /// The harness name a review's session connects with.
 pub const HARNESS: &str = "agentc-supervisor-windows-reviewer";
@@ -274,17 +274,6 @@ impl<H: HostRuntime, C: Cli> HostReviewer<H, C> {
             self.unsupported.clear();
         }
         self.unsupported.insert(submission.to_owned());
-    }
-
-    /// Removes the launch, forgets what was held for it and says whether it
-    /// is gone.
-    fn discard(&mut self, launch: &Launch) -> bool {
-        let removed = self.host.cleanup(launch);
-        if let Err(error) = &removed {
-            eprintln!("agentc-supervisor run: review cleanup: {error:#}");
-        }
-        (self.parts.name)(launch.session_id, None);
-        removed.is_ok()
     }
 }
 

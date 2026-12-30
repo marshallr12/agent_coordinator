@@ -280,6 +280,11 @@ pub trait Driver {
     fn reviewer(&mut self) -> Option<&mut dyn review::ReviewDriver> {
         None
     }
+    /// What settles the reviewer launches that were left while this host
+    /// runs no reviews; `None` where nothing does.
+    fn left_reviews(&mut self) -> Option<&mut dyn review::LeftReviews> {
+        None
+    }
     /// Whether `harness` is signed in (`claude auth status` / `codex login
     /// status`); hosts without the check report healthy.
     fn harness_status(&mut self, _harness: Harness) -> Result<()> {
@@ -551,11 +556,35 @@ pub fn refusal(driver: &impl Driver, settings: &RunConfig) -> Option<String> {
     }
 }
 
-/// Settles the reviewer launches an earlier supervisor left, when this host
-/// reviews; answers why no launch may start yet, if so.
+/// Settles the reviewer launches an earlier supervisor left, whether or not
+/// this host still reviews; answers why no launch may start yet, if so.
 fn recover_reviews(driver: &mut impl Driver, config: &Config) -> Option<String> {
-    let reviewer = driver.reviewer().filter(|_| config.run.reviewer)?;
-    reviewer.recover()
+    if let Some(reviewer) = driver.reviewer().filter(|_| config.run.reviewer) {
+        return reviewer.recover();
+    }
+    driver.left_reviews()?.recover()
+}
+
+/// Waits until none of the reviewer launches that `left` settles may still
+/// run, for a host that starts launches outside the loop. Each look that
+/// finds one is a refused poll in the log and the heartbeat. False when
+/// `stopping` ended the wait.
+pub fn await_left_reviews(
+    left: &mut dyn review::LeftReviews,
+    config: &Config,
+    stopping: impl Fn() -> bool,
+) -> bool {
+    while let Some(reason) = left.recover() {
+        let refused = Outcome::Refused(reason);
+        eprintln!("agentc-supervisor run: {refused:?}");
+        if let Err(error) = beat(&heartbeat_path(config), 0, &refused) {
+            eprintln!("agentc-supervisor run: heartbeat: {error:#}");
+        }
+        if stopping() {
+            return false;
+        }
+    }
+    !stopping()
 }
 
 /// Runs one review poll when the driver has a reviewer side and the

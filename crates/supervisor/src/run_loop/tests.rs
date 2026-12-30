@@ -10,6 +10,9 @@ use std::fs;
 struct Fake {
     /// The reviewer side, when a test gives one.
     reviews: Option<Left>,
+    /// What settles left reviews without a reviewer side, when a test gives
+    /// it.
+    left: Option<Waits>,
     next: Value,
     free: u64,
     steps: Vec<String>,
@@ -92,6 +95,7 @@ impl Fake {
     fn new() -> Self {
         Self {
             reviews: None,
+            left: None,
             next: json!({"action": {"kind": "claim_task", "title": "Fix it",
                 "call": {"body": {"task_id": "t1", "expected_task_revision": 7}}}}),
             free: u64::MAX,
@@ -169,6 +173,10 @@ impl Driver for Fake {
     fn reviewer(&mut self) -> Option<&mut dyn review::ReviewDriver> {
         let reviews = self.reviews.as_mut();
         reviews.map(|reviews| reviews as &mut dyn review::ReviewDriver)
+    }
+    fn left_reviews(&mut self) -> Option<&mut dyn review::LeftReviews> {
+        let left = self.left.as_mut();
+        left.map(|left| left as &mut dyn review::LeftReviews)
     }
     fn report_costs(&mut self, _config: &Config) {
         self.cost_reports += 1;
@@ -576,6 +584,52 @@ fn a_reviewer_launch_that_may_still_run_holds_every_other_launch_back() {
     fake.reviews = Some(Left(None, review::Strikes::default()));
     iterate(&mut fake, &settings);
     assert!(fake.steps.contains(&"start".to_owned()), "{:?}", fake.steps);
+}
+
+/// A left review launch that may still run for so many looks.
+struct Waits(u32);
+
+impl review::LeftReviews for Waits {
+    fn recover(&mut self) -> Option<String> {
+        self.0 = self.0.checked_sub(1)?;
+        Some("review launch r1 may still run".to_owned())
+    }
+}
+
+#[test]
+fn a_left_review_launch_holds_a_loop_without_a_reviewer_side_back_until_it_ended() {
+    let dir = tempfile::tempdir().unwrap();
+    let settings = config(dir.path());
+    let mut fake = Fake::new();
+    fake.left = Some(Waits(1));
+    let refused = Outcome::Refused("review launch r1 may still run".to_owned());
+    assert_eq!(iterate(&mut fake, &settings), refused);
+    assert_eq!(fake.steps, Vec::<String>::new(), "something was asked for");
+    iterate(&mut fake, &settings);
+    assert!(fake.steps.contains(&"start".to_owned()), "{:?}", fake.steps);
+}
+
+#[test]
+fn a_launch_outside_the_loop_waits_for_a_left_review_launch_and_the_heartbeat_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let settings = config(dir.path());
+    fs::create_dir_all(&settings.state_dir).unwrap();
+    let mut left = Waits(2);
+    assert!(await_left_reviews(&mut left, &settings, || false));
+    assert_eq!(left.0, 0, "it did not wait to the end");
+    let beat: Value =
+        serde_json::from_slice(&fs::read(heartbeat_path(&settings)).unwrap()).unwrap();
+    assert_eq!(beat["stop"], "review launch r1 may still run");
+}
+
+#[test]
+fn a_stop_ends_the_wait_for_a_left_review_launch_and_nothing_starts() {
+    let dir = tempfile::tempdir().unwrap();
+    let settings = config(dir.path());
+    let mut left = Waits(u32::MAX);
+    assert!(!await_left_reviews(&mut left, &settings, || true));
+    assert_eq!(left.0, u32::MAX - 1, "one look");
+    assert!(!await_left_reviews(&mut Waits(0), &settings, || true));
 }
 
 #[test]

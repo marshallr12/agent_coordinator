@@ -5498,6 +5498,14 @@ task `766582d1`:
   the start is asked for, and no start is asked for before the record says that it
   is. When the runner is stopped at the claim, the review goes back, implementers
   carry on, and each poll tries again to remove what the preparation left.
+- **It is taken up whether or not the host still reviews** (since task `ee5f6da1`). A
+  supervisor that starts with its harness off, without a reviewer's credential, with
+  the stand-in or with nothing to do settles such a launch the same way at each poll.
+  A probe starts its launches before the first poll, so it waits first, and the
+  heartbeat says for what; a stop of the service ends that wait and the probe does
+  not run. None of this needs a credential or asks the coordinator, only the reviewer
+  runner. When `reviewer_runner_sid` is empty no runner can be asked: Windows then
+  says whether the launch ended, and its record stays until a runner is named again.
 - **Its verdict is not read**, whether or not the review's lease is over. The lease
   runs out, and the next claim of the review decides it.
 - **A reviewer's cost is recorded**, once for each launch, as an implementer's is. So

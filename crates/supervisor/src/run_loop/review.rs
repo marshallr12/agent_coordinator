@@ -111,6 +111,13 @@ pub trait ReviewDriver {
     fn strikes(&mut self) -> &mut Strikes;
 }
 
+/// Settles the reviewer launches an earlier supervisor left, on a host that
+/// reviews nothing now, as [`ReviewDriver::recover`] does on one that does.
+pub trait LeftReviews {
+    /// Why no launch may start yet, if one of them may still run.
+    fn recover(&mut self) -> Option<String>;
+}
+
 /// Consecutive failed verdicts per submission, kept in memory, so a broken
 /// reviewer cannot burn launches on one submission forever.
 #[derive(Debug, Default)]
