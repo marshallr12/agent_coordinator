@@ -1,11 +1,15 @@
+use super::review::ReviewClaim;
 use super::*;
 use crate::host_runtime::{LaunchIdentity, Observation, Recovery, Removed, StartIntent};
+use coordinator_core::workflow::ReviewInput;
 use std::fs;
 
 /// A coordinator and host stand-in with a fake clock: one queued `next`,
 /// steps recorded, and a launch that marks its run started at spawn and
 /// terminal when it exits at `exit_at` (or on a signal).
 struct Fake {
+    /// The reviewer side, when a test gives one.
+    reviews: Option<Left>,
     next: Value,
     free: u64,
     steps: Vec<String>,
@@ -82,6 +86,7 @@ impl Fake {
     /// launch exits after a minute.
     fn new() -> Self {
         Self {
+            reviews: None,
             next: json!({"action": {"kind": "claim_task", "title": "Fix it",
                 "call": {"body": {"task_id": "t1", "expected_task_revision": 7}}}}),
             free: u64::MAX,
@@ -154,6 +159,10 @@ impl Fake {
 }
 
 impl Driver for Fake {
+    fn reviewer(&mut self) -> Option<&mut dyn review::ReviewDriver> {
+        let reviews = self.reviews.as_mut();
+        reviews.map(|reviews| reviews as &mut dyn review::ReviewDriver)
+    }
     fn report_costs(&mut self, _config: &Config) {
         self.cost_reports += 1;
     }
@@ -498,6 +507,49 @@ fn a_reviewer_over_its_daily_cap_takes_no_review() {
         "{:?}",
         fake.steps
     );
+}
+
+/// A reviewer side that only knows whether an earlier launch of it may
+/// still run, and why.
+struct Left(Option<String>, review::Strikes);
+
+impl review::ReviewDriver for Left {
+    fn next_review(&mut self, _exclude: &[String]) -> Result<Value> {
+        anyhow::bail!("no review is offered")
+    }
+    fn claim_review(&mut self, _: &review::Review, _: &select::Choice) -> Result<ReviewClaim> {
+        unreachable!("nothing is offered")
+    }
+    fn run_reviewer(&mut self, _: &review::Review, _: &ReviewClaim) -> Result<String> {
+        unreachable!("nothing is claimed")
+    }
+    fn decide(&mut self, _: &review::Review, _: &ReviewClaim, _: &ReviewInput) -> Result<()> {
+        unreachable!("nothing is claimed")
+    }
+    fn release_review(&mut self, _: &review::Review, _: &ReviewClaim, _: &str) -> Result<()> {
+        unreachable!("nothing is claimed")
+    }
+    fn recover(&mut self) -> Option<String> {
+        self.0.clone()
+    }
+    fn strikes(&mut self) -> &mut review::Strikes {
+        &mut self.1
+    }
+}
+
+#[test]
+fn a_reviewer_launch_that_may_still_run_holds_every_other_launch_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut settings = config(dir.path());
+    settings.run.reviewer = true;
+    let mut fake = Fake::new();
+    let why = "review launch r1 may still run".to_owned();
+    fake.reviews = Some(Left(Some(why.clone()), review::Strikes::default()));
+    assert_eq!(iterate(&mut fake, &settings), Outcome::Refused(why));
+    assert_eq!(fake.steps, Vec::<String>::new(), "something was asked for");
+    fake.reviews = Some(Left(None, review::Strikes::default()));
+    iterate(&mut fake, &settings);
+    assert!(fake.steps.contains(&"start".to_owned()), "{:?}", fake.steps);
 }
 
 #[test]

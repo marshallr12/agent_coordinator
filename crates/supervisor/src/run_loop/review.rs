@@ -101,9 +101,12 @@ pub trait ReviewDriver {
     /// Releases the claimed review with a handoff; the service queues it again.
     fn release_review(&mut self, review: &Review, claim: &ReviewClaim, summary: &str)
     -> Result<()>;
-    /// Settles the cost of reviewer launches an earlier supervisor left
-    /// unsettled (it stopped between a launch's end and its cleanup).
-    fn recover(&mut self) {}
+    /// Settles the reviewer launches an earlier supervisor left (it stopped
+    /// before a launch's cleanup). Called before any launch of a poll;
+    /// answers why none may start yet, if so.
+    fn recover(&mut self) -> Option<String> {
+        None
+    }
     /// The failed-verdict counts this host keeps between polls.
     fn strikes(&mut self) -> &mut Strikes;
 }

@@ -22,13 +22,11 @@
 //! - the submission's artifacts are not staged for the launch;
 //! - the repository's instruction files are not added to the prompt (the
 //!   launch reads them in the tree, at the candidate, as data);
-//! - what a review used is not recorded, so the reviewer's daily cap
-//!   never refuses one;
-//! - a reviewer launch left by a supervisor that stopped is not settled
-//!   here: its runner ends it when it restarts, and its review's lease
-//!   runs out;
 //! - the launch makes no coordinator call, so the judge is told nothing
 //!   of it.
+//!
+//! A launch left by a supervisor that stopped is ended and removed before
+//! any other launch starts ([`recovery`]); its review's lease runs out.
 //!
 //! The host keeps the first 64 MiB of a launch's output. A review that
 //! wrote more has lost its verdict, which is at the end, and is released.
@@ -48,6 +46,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
+
+mod recovery;
 
 /// The harness name a review's session connects with.
 pub const HARNESS: &str = "agentc-supervisor-windows-reviewer";
@@ -265,12 +265,15 @@ impl<H: HostRuntime, C: Cli> HostReviewer<H, C> {
         self.unsupported.insert(submission.to_owned());
     }
 
-    /// Removes the launch and forgets what was held for it.
-    fn discard(&mut self, launch: &Launch) {
-        if let Err(error) = self.host.cleanup(launch) {
+    /// Removes the launch, forgets what was held for it and says whether it
+    /// is gone.
+    fn discard(&mut self, launch: &Launch) -> bool {
+        let removed = self.host.cleanup(launch);
+        if let Err(error) = &removed {
             eprintln!("agentc-supervisor run: review cleanup: {error:#}");
         }
         (self.parts.name)(launch.session_id, None);
+        removed.is_ok()
     }
 }
 
@@ -408,15 +411,22 @@ impl<H: HostRuntime, C: Cli> ReviewDriver for HostReviewer<H, C> {
         })
     }
 
-    /// Names the candidate for the launch, runs it to its end and removes
-    /// it, whatever its end was.
+    /// Writes the launch down, names its candidate, runs it to its end and
+    /// settles it, whatever its end was.
     fn run_reviewer(&mut self, review: &Review, claim: &ReviewClaim) -> Result<String> {
         let candidate = candidate_of(&claim.submission)?;
         let launch = self.launch_of(review, claim);
+        let recorded = self.recorded(review, claim);
+        (recorded.save(&self.parts.config)).context("record the review launch")?;
         (self.parts.name)(claim.session, Some(candidate));
         let output = self.run(&launch, review, claim);
-        self.discard(&launch);
+        self.settle(&launch, &recorded);
         output
+    }
+
+    /// Ends and removes what an earlier supervisor's reviews left.
+    fn recover(&mut self) -> Option<String> {
+        self.settle_earlier()
     }
 
     /// Posts the decision; the CLI adds the generation and the submission.

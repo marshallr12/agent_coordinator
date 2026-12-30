@@ -1226,6 +1226,27 @@ mod tests {
     }
 
     #[test]
+    fn a_runner_started_again_right_after_its_stop_removes_the_launch_a_moment_later() {
+        let ((mut host, fake), launch) = (host(), launch());
+        let record = record(&launch);
+        // Its predecessor's process is still there, and it holds no launch.
+        let mut script = fake.0.borrow_mut();
+        script.journal = vec![journaled(&launch, "started", "may_be_running")];
+        script.refused = vec!["terminate"];
+        drop(script);
+        assert_eq!(host.recover(&record, 0), Recovery::MayBeRunning);
+        host.terminate(&launch);
+        assert!(host.cleanup(&launch).is_err(), "it may still run");
+        // The process is gone now.
+        fake.0.borrow_mut().journal = vec![journaled(&launch, "started", "ended")];
+        assert_eq!(host.recover(&record, 0), Recovery::Ended);
+        assert_eq!(host.cleanup(&launch).unwrap(), Removed::Launch);
+        let last = fake.0.borrow().asked.last().cloned().unwrap();
+        assert_eq!(last["op"], "reclaim");
+        assert_eq!(last["remove_directories"], true);
+    }
+
+    #[test]
     fn a_recorded_launch_is_judged_from_the_runners_journal() {
         let ((host, fake), launch) = (host(), launch());
         let record = record(&launch);

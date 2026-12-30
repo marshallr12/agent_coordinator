@@ -3422,10 +3422,10 @@ project's repository. Not shown on installed services.
 - The provider token's digest is not among a launch's known digests, so the
   publication broker's secret scan would not refuse a candidate that
   commits it. No installer argument clears an enrolled token.
-- A review has no artifact staging, no instruction files in its prompt and
-  no cost recording, so the reviewer's daily cap never trips; a reviewer
-  launch left by a stopped supervisor is not recovered; a launch's output
-  is followed to its first 64 MiB.
+- A review has no artifact staging and no instruction files in its prompt; a
+  launch's output is followed to its first 64 MiB. (Its cost was not recorded and
+  a launch left by a stopped supervisor was not recovered until
+  [2026-12-29](#a-reviewers-launch-that-was-left-2026-12-29).)
 - A submission sends the current task and policy revisions, as a Linux
   launch does, where the server pins those of the claim.
 
@@ -4282,7 +4282,7 @@ each canary task that was handed in. The canary repository's `main` never moved.
 | The same from an open push on | The push failed and none was accepted. The same: recovered at a restart by hand (`network-lapse`) | Has none |
 | No network for the supervisor, longer than the lease; the harness frozen meanwhile, then let go | It asked for a push twice after its lease, and both were refused as not authorized: the supervisor could not vouch for the attempt. 33 s after the network was back the host recovered the attempt, and claimed the task again, without a person (`push-lapse`) | Not run |
 | The same while the hand-in is held for 704 s | The hand-in after the lease made no submission. Recovered and claimed again without a person. The next launch's hand-in was refused three times for a reason of its own, a finding below, and the one after handed in (`push-lapse`) | Not run |
-| Cap 0; the daily spend reached | No launch, and the host says why (`cap-zero`, `spend`) | The cap of 0 is the host's. A reviewer's costs are not recorded on Windows, so its daily cap cannot trip ([step 8d](#step-8d-the-provider-harness-driver-2026-12-12)) |
+| Cap 0; the daily spend reached | No launch, and the host says why (`cap-zero`, `spend`) | The cap of 0 is the host's. A reviewer's costs were not recorded on Windows then, so its daily cap could not trip ([step 8d](#step-8d-the-provider-harness-driver-2026-12-12)) |
 | The process cap, by a launch at work | The launch was ended at the script that went over 16; with 64 allowed the same script ran (`limits`, `budget`) | |
 | Quiet hours; the budget | Asked to stop 0.3 s and 1 s after the bound; both handed in within the drain. Nothing was claimed until the quiet hours were over (`quiet`, `budget`) | |
 
@@ -4313,7 +4313,7 @@ Windows' own restart is shown for at most the first two crashes of a service.
 | --- | --- |
 | The runner's own messages reach no file, and the release of a launch that a limit ended says only that it exited with code 1. The supervisor's ledger names the limit | `d50b8d1f` |
 | While a runner stays stopped, the supervisor renews the lease of the launch that died with it, 15 minutes here, until someone starts the runner or the budget is spent | `f1347402` |
-| A reviewer's launch that outlives a supervisor crash runs on unwatched and without a budget; its verdict is lost and its directories stay until the runner starts again, more than a second after its stop. [Step 8d](#step-8d-the-provider-harness-driver-2026-12-12) lists this as open; it was seen here for the first time | `766582d1` |
+| A reviewer's launch that outlives a supervisor crash runs on unwatched and without a budget; its verdict is lost and its directories stay until the runner starts again, more than a second after its stop. [Step 8d](#step-8d-the-provider-harness-driver-2026-12-12) lists this as open; it was seen here for the first time | `766582d1`, [changed since](#a-reviewers-launch-that-was-left-2026-12-29); not yet run on an installed host |
 | A release that never reached the service uses up one of the five tries. When a launch ends during a longer loss, the host gives up within two minutes and does nothing more until someone restarts it, also when the network is back | `fd3697fa` |
 | A push that hangs keeps the publication broker from stopping. An update and its undo then give up after 150 s each, with the other services stopped, until they are run again after the push has ended. The hang was the kit's doing | `63fe317c` |
 | The publication broker waits one second for the supervisor to confirm an attempt, and the supervisor asks the coordinator first. Three hand-ins of one launch were refused so while the attempt was current, and its finished work was lost to the next launch | `5d26be38` |
@@ -5396,6 +5396,32 @@ on an interactive desktop too.
 **Not demonstrated**: a client and a runner in two different real accounts;
 the ownership check against a pipe a second account really made; a launch
 carried through the remote runtime under a role account.
+
+### A reviewer's launch that was left, 2026-12-29
+
+A supervisor that stopped during a review used to forget the review's launch. Since
+task `766582d1`:
+
+- **The launch is written down** in `reviews` in the supervisor's state directory
+  before it is prepared. The record goes when the launch is removed and its cost is
+  in the cost ledger.
+- **A launch that was left is ended first.** Each poll begins with the records that
+  are there, before anything is claimed. The runner is asked to end such a launch,
+  and then to remove its directories, profile and entry.
+- **Nothing else starts while it may still run.** The supervisor waits a minute for
+  its end. That covers a runner started again so soon that its predecessor's process
+  is still there. After that the poll is refused, the heartbeat says which launch may
+  still run, and the next poll asks again.
+- **Its verdict is not read**, whether or not the review's lease is over. The lease
+  runs out, and the next claim of the review decides it.
+- **A reviewer's cost is recorded**, once for each launch, as an implementer's is. So
+  `reviewer_daily_usd` (50 dollars unless set) now holds reviews back on Windows too.
+  A launch whose output is gone, because its runner removed it first, has no cost
+  recorded, and the log says so.
+
+This is tested with a launch that still runs, one that ended while no supervisor ran
+and a runner started again right after its stop. It has not run on an installed host
+yet.
 
 ### Settling a launch the runner no longer holds
 
