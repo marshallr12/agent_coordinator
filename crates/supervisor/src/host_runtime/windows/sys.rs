@@ -9,7 +9,7 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSecurityDescriptorToStringSecurityDescriptorW, ConvertSidToStringSidW,
-    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, ConvertStringSidToSidW, SDDL_REVISION_1,
 };
 use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES};
 use windows_sys::core::BOOL;
@@ -82,6 +82,16 @@ impl Drop for Local {
         // SAFETY: the allocation is owned here and freed exactly once.
         unsafe { LocalFree(self.0) };
     }
+}
+
+/// The SID `text` names, in an allocation the result frees.
+pub(crate) fn parse_sid(text: &str) -> Result<Local> {
+    let wide_text = wide(text)?;
+    let mut sid: PSID = std::ptr::null_mut();
+    // SAFETY: the text is NUL-terminated and `sid` receives a LocalAlloc block.
+    let converted = unsafe { ConvertStringSidToSidW(wide_text.as_ptr(), &mut sid) };
+    check(converted, "reading a SID")?;
+    Ok(Local::owned(sid))
 }
 
 /// `sid` as `S-1-...` text. `sid` must point to a valid SID.

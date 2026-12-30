@@ -34,6 +34,7 @@ pub mod review;
 pub mod review_cost;
 pub mod review_lease;
 pub mod select;
+pub mod unanswered;
 pub mod unsubmitted;
 pub mod usage;
 
@@ -251,7 +252,9 @@ pub trait Driver {
     /// from the task detail; `None` when it cannot be read.
     fn attempt_state(&mut self, launch: &Launch, lease: &Lease) -> Option<String>;
     /// Releases the attempt in the launch's session with a handoff
-    /// `summary`; an attempt that is no longer active counts as released.
+    /// `summary`; an attempt that is no longer active counts as released. It
+    /// fails with [`unanswered::Unanswered`] when the service gave no final
+    /// answer.
     fn release(&mut self, launch: &Launch, lease: &Lease, summary: &str) -> Result<()>;
     /// Whether the launch's `$RUN` holds the regular file `name` (a state
     /// marker), never following a symlink.

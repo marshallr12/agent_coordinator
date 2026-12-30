@@ -19,7 +19,7 @@
 //! which ends its sessions and removes its pipe, so a stopped broker serves
 //! nothing and ongoing egress ends with it.
 use super::authority_pipe::AuthorityRoute;
-use super::broker::{Broker, Handler};
+use super::broker::{Broker, Handler, STOP_LIMIT};
 use super::broker_control::Control;
 use super::egress_broker::{self, Egress};
 use super::publication_broker::{self, Publication};
@@ -42,10 +42,9 @@ use windows_sys::Win32::Foundation::HANDLE;
 pub const TICK: Duration = Duration::from_millis(250);
 /// How long Windows may wait for the service to report that it started.
 const START_HINT: Duration = Duration::from_secs(30);
-/// How long Windows may wait for the broker's launches to close. A close
-/// waits for a push's Git work under way; the service keeps no checkpoint
-/// running meanwhile, so a longer close outlasts the hint.
-const STOP_HINT: Duration = Duration::from_secs(60);
+/// How long Windows may wait for the broker's launches to close. The service
+/// keeps no checkpoint running meanwhile, so the hint covers the limit.
+const STOP_HINT: Duration = STOP_LIMIT.saturating_add(Duration::from_secs(10));
 
 /// Runs the egress broker as the service `[windows_egress] name`, allowing
 /// the Linux proxy's destinations. From a console it fails at once.

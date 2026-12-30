@@ -18,6 +18,9 @@ struct Fake {
     fail_register: bool,
     fail_start: bool,
     fail_release: bool,
+    /// How many releases the service gives no answer to before it can be
+    /// reached again.
+    unanswered_releases: usize,
     now: i64,
     /// When the running launch exits; `None` until it is told to.
     exit_at: Option<i64>,
@@ -96,6 +99,7 @@ impl Fake {
             fail_register: false,
             fail_start: false,
             fail_release: false,
+            unanswered_releases: 0,
             now: 0,
             exit_at: Some(60_000),
             running: None,
@@ -272,7 +276,11 @@ impl Driver for Fake {
     fn release(&mut self, _launch: &Launch, lease: &Lease, summary: &str) -> Result<()> {
         self.steps.push("release".into());
         self.released_in.push(self.selected);
-        anyhow::ensure!(!self.fail_release, "service unavailable");
+        if self.unanswered_releases > 0 {
+            self.unanswered_releases -= 1;
+            return Err(unanswered::Unanswered("transport_failure".into()).into());
+        }
+        anyhow::ensure!(!self.fail_release, "validation_failed");
         self.releases.push(format!("{}: {summary}", lease.attempt));
         Ok(())
     }
@@ -986,6 +994,42 @@ fn releases_are_retried_a_bounded_number_of_times_until_a_restart() {
     fake.fail_release = false;
     run(&mut fake, &settings, true).unwrap();
     assert!(LaunchRecord::load_all(&settings).is_empty());
+}
+
+#[test]
+fn a_release_without_an_answer_is_tried_until_the_network_is_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let settings = config(dir.path());
+    crashed(dir.path(), "boot-0");
+    let mut fake = Fake::new();
+    let polls = 3 * record::MAX_RELEASE_TRIES as usize;
+    (fake.unanswered_releases, fake.fail_claim) = (polls, true);
+    for _ in 0..polls {
+        iterate(&mut fake, &settings);
+    }
+    let kept = LaunchRecord::load_all(&settings);
+    assert_eq!((kept.len(), kept[0].release_failures), (1, 0));
+    // The same loop, not restarted, releases it and claims again.
+    fake.fail_claim = false;
+    let outcome = iterate(&mut fake, &settings);
+    assert!(matches!(outcome, Outcome::Launched { .. }), "{outcome:?}");
+    assert!(LaunchRecord::load_all(&settings).is_empty());
+}
+
+#[test]
+fn a_network_loss_does_not_reset_or_add_to_the_refused_tries() {
+    let dir = tempfile::tempdir().unwrap();
+    let settings = config(dir.path());
+    crashed(dir.path(), "boot-0");
+    let mut fake = Fake::new();
+    (fake.fail_release, fake.next) = (true, json!({"action": null}));
+    for lost in [0, 2, 0] {
+        fake.unanswered_releases = lost;
+        for _ in 0..=lost {
+            iterate(&mut fake, &settings);
+        }
+    }
+    assert_eq!(LaunchRecord::load_all(&settings)[0].release_failures, 3);
 }
 
 #[test]

@@ -138,7 +138,7 @@ fn an_attempt_that_ended_otherwise_is_not_recovered() {
 
 #[test]
 fn only_what_the_cli_did_not_send_or_saw_unanswered_is_tried_again() {
-    let again = |exit, code| unanswered(&refused(exit, code));
+    let again = |exit, code| not_final(&refused(exit, code));
     assert!(again(LOST_EXIT, "transport_failure") && again(LOCAL_EXIT, NOT_SENT));
     assert!(again(6, OTHER_CLI) && !again(6, "validation_failed"));
     assert!(!again(LOCAL_EXIT, "not_found") && !again(5, "policy_changed"));

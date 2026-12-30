@@ -14,17 +14,19 @@
 //!
 //! [`Broker::close`] removes the grant, wakes the threads, ends a session
 //! that is still going and joins them; the pipe's name is gone once it
-//! returns. Opening a launch again gives it a higher generation.
+//! returns. Opening a launch again gives it a higher generation. A broker
+//! that goes waits at most [`STOP_LIMIT`] for all its launches.
 use super::pipe::{Accepted, Pipe, Session};
 use super::sys::{Handle, check};
+use crate::service::interrupt::{Interrupt, LOOK};
+use crate::service::lifecycle::{Request, Signal};
 use crate::service::pipe_policy::{Refusal, checked_sid, pipe_path};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent};
 
 /// How many clients of one launch a broker serves at once.
@@ -32,6 +34,12 @@ pub const INSTANCES: u32 = 4;
 /// How long one wait for a client lasts before the thread looks whether its
 /// pipe is closing.
 const TICK: Duration = Duration::from_millis(500);
+/// How long a broker that goes waits for its sessions, all launches
+/// together. A session of the publication broker needs less: 20 seconds for
+/// Git at the remote and 5 to end it, the reply, and the revocation of its
+/// token. The limit is for whatever else keeps one. It fits into the 120
+/// seconds Windows gives a service at preshutdown and the 150 an update waits.
+pub const STOP_LIMIT: Duration = Duration::from_secs(90);
 /// The longest service name, so a pipe name stays within its limit.
 const SERVICE_LIMIT: usize = 32;
 
@@ -196,7 +204,8 @@ pub trait Handler: Send + Sync {
 pub struct Halt {
     /// A manual-reset event, so every thread's wait ends once it is set.
     event: Handle,
-    asked: AtomicBool,
+    /// Says the same to what looks at it from time to time.
+    signal: Arc<Signal>,
 }
 
 // SAFETY: an event handle is a process-wide value; setting it and waiting
@@ -210,20 +219,25 @@ impl Halt {
         let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
         Ok(Self {
             event: Handle::owned(event, "CreateEventW")?,
-            asked: AtomicBool::new(false),
+            signal: Arc::default(),
         })
     }
 
     /// Asks every thread to end and wakes the ones that wait.
     pub(crate) fn ask(&self) -> Result<()> {
-        self.asked.store(true, Ordering::SeqCst);
+        self.signal.request(Request::Stop);
         // SAFETY: the event handle is live.
         check(unsafe { SetEvent(self.event.raw()) }, "SetEvent")
     }
 
     /// Whether the launch's pipe is closing.
     pub fn asked(&self) -> bool {
-        self.asked.load(Ordering::SeqCst)
+        self.signal.ending()
+    }
+
+    /// What gives up a program that runs for the launch once it closes.
+    pub fn interrupt(&self) -> Interrupt {
+        Interrupt::by(self.signal.clone())
     }
 
     /// The event [`Halt::ask`] sets, which a pipe of this launch is made
@@ -252,6 +266,16 @@ impl Server {
             let _ = thread.join();
         }
         asked
+    }
+
+    /// Waits until `deadline` for the threads, which were asked to end, and
+    /// leaves one that has not ended by then to the end of the process.
+    /// Whether all have ended.
+    fn wait(self, deadline: Instant) -> bool {
+        while Instant::now() < deadline && !self.threads.iter().all(JoinHandle::is_finished) {
+            std::thread::sleep(LOOK);
+        }
+        self.threads.iter().all(JoinHandle::is_finished)
     }
 }
 
@@ -419,13 +443,22 @@ impl Broker {
 }
 
 impl Drop for Broker {
-    /// Closes every launch, so no thread outlives the broker, and then
-    /// tells the handler that the broker is going.
+    /// Closes every launch within [`STOP_LIMIT`] in all and then tells the
+    /// handler that the broker is going. All are asked to end before any is
+    /// waited for, so that they use the same time.
     fn drop(&mut self) {
-        for launch in self.launches() {
-            if let Err(error) = self.close(&launch) {
+        self.lock().clear();
+        for (launch, server) in &self.open {
+            if let Err(error) = server.halt.ask() {
                 eprintln!("agentc-supervisor: broker pipe of {launch}: {error:#}");
             }
+        }
+        let deadline = Instant::now() + STOP_LIMIT;
+        for (launch, server) in std::mem::take(&mut self.open) {
+            if !server.wait(deadline) {
+                eprintln!("agentc-supervisor: broker pipe of {launch}: a session did not end");
+            }
+            self.handler.closed(&launch);
         }
         self.handler.stopped();
     }
@@ -491,7 +524,6 @@ mod tests {
     use std::fs::OpenOptions;
     use std::io::Write;
     use std::os::windows::fs::OpenOptionsExt;
-    use std::time::Instant;
 
     /// A package no token on this host carries.
     const PACKAGE: &str = "S-1-15-2-1-2-3-4-5-6-7";
@@ -612,6 +644,23 @@ mod tests {
         }
         let too_many = vec![digest; MAX_KNOWN_DIGESTS + 1];
         assert!(grant.with_known_digests(too_many).is_err());
+    }
+
+    #[test]
+    fn a_server_whose_thread_does_not_end_is_waited_for_only_until_the_deadline() {
+        let (go, held) = std::sync::mpsc::channel::<()>();
+        let server = |work: Box<dyn FnOnce() + Send>| Server {
+            package: PACKAGE.to_owned(),
+            halt: Arc::new(Halt::new().unwrap()),
+            threads: vec![std::thread::spawn(work)],
+        };
+        let began = Instant::now();
+        let stuck = server(Box::new(move || _ = held.recv()));
+        assert!(!stuck.wait(began + Duration::from_millis(300)));
+        assert!(began.elapsed() < Duration::from_secs(10));
+        drop(go);
+        let ending = server(Box::new(|| {}));
+        assert!(ending.wait(began + Duration::from_secs(60)));
     }
 
     #[test]

@@ -15,7 +15,10 @@
 //!   seen: when `observe` fails and the journal, asked separately, no
 //!   longer names the launch or says an earlier runner's launch ended (a
 //!   runner restarted and reclaimed it), `observe` answers
-//!   [`Observation::Gone`].
+//!   [`Observation::Gone`]. The one exception is a runner that stays silent
+//!   for longer than Windows takes to start it again: then Windows' word is
+//!   taken that neither the runner's process nor the launch's is there any
+//!   more ([`unreached`]).
 //! - A launch is started by one `start` request and never by a second: the
 //!   runner refuses to prepare an id it has journaled, and this runtime
 //!   forgets a launch's command once it asked for the start.
@@ -35,6 +38,7 @@ use super::launch_clone::At;
 use super::launcher::Staged;
 use super::pipe_client::Client;
 use super::process::Command;
+use super::{scm, token_inventory};
 use crate::host_runtime::{
     HostRuntime, LaunchIdentity, Observation, Recovery, Removed, StartIntent,
 };
@@ -48,6 +52,9 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
+
+mod unreached;
+use unreached::{Unheard, Unreached};
 
 /// How long the host waits between two questions about a clone.
 const CLONE_TICK: Duration = Duration::from_millis(250);
@@ -133,7 +140,14 @@ impl PipeLink {
     ) -> (Option<Client>, Result<Value>) {
         let mut client = match client.map_or_else(|| Client::connect(name, sid), Ok) {
             Ok(client) => client,
-            Err(error) => return (None, Err(error)),
+            Err(error) => {
+                return (
+                    None,
+                    Err(explained(error, sid, |name| {
+                        scm::is_stopped(name).unwrap_or(false)
+                    })),
+                );
+            }
         };
         let answer = client.ask(request);
         (answer.is_ok().then_some(client), answer)
@@ -162,6 +176,19 @@ impl Link for PipeLink {
 
     fn looks_after(&mut self, started: bool) {
         self.started = started;
+    }
+}
+
+/// `error`, met when the pipe of the account `sid` was opened, with what a
+/// person has to do when that account's service is `stopped`.
+fn explained(error: anyhow::Error, sid: &str, stopped: impl Fn(&str) -> bool) -> anyhow::Error {
+    let service = token_inventory::service_of(sid);
+    match service.filter(|name| stopped(name)) {
+        Some(name) => error.context(format!(
+            "the service {name} is stopped; Windows starts it again after a crash, but only twice \
+             a day: if it stays stopped, an administrator has to start it"
+        )),
+        None => error,
     }
 }
 
@@ -197,6 +224,9 @@ pub struct RemoteHost<P: Planner, L: Link> {
     /// What has been read of each harness launch's output; a cell for the
     /// same reason as `link`, and forgotten with the launch's cleanup.
     outputs: RefCell<BTreeMap<Uuid, Followed>>,
+    /// What Windows can be asked about each launch while its runner does not
+    /// answer; a cell for the same reason as `link`.
+    unreached: RefCell<Unreached>,
     /// The commit each launch's clone was made at; forgotten with the
     /// launch's cleanup.
     bases: BTreeMap<Uuid, String>,
@@ -218,6 +248,7 @@ impl<P: Planner, L: Link> RemoteHost<P, L> {
             exceeded: BTreeMap::new(),
             cpu_ms: BTreeMap::new(),
             outputs: RefCell::default(),
+            unreached: RefCell::default(),
             bases: BTreeMap::new(),
             interrupt: Interrupt::default(),
             patience: Patience::default(),
@@ -308,8 +339,9 @@ impl<P: Planner, L: Link> RemoteHost<P, L> {
     }
 
     /// After `observe` failed with `error`: the launch is gone when the
-    /// runner's journal no longer names it or says it ended; otherwise it
-    /// still counts as running.
+    /// runner's journal no longer names it or says it ended, or the runner
+    /// stays silent and Windows says so ([`Self::silent`]); otherwise it still
+    /// counts as running.
     fn unobserved(&self, launch: &Launch, error: &anyhow::Error) -> Observation {
         let id = launch.session_id.to_string();
         match self.standing(&id) {
@@ -318,11 +350,35 @@ impl<P: Planner, L: Link> RemoteHost<P, L> {
                 self.log("observe", &format!("{why} ({error:#})"));
                 Observation::Gone
             }
-            _ => {
+            Ok(_) => {
+                self.unreached.borrow_mut().heard(launch.session_id);
                 self.log("observe", &format!("observe the launch: {error:#}"));
                 Observation::Running
             }
+            Err(_) if self.silent(launch.session_id, error) => Observation::Gone,
+            Err(_) => Observation::Running,
         }
+    }
+
+    /// Whether the launch `session` has ended although its runner cannot be
+    /// asked, which failed with `error`: the runner stayed away for longer
+    /// than Windows takes to start it again, and Windows says that nothing
+    /// of the launch runs. Logs what it comes to.
+    fn silent(&self, session: Uuid, error: &anyhow::Error) -> bool {
+        let unheard = (self.unreached.borrow_mut()).unheard(session, Instant::now());
+        let what = match unheard {
+            Unheard::Wait => format!("ask the runner about launch {session}: {error:#}"),
+            Unheard::Ended => format!(
+                "launch {session} has ended: its runner stays away, and neither the runner's \
+                 process nor the launch's is there any more ({error:#})"
+            ),
+            Unheard::MayRun => format!(
+                "launch {session} may still run although its runner stays away, so its attempt \
+                 is not released ({error:#})"
+            ),
+        };
+        self.log("observe", &what);
+        unheard == Unheard::Ended
     }
 
     /// Sends `request` and returns the runner's answer if it says `ok`. A
@@ -516,6 +572,8 @@ impl<P: Planner, L: Link> HostRuntime for RemoteHost<P, L> {
             job: text("job_owner"),
         };
         self.planned.insert(launch.session_id, command);
+        let unreached = self.unreached.get_mut();
+        unreached.prepared(launch.session_id, intent.job.clone());
         Ok(intent)
     }
 
@@ -580,10 +638,13 @@ impl<P: Planner, L: Link> HostRuntime for RemoteHost<P, L> {
         let pid = answer["pid"]
             .as_u64()
             .and_then(|pid| u32::try_from(pid).ok());
-        Ok(LaunchIdentity {
+        let identity = LaunchIdentity {
             pid: pid.context("the runner's answer names no root process")?,
             started: answer["created"].as_u64(),
-        })
+        };
+        let root = (identity.pid, identity.started);
+        self.unreached.get_mut().started(launch.session_id, root);
+        Ok(identity)
     }
 
     /// The root's exit, once the runner reports it, or
@@ -596,6 +657,7 @@ impl<P: Planner, L: Link> HostRuntime for RemoteHost<P, L> {
         match self.call(request) {
             Ok(answer) => {
                 self.quiet.borrow_mut().clear("observe");
+                self.unreached.get_mut().heard(launch.session_id);
                 let exceeded = exceeded_in(&answer);
                 if !exceeded.is_empty() {
                     self.exceeded.insert(launch.session_id, exceeded);
@@ -643,8 +705,10 @@ impl<P: Planner, L: Link> HostRuntime for RemoteHost<P, L> {
     /// Asks the runner where the recorded launch stands. It has ended when
     /// the runner's journal does not name it, when Windows says an earlier
     /// runner's launch ended, or when the running runner holds it and its
-    /// root is not running. Whatever the runner cannot say, or a runner
-    /// that cannot be asked, leaves the launch possibly running.
+    /// root is not running. Whatever the runner cannot say leaves the launch
+    /// possibly running, and so does a runner that cannot be asked, until it
+    /// stayed away for long and Windows says the launch ended
+    /// ([`Self::silent`]).
     fn recover(&self, record: &LaunchRecord, _now_ms: i64) -> Recovery {
         let id = record.session_id.to_string();
         let ended = match self.standing(&id) {
@@ -652,8 +716,10 @@ impl<P: Planner, L: Link> HostRuntime for RemoteHost<P, L> {
             Ok(Standing::Held { started }) => !started || self.root_exited(&id),
             Ok(Standing::MayRun) => false,
             Err(error) => {
-                self.log("recover", &format!("ask the runner about {id}: {error:#}"));
-                false
+                let root = record.pid.map(|pid| (pid, record.start_ticks));
+                let (session, owner) = (record.session_id, record.job.as_deref());
+                (self.unreached.borrow_mut()).recorded(session, owner, root);
+                self.silent(session, &error)
             }
         };
         if ended {
@@ -669,6 +735,9 @@ impl<P: Planner, L: Link> HostRuntime for RemoteHost<P, L> {
     /// that fails or is refused removes what it made.
     fn cleanup(&mut self, launch: &Launch) -> Result<Removed> {
         let removed = self.remove(launch);
+        if removed.is_ok() {
+            self.unreached.get_mut().forget(launch.session_id);
+        }
         self.link.get_mut().looks_after(false);
         removed
     }
@@ -1203,6 +1272,22 @@ mod tests {
         assert_eq!(look(vec![], &["torn.json"], vec![]), Observation::Running);
         let unasked = look(vec![], &[], vec!["recover"]);
         assert_eq!(unasked, Observation::Running);
+    }
+
+    #[test]
+    fn a_pipe_that_is_not_there_is_explained_by_the_stopped_service_only() {
+        // TrustedInstaller's account, the same on every Windows, and SYSTEM.
+        let service = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
+        let told = |sid, stopped| {
+            let error = explained(anyhow::anyhow!("no pipe"), sid, |_| stopped);
+            format!("{error:#}")
+        };
+        let text = told(service, true);
+        for part in ["TrustedInstaller is stopped", "administrator", "no pipe"] {
+            assert!(text.contains(part), "{text}");
+        }
+        assert_eq!(told(service, false), "no pipe");
+        assert_eq!(told("S-1-5-18", true), "no pipe");
     }
 
     #[test]

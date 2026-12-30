@@ -1,8 +1,7 @@
 //! What a filter applies to. A filter's conditions are all that decides
 //! which connections it blocks, so each one is a [`Condition`] with its own
 //! meaning and no caller builds a raw condition.
-use super::super::sys::{Descriptor, Local, check};
-use super::super::text::wide;
+use super::super::sys::{Descriptor, Local, parse_sid};
 use anyhow::Result;
 use std::net::Ipv4Addr;
 use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::{
@@ -10,8 +9,7 @@ use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::{
     FWP_UINT32, FWPM_CONDITION_ALE_PACKAGE_ID, FWPM_CONDITION_ALE_USER_ID,
     FWPM_CONDITION_IP_REMOTE_ADDRESS, FWPM_FILTER_CONDITION0,
 };
-use windows_sys::Win32::Security::Authorization::ConvertStringSidToSidW;
-use windows_sys::Win32::Security::{GetSecurityDescriptorLength, PSID};
+use windows_sys::Win32::Security::GetSecurityDescriptorLength;
 use windows_sys::core::GUID;
 
 /// The SID a token that is not an AppContainer has as its package.
@@ -103,14 +101,4 @@ fn remote_v4(address: Ipv4Addr) -> FWPM_FILTER_CONDITION0 {
     let mut condition = empty(field, FWP_MATCH_EQUAL, FWP_UINT32);
     condition.conditionValue.Anonymous.uint32 = u32::from(address);
     condition
-}
-
-/// The SID `text` names, in an allocation the result frees.
-fn parse_sid(text: &str) -> Result<Local> {
-    let wide_text = wide(text)?;
-    let mut sid: PSID = std::ptr::null_mut();
-    // SAFETY: the text is NUL-terminated and `sid` receives a LocalAlloc block.
-    let converted = unsafe { ConvertStringSidToSidW(wide_text.as_ptr(), &mut sid) };
-    check(converted, "reading a SID")?;
-    Ok(Local::owned(sid))
 }
