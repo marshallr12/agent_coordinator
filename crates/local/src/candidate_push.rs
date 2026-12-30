@@ -960,7 +960,7 @@ impl<'a> Helper<'a> {
             self.remote.clone(),
             revision,
             &digests,
-            &self.spec.environment(),
+            &|arguments| self.at_remote(arguments),
         )
         .refuse(
             RefusalCode::Internal,

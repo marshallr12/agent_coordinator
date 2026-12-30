@@ -13,7 +13,8 @@
 //! client runs as, never a field of the request. So a runner can only have
 //! launches of its own account served, and only of a role that account
 //! serves (`role_allowed`). A `close` ends the launch's grant, its
-//! sessions and its pipe ([`Broker::close`]).
+//! sessions and its pipe ([`Broker::close_unless`]). A session that does
+//! not end holds up the other requests, but never a stop of the service.
 use super::broker::{Broker, Grant, Role, pipe_name};
 use super::pipe::{Accepted, Line, Pipe, Session};
 use super::pipe_client;
@@ -69,6 +70,8 @@ pub struct Control {
 struct Caller<'a> {
     account: &'a str,
     serves: Option<Serves>,
+    /// Whether the service was asked to stop: nothing is waited for then.
+    stop: &'a dyn Fn() -> bool,
 }
 
 impl Control {
@@ -149,6 +152,7 @@ fn answer_all(
     let caller = Caller {
         account: &account,
         serves: serves_of(served, &account),
+        stop,
     };
     while !stop() {
         let line = match session.read_line(LINE_PATIENCE)? {
@@ -195,11 +199,13 @@ fn carry_out(broker: &mut Broker, caller: &Caller<'_>, request: Request) -> Resu
             role_allowed(caller.account, caller.serves, role)?;
             held_by_caller(broker.account_of(&launch), caller.account, &launch)?;
             let grant = Grant::new(&launch, role, caller.account, &package, generation)?;
-            open(broker, grant, task.as_deref(), known_digests)
+            let grant = completed(grant, task.as_deref(), known_digests)?;
+            open(broker, grant, caller.stop)
         }
         Request::Close { launch } => {
             held_by_caller(broker.account_of(&launch), caller.account, &launch)?;
-            Ok(json!({"closed": broker.close(&launch)?}))
+            let closed = broker.close_unless(&launch, caller.stop)?;
+            Ok(json!({"closed": closed}))
         }
     }
 }
@@ -217,20 +223,19 @@ fn held_by_caller(holder: Option<String>, caller: &str, launch: &str) -> Result<
     }
 }
 
-/// Opens `grant` with its `task` and `known_digests` and answers with the
-/// launch's pipe and generation.
-fn open(
-    broker: &mut Broker,
-    mut grant: Grant,
-    task: Option<&str>,
-    known_digests: Vec<String>,
-) -> Result<Value> {
+/// `grant` with its `task`, when it has one, and `known_digests`.
+fn completed(mut grant: Grant, task: Option<&str>, known_digests: Vec<String>) -> Result<Grant> {
     if let Some(task) = task {
         grant = grant.with_task(task)?;
     }
-    let grant = grant.with_known_digests(known_digests)?;
+    grant.with_known_digests(known_digests)
+}
+
+/// Opens `grant` unless `stop` ends the wait for an earlier opening, and
+/// answers with the launch's pipe and generation.
+fn open(broker: &mut Broker, grant: Grant, stop: &dyn Fn() -> bool) -> Result<Value> {
     let pipe = pipe_name(broker.service(), grant.launch());
-    let granted = broker.open(grant)?;
+    let granted = broker.open_unless(grant, stop)?;
     Ok(json!({"pipe": pipe, "generation": granted.generation()}))
 }
 
@@ -582,6 +587,32 @@ mod tests {
         drop(client);
         done.store(true, Ordering::SeqCst);
         assert_eq!(server.join().unwrap(), ["held"]);
+    }
+
+    #[test]
+    fn a_stop_is_seen_while_a_close_waits_for_a_session_that_does_not_end() {
+        let (name, done) = (unique(), Arc::new(AtomicBool::new(false)));
+        let broker = Broker::new("ctltest", &me(), Arc::new(Unused)).unwrap();
+        let mut control = Control::new(&name, broker, &[(&me(), Serves::Any)], None).unwrap();
+        let go = control.broker().open_stuck("l");
+        let server = serve_until(control, done.clone());
+        let asked = std::thread::spawn(move || {
+            let mut client = ControlClient::connect(&name, &me()).unwrap();
+            client.close("l").unwrap_err().to_string()
+        });
+        std::thread::sleep(Duration::from_secs(1));
+        assert!(!asked.is_finished(), "the close did not wait");
+        done.store(true, Ordering::SeqCst);
+        let began = std::time::Instant::now();
+        while !asked.is_finished() && began.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let seen = asked.is_finished();
+        // Before the assertion, so that a failure ends the threads too.
+        drop(go);
+        assert!(seen, "the stop waited for the close");
+        assert!(asked.join().unwrap().contains("has not ended"));
+        assert_eq!(server.join().unwrap(), ["l"], "left to the broker's end");
     }
 
     #[test]

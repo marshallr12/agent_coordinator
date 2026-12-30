@@ -15,7 +15,9 @@
 //! [`Broker::close`] removes the grant, wakes the threads, ends a session
 //! that is still going and joins them; the pipe's name is gone once it
 //! returns. Opening a launch again gives it a higher generation. A broker
-//! that goes waits at most [`STOP_LIMIT`] for all its launches.
+//! that goes waits at most [`STOP_LIMIT`] for all its launches, also for one
+//! that was closing when its service was asked to stop
+//! ([`Broker::close_unless`]).
 use super::pipe::{Accepted, Pipe, Session};
 use super::sys::{Handle, check};
 use crate::service::interrupt::{Interrupt, LOOK};
@@ -258,24 +260,25 @@ struct Server {
 }
 
 impl Server {
-    /// Wakes the threads and waits for them to end; their pipe instances
-    /// close as they end.
-    fn stop(self) -> Result<()> {
-        let asked = self.halt.ask();
-        for thread in self.threads {
-            let _ = thread.join();
+    /// Whether every thread has ended, and with it its pipe instance.
+    fn ended(&self) -> bool {
+        self.threads.iter().all(JoinHandle::is_finished)
+    }
+
+    /// Waits for the threads, which were asked to end, unless `stop` says so
+    /// first. Whether all have ended.
+    fn wait_unless(&self, stop: &dyn Fn() -> bool) -> bool {
+        while !self.ended() && !stop() {
+            std::thread::sleep(LOOK);
         }
-        asked
+        self.ended()
     }
 
     /// Waits until `deadline` for the threads, which were asked to end, and
     /// leaves one that has not ended by then to the end of the process.
     /// Whether all have ended.
     fn wait(self, deadline: Instant) -> bool {
-        while Instant::now() < deadline && !self.threads.iter().all(JoinHandle::is_finished) {
-            std::thread::sleep(LOOK);
-        }
-        self.threads.iter().all(JoinHandle::is_finished)
+        self.wait_unless(&|| Instant::now() >= deadline)
     }
 }
 
@@ -316,6 +319,13 @@ impl Broker {
     /// above every earlier one of the launch. A launch that is open already
     /// is closed first; a package another open launch carries is refused.
     pub fn open(&mut self, grant: Grant) -> Result<Arc<Grant>> {
+        self.open_unless(grant, &|| false)
+    }
+
+    /// As [`Broker::open`], but the wait for a launch that is open already
+    /// ends once `stop` says so, as in [`Broker::close_unless`]; the launch
+    /// is not opened again then.
+    pub fn open_unless(&mut self, grant: Grant, stop: &dyn Fn() -> bool) -> Result<Arc<Grant>> {
         let holder = self.holder(&grant.package);
         ensure!(
             holder.is_none_or(|launch| launch == grant.launch),
@@ -323,7 +333,7 @@ impl Broker {
             grant.package
         );
         let generation = self.next_generation(&grant)?;
-        self.shut(&grant.launch)?;
+        self.shut(&grant.launch, stop)?;
         let grant = Arc::new(Grant {
             generation,
             ..grant
@@ -338,8 +348,17 @@ impl Broker {
     /// and its pipe is gone once this returns, and the handler then hears
     /// that the launch closed. False when it is not open.
     pub fn close(&mut self, launch: &str) -> Result<bool> {
-        let shut = self.shut(launch);
-        if !matches!(shut, Ok(false)) {
+        self.close_unless(launch, &|| false)
+    }
+
+    /// As [`Broker::close`], for a service that may be asked to stop
+    /// meanwhile: once `stop` says so, a session that has not ended is no
+    /// longer waited for here, and this fails. The launch then stays with
+    /// the broker, without a grant, and the broker's own end waits for it
+    /// within [`STOP_LIMIT`] and tells the handler.
+    pub fn close_unless(&mut self, launch: &str, stop: &dyn Fn() -> bool) -> Result<bool> {
+        let shut = self.shut(launch, stop);
+        if !matches!(shut, Ok(false)) && !self.open.contains_key(launch) {
             self.handler.closed(launch);
         }
         shut
@@ -358,15 +377,21 @@ impl Broker {
     /// Ends `launch`'s sessions and removes its grant and pipe without
     /// telling the handler: what [`Broker::open`] does to a launch it is
     /// about to serve again. Its threads have ended once this returns,
-    /// whether or not waking them was reported to work. False when the
-    /// launch is not open.
-    fn shut(&mut self, launch: &str) -> Result<bool> {
-        let Some(server) = self.open.remove(launch) else {
+    /// whether or not waking them was reported to work, unless `stop` said
+    /// so first: the launch is then still in `open`, and this fails. False
+    /// when the launch is not open.
+    fn shut(&mut self, launch: &str, stop: &dyn Fn() -> bool) -> Result<bool> {
+        let Some(server) = self.open.get(launch) else {
             return Ok(false);
         };
         self.lock().remove(&server.package);
-        server.stop()?;
-        Ok(true)
+        let asked = server.halt.ask();
+        ensure!(
+            server.wait_unless(stop),
+            "the broker is stopping, and a session of {launch} has not ended"
+        );
+        self.open.remove(launch);
+        asked.map(|()| true)
     }
 
     /// The generation `grant` is recorded with: the one it asks for, raised
@@ -516,6 +541,22 @@ fn registered(grants: &Grants, package: &str) -> Option<Arc<Grant>> {
 }
 
 #[cfg(test)]
+impl Broker {
+    /// Has `launch` open with a session that ends only once the returned
+    /// sender is dropped, whatever it is asked.
+    pub(super) fn open_stuck(&mut self, launch: &str) -> std::sync::mpsc::Sender<()> {
+        let (go, held) = std::sync::mpsc::channel::<()>();
+        let server = Server {
+            package: "S-1-15-2-7".to_owned(),
+            halt: Arc::new(Halt::new().unwrap()),
+            threads: vec![std::thread::spawn(move || _ = held.recv())],
+        };
+        self.open.insert(launch.to_owned(), server);
+        go
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::super::pipe::Received;
     use super::super::token;
@@ -661,6 +702,24 @@ mod tests {
         drop(go);
         let ending = server(Box::new(|| {}));
         assert!(ending.wait(began + Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn a_close_a_stop_cuts_short_leaves_the_launch_to_the_broker_s_end() {
+        let recorder = Arc::new(Recorder::default());
+        let mut broker = broker(&recorder);
+        let go = broker.open_stuck("l");
+        let looks = std::cell::Cell::new(0);
+        let stop = || looks.replace(looks.get() + 1) >= 3;
+        let left = broker.close_unless("l", &stop).unwrap_err().to_string();
+        assert!(left.contains("has not ended"), "{left}");
+        let again = grant("l", PACKAGE, 1);
+        assert!(broker.open_unless(again, &|| true).is_err());
+        assert_eq!(broker.launches(), ["l"], "still the broker's");
+        assert!(recorder.ended.lock().unwrap().is_empty(), "told too early");
+        drop(go);
+        drop(broker);
+        assert_eq!(*recorder.ended.lock().unwrap(), ["l", "stopped"]);
     }
 
     #[test]
