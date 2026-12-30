@@ -12,13 +12,16 @@
 //! after [`RESTART_PATIENCE`] is Windows' word taken instead.
 use super::super::recovery::{Lookup, judge, lookup};
 use crate::host_runtime::Recovery;
+use crate::windows_installer::model::RESTART_DELAY_MS;
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
-/// How long a silent runner is waited for: the minute after which Windows
-/// starts its service again, and time for that start.
-pub(super) const RESTART_PATIENCE: Duration = Duration::from_secs(180);
+/// How long a silent runner is waited for: the time after which Windows
+/// starts its service again, as the installer sets it, and two minutes for
+/// that start.
+pub(super) const RESTART_PATIENCE: Duration =
+    Duration::from_millis(RESTART_DELAY_MS as u64 + 120_000);
 
 /// A launch's root process: its pid and, when known, its creation time.
 type Root = (u32, Option<u64>);
@@ -175,6 +178,16 @@ mod tests {
         let ((mut unreached, _), unknown) = (one(all_gone), Uuid::new_v4());
         unreached.unheard(unknown, begun);
         assert_eq!(unreached.unheard(unknown, late), Unheard::MayRun);
+    }
+
+    #[test]
+    fn a_root_that_is_gone_does_not_speak_for_a_job_whose_owner_is_not_known() {
+        let (mut unreached, _) = one(all_gone);
+        let (session, begun) = (Uuid::new_v4(), Instant::now());
+        unreached.recorded(session, None, Some((20, Some(700))));
+        unreached.unheard(session, begun);
+        let late = begun + RESTART_PATIENCE;
+        assert_eq!(unreached.unheard(session, late), Unheard::MayRun);
     }
 
     #[test]

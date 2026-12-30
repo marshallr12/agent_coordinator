@@ -140,7 +140,14 @@ impl PipeLink {
     ) -> (Option<Client>, Result<Value>) {
         let mut client = match client.map_or_else(|| Client::connect(name, sid), Ok) {
             Ok(client) => client,
-            Err(error) => return (None, Err(explained(error, sid))),
+            Err(error) => {
+                return (
+                    None,
+                    Err(explained(error, sid, |name| {
+                        scm::is_stopped(name).unwrap_or(false)
+                    })),
+                );
+            }
         };
         let answer = client.ask(request);
         (answer.is_ok().then_some(client), answer)
@@ -173,10 +180,10 @@ impl Link for PipeLink {
 }
 
 /// `error`, met when the pipe of the account `sid` was opened, with what a
-/// person has to do when that account's service is stopped.
-fn explained(error: anyhow::Error, sid: &str) -> anyhow::Error {
+/// person has to do when that account's service is `stopped`.
+fn explained(error: anyhow::Error, sid: &str, stopped: impl Fn(&str) -> bool) -> anyhow::Error {
     let service = token_inventory::service_of(sid);
-    match service.filter(|name| scm::is_stopped(name).unwrap_or(false)) {
+    match service.filter(|name| stopped(name)) {
         Some(name) => error.context(format!(
             "the service {name} is stopped; Windows starts it again after a crash, but only twice \
              a day: if it stays stopped, an administrator has to start it"
@@ -1265,6 +1272,22 @@ mod tests {
         assert_eq!(look(vec![], &["torn.json"], vec![]), Observation::Running);
         let unasked = look(vec![], &[], vec!["recover"]);
         assert_eq!(unasked, Observation::Running);
+    }
+
+    #[test]
+    fn a_pipe_that_is_not_there_is_explained_by_the_stopped_service_only() {
+        // TrustedInstaller's account, the same on every Windows, and SYSTEM.
+        let service = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
+        let told = |sid, stopped| {
+            let error = explained(anyhow::anyhow!("no pipe"), sid, |_| stopped);
+            format!("{error:#}")
+        };
+        let text = told(service, true);
+        for part in ["TrustedInstaller is stopped", "administrator", "no pipe"] {
+            assert!(text.contains(part), "{text}");
+        }
+        assert_eq!(told(service, false), "no pipe");
+        assert_eq!(told("S-1-5-18", true), "no pipe");
     }
 
     #[test]

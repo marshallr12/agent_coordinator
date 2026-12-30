@@ -5470,9 +5470,8 @@ supervisor went on renewing that launch's attempt. Since task `f1347402`:
   end the renewals: no harness event for 15 minutes, no checkpoint for 60, or the
   budget. The attempt is left for recovery, which judges it by the same rule.
 - **The log names the service.** While the runner's service is stopped, every line
-  about the pipe that is not there begins with "the service … is stopped", and
-  says that an administrator has to start it if it stays so. A poll that fails for
-  that reason puts the same text into the heartbeat's `outcome`.
+  in `service.log` about the pipe that is not there also says "the service … is
+  stopped", and that an administrator has to start it if it stays so.
 
 This is tested with a runner that is back in time, one that stays away and one
 whose launch may still run. It has not run on an installed host yet.
