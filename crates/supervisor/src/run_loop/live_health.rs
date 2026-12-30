@@ -180,18 +180,103 @@ pub fn expiry_ms(config: &Config, role: Role, harness: Harness) -> Option<i64> {
 /// The launch's `$RUN/events.jsonl`, owned by the role, read beneath the
 /// root-owned role directory.
 pub fn events(config: &Config, account: &Account, launch: &Launch) -> Option<Vec<u8>> {
-    run_file(config, account, launch, "events.jsonl")
+    run_file(config, account, launch, "events.jsonl").ok()
+}
+
+/// As [`events`], for a launch that is over: `None` when it left none that
+/// is accepted, which the log explains, and an error when the host could not
+/// read it just now.
+pub fn final_events(
+    config: &Config,
+    account: &Account,
+    launch: &Launch,
+) -> Result<Option<Vec<u8>>> {
+    match run_file(config, account, launch, "events.jsonl") {
+        Ok(events) => Ok(Some(events)),
+        Err(error) if may_be_read_later(&error) => Err(error),
+        Err(error) => {
+            eprintln!("agentc-supervisor run: no events to cost: {error:#}");
+            Ok(None)
+        }
+    }
+}
+
+/// Whether a failed read may work later: the host was short of something or
+/// its disk failed. Anything else is about the file, which the role owns: a
+/// link or a file that is too large stays one, and must not keep the
+/// launch's directories for good.
+fn may_be_read_later(error: &anyhow::Error) -> bool {
+    let short = [
+        libc::EIO,
+        libc::EMFILE,
+        libc::ENFILE,
+        libc::ENOMEM,
+        libc::EINTR,
+        libc::EAGAIN,
+    ];
+    let code = error.downcast_ref::<std::io::Error>();
+    code.and_then(std::io::Error::raw_os_error)
+        .is_some_and(|code| short.contains(&code))
 }
 
 /// The launch's `$RUN/stderr.log`, read the same way.
 pub fn stderr(config: &Config, account: &Account, launch: &Launch) -> Option<Vec<u8>> {
-    run_file(config, account, launch, "stderr.log")
+    run_file(config, account, launch, "stderr.log").ok()
 }
 
 /// The role-owned `$RUN/<name>`, never following a symlink.
-fn run_file(config: &Config, account: &Account, launch: &Launch, name: &str) -> Option<Vec<u8>> {
+fn run_file(config: &Config, account: &Account, launch: &Launch, name: &str) -> Result<Vec<u8>> {
     let base = role_dir(config, Role::Implementer);
-    let run = launch.run.strip_prefix(&base).ok()?;
+    let run = launch.run.strip_prefix(&base)?;
     let relative = Path::new(run).join(name);
-    rooted::read(&base, &relative, account.uid, MAX_EVENTS).ok()
+    rooted::read(&base, &relative, account.uid, MAX_EVENTS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::run_loop::Suggestion;
+
+    #[test]
+    fn events_the_role_spoiled_or_never_wrote_are_none_rather_than_asked_for_again() {
+        let state = tempfile::tempdir().unwrap();
+        let config = Config {
+            state_dir: state.path().canonicalize().unwrap(),
+            ..Config::default()
+        };
+        let suggestion = Suggestion {
+            task: "t".into(),
+            revision: 1,
+            title: String::new(),
+        };
+        let launch = Launch::plan(&config, "p", suggestion);
+        // SAFETY: takes no argument and cannot fail.
+        let uid = unsafe { libc::getuid() };
+        let account = Account {
+            uid,
+            gid: 0,
+            groups: Vec::new(),
+        };
+        let read = || final_events(&config, &account, &launch).unwrap();
+        assert_eq!(read(), None, "no run");
+        std::fs::create_dir_all(&launch.run).unwrap();
+        assert_eq!(read(), None, "no events");
+        let events = launch.run.join("events.jsonl");
+        std::os::unix::fs::symlink("/etc/hostname", &events).unwrap();
+        assert_eq!(read(), None, "a link");
+        std::fs::remove_file(&events).unwrap();
+        std::fs::write(&events, "{}").unwrap();
+        assert_eq!(read().as_deref(), Some(&b"{}"[..]));
+    }
+
+    #[test]
+    fn only_a_fault_of_the_host_is_worth_another_read() {
+        let failed = |code| {
+            let error = std::io::Error::from_raw_os_error(code);
+            may_be_read_later(&anyhow::Error::from(error).context("open"))
+        };
+        assert!(failed(libc::EIO) && failed(libc::EMFILE));
+        assert!(!failed(libc::ENOENT) && !failed(libc::ELOOP));
+        assert!(!may_be_read_later(&anyhow::anyhow!("it is too large")));
+    }
 }

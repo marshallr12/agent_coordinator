@@ -47,6 +47,8 @@ struct Fake {
     pids: std::collections::HashMap<u32, u64>,
     /// What the launch writes to `$RUN/events.jsonl` when it starts.
     events: String,
+    /// How many reads of an ended launch's events fail before one works.
+    unread: std::cell::Cell<u32>,
     /// What it writes to `$RUN/stderr.log` when it starts.
     stderr: String,
     /// Harnesses whose sign-in check fails.
@@ -118,6 +120,7 @@ impl Fake {
             term_exit_ms: Some(1_000),
             pids: Default::default(),
             events: String::new(),
+            unread: Default::default(),
             stderr: String::new(),
             unhealthy: Vec::new(),
             expiry: None,
@@ -180,6 +183,12 @@ impl Driver for Fake {
     }
     fn report_costs(&mut self, _config: &Config) {
         self.cost_reports += 1;
+    }
+    fn final_events(&self, launch: &Launch) -> Result<Option<Vec<u8>>> {
+        let left = self.unread.get();
+        self.unread.set(left.saturating_sub(1));
+        anyhow::ensure!(left == 0, "the output was not read to its end");
+        Ok(self.events(launch))
     }
 
     fn project(&self) -> &str {

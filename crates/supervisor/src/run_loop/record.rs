@@ -66,7 +66,8 @@ pub struct LaunchRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub choice: Option<super::select::Choice>,
     /// Whether the launch's cost is in the ledger, so it is never counted
-    /// twice when a failed release is retried by recovery.
+    /// twice when a failed release is retried by recovery. While it is not,
+    /// the launch's run is kept.
     #[serde(default)]
     pub cost_recorded: bool,
     /// The project the task belongs to (absent in older records: the main
@@ -313,7 +314,7 @@ pub fn recover(driver: &mut impl Driver, config: &Config) -> Option<String> {
         let now = driver.now_ms();
         if driver.host().recover(&record, now) == Recovery::MayBeRunning {
             running.push(record.session_id.to_string());
-        } else if record.release_failures < MAX_RELEASE_TRIES {
+        } else {
             settle(driver, config, &mut record);
         }
     }
@@ -322,15 +323,24 @@ pub fn recover(driver: &mut impl Driver, config: &Config) -> Option<String> {
 }
 
 /// Records a dead launch's cost (and any 429) unless that is done, releases
-/// its attempt unless that is done, then removes its clone, run and record.
+/// its attempt unless that is done or was given up, then removes its clone,
+/// run and record. While the cost is still open all three are kept, since
+/// the run holds the output it is read from.
 fn settle(driver: &mut impl Driver, config: &Config, record: &mut LaunchRecord) {
+    let given_up = record.release_failures >= MAX_RELEASE_TRIES;
+    if given_up && record.cost_recorded {
+        return;
+    }
     if let Some(project) = &record.project {
         driver.select(project);
     }
     let launch = record.launch(config, driver.project());
     let cost = settle_cost(driver, config, &launch, record);
     let summary = format!("{RECOVERED} {cost}").trim_end().to_owned();
-    if !record.released && !release(driver, config, &launch, record, &summary) {
+    if !record.released && (given_up || !release(driver, config, &launch, record, &summary)) {
+        return;
+    }
+    if !record.cost_recorded {
         return;
     }
     match driver.host().cleanup(&launch) {
@@ -341,7 +351,8 @@ fn settle(driver: &mut impl Driver, config: &Config, record: &mut LaunchRecord) 
 
 /// Settles the launch's cost from its events once (see [`super::cost::settle`])
 /// and marks the record so a retry never counts it again; returns the
-/// handoff's cost sentence (empty when it was already recorded).
+/// handoff's cost sentence (empty when it was already recorded). A cost that
+/// is still open leaves the record unmarked, and [`recover`] tries again.
 pub fn settle_cost(
     driver: &impl Driver,
     config: &Config,
@@ -351,7 +362,9 @@ pub fn settle_cost(
     if record.cost_recorded {
         return String::new();
     }
-    let sentence = super::cost::settle(driver, config, launch, record);
+    let Some(sentence) = super::cost::settle(driver, config, launch, record) else {
+        return "Cost: not known yet.".to_owned();
+    };
     record.cost_recorded = true;
     if let Err(error) = record.save(config) {
         eprintln!("agentc-supervisor run: {error:#}");

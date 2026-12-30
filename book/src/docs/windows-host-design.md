@@ -5523,6 +5523,12 @@ task `766582d1`:
   to its end, nothing is recorded and the launch is not removed; the next poll tries
   again. Such a launch has ended, so it holds nothing back. A runner that starts again
   removes it first, and then only what was read before counts.
+- **The same holds for an implementer's cost**, on Linux too (since task `4c5e1968`).
+  It was marked as recorded even when the output could not be read, so
+  `implementer_daily_usd` counted too little. The attempt is still released or handed in at
+  once; the release then says that the cost is not known yet. A launch that left no
+  output gets a row without dollars, and the log says so once. While a cost is open,
+  the daily cap does not count it.
 
 This is tested with a launch that still runs, one that ended while no supervisor
 ran, a runner started again right after its stop and one that is stopped at the

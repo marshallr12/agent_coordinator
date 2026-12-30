@@ -313,6 +313,16 @@ pub trait Driver {
     fn events(&self, launch: &Launch) -> Option<Vec<u8>> {
         std::fs::read(launch.run.join("events.jsonl")).ok()
     }
+    /// The event stream of a launch that is over, to its end, for what is
+    /// kept of it for good, its cost. `None` when it left none. Fails when
+    /// it may still be read later, so that the caller asks again.
+    fn final_events(&self, launch: &Launch) -> Result<Option<Vec<u8>>> {
+        match std::fs::read(launch.run.join("events.jsonl")) {
+            Ok(events) => Ok(Some(events)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error).context("read the launch's events"),
+        }
+    }
     /// The launch's diagnostics, `$RUN/stderr.log`.
     fn stderr(&self, launch: &Launch) -> Option<Vec<u8>> {
         std::fs::read(launch.run.join("stderr.log")).ok()
@@ -657,21 +667,36 @@ fn work(driver: &mut impl Driver, config: &Config, launch: &Launch) -> Result<i3
     let mut record = LaunchRecord::new(launch, &lease, &intent, driver.now_ms());
     let result = (record.save(config).context("record the launch"))
         .and_then(|()| run_claimed(driver, config, launch, &mut record, lease));
-    let cost = record::settle_cost(driver, config, launch, &mut record);
     if let Some(unsettled) = unsettled(&result) {
-        // The launch may still run: no release, and the record stays for
-        // `record::recover` to settle once the host can judge the launch.
+        // The launch may still run: no release and no cost yet, and the
+        // record stays for `record::recover` to settle both once the host
+        // can judge the launch.
         eprintln!("agentc-supervisor run: {unsettled}");
-    } else if submitted(driver, launch, &record, &result) {
-        record::mark_submitted(config, &mut record);
-        unsubmitted::submitted(config, &launch.suggestion.task);
     } else {
-        let evidence = unsubmitted::evidence(driver, config, launch, &result);
-        let limits = stopped_for(&driver.host().exceeded(launch));
-        let summary = handoff(&result, &limits, &cost, &evidence);
-        record::release(driver, config, launch, &mut record, &summary);
+        conclude(driver, config, launch, &mut record, &result);
     }
     result.map(|ended| ended.code.unwrap_or(UNSEEN_EXIT_CODE))
+}
+
+/// Settles a launch that is over: its cost, then its attempt, which is
+/// released with a handoff unless the agent submitted it.
+fn conclude(
+    driver: &mut impl Driver,
+    config: &Config,
+    launch: &Launch,
+    record: &mut LaunchRecord,
+    result: &Result<lease::Ended>,
+) {
+    let cost = record::settle_cost(driver, config, launch, record);
+    if submitted(driver, launch, record, result) {
+        record::mark_submitted(config, record);
+        unsubmitted::submitted(config, &launch.suggestion.task);
+    } else {
+        let evidence = unsubmitted::evidence(driver, config, launch, result);
+        let limits = stopped_for(&driver.host().exceeded(launch));
+        let summary = handoff(result, &limits, &cost, &evidence);
+        record::release(driver, config, launch, record, &summary);
+    }
 }
 
 /// The exit code reported for a launch whose exit was never seen because
@@ -755,15 +780,17 @@ fn handoff(result: &Result<lease::Ended>, limits: &str, cost: &str, evidence: &s
 
 /// Removes the launch's clone and run directory when it is safe, with its
 /// record, and turns the launch result into an outcome. An attempt whose
-/// release failed keeps all three for [`record::recover`] to retry.
+/// release failed, or whose cost is still open, keeps all three for
+/// [`record::recover`] to retry.
 fn finish(
     driver: &mut impl Driver,
     config: &Config,
     launch: &Launch,
     result: Result<i32>,
 ) -> Outcome {
-    let unreleased = LaunchRecord::load(config, &launch.session_id).is_some_and(|r| !r.released);
-    if !unreleased {
+    let open = LaunchRecord::load(config, &launch.session_id)
+        .is_some_and(|record| !record.released || !record.cost_recorded);
+    if !open {
         match remove_finished(driver, launch) {
             Ok(true) => LaunchRecord::remove(config, &launch.session_id),
             Ok(false) => {}

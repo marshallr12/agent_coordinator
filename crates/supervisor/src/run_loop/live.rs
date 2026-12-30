@@ -413,6 +413,10 @@ impl Driver for LiveDriver {
         super::live_health::events(&self.config, self.host.account(), launch)
     }
 
+    fn final_events(&self, launch: &Launch) -> Result<Option<Vec<u8>>> {
+        super::live_health::final_events(&self.config, self.host.account(), launch)
+    }
+
     fn stderr(&self, launch: &Launch) -> Option<Vec<u8>> {
         super::live_health::stderr(&self.config, self.host.account(), launch)
     }

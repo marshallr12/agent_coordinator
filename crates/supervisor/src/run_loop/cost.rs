@@ -212,22 +212,57 @@ pub fn ledger(config: &Config) -> PathBuf {
 }
 
 /// Settles a finished launch: marks its vendor exhausted on a 429, records
-/// its cost in the ledger, and returns the sentence its handoff carries.
+/// its cost in the ledger, and returns the sentence its handoff carries,
+/// which is empty when the ledger has the launch already. `None` when the
+/// cost is still open: the output may be read later, or the ledger could not
+/// be written. A part of the output would leave the cost too low for good.
 pub fn settle(
     driver: &impl Driver,
     config: &Config,
     launch: &Launch,
     record: &LaunchRecord,
-) -> String {
-    let events = driver.events(launch).unwrap_or_default();
-    let digest = digest(&events);
+) -> Option<String> {
+    let session = launch.session_id;
+    if recorded(config, Role::Implementer, &session.to_string()) {
+        return Some(String::new());
+    }
+    let events = match driver.final_events(launch) {
+        Ok(events) => events.filter(|bytes| !bytes.is_empty()),
+        Err(error) => {
+            eprintln!(
+                "agentc-supervisor run: the cost of launch {session} is not recorded yet, and the \
+                 launch is kept: {error:#}"
+            );
+            return None;
+        }
+    };
     let now = driver.now_ms();
+    let costed = match &events {
+        Some(events) => costed(config, launch, events, now),
+        None => {
+            eprintln!(
+                "agentc-supervisor run: launch {session} left no output, so its cost is not known"
+            );
+            Costed::unknown()
+        }
+    };
+    if let Err(error) = append(config, &entry(config, launch, record, &costed, now)) {
+        eprintln!("agentc-supervisor run: record cost: {error:#}");
+        return None;
+    }
+    Some(note(&costed.usage))
+}
+
+/// What the launch's `events` say it cost; a 429 or a usage window among
+/// them is taken note of.
+fn costed(config: &Config, launch: &Launch, events: &[u8], now: i64) -> Costed {
+    let digest = digest(events);
     if config.health.selection.mode != select::Mode::Off {
         usage::record_events(
             config,
             Role::Implementer,
             launch.vendor.harness,
-            &events,
+            events,
             now,
         );
     }
@@ -245,10 +280,7 @@ pub fn settle(
     if let Some(reason) = &costed.reason {
         eprintln!("agentc-supervisor run: cost left unpriced: {reason}");
     }
-    if let Err(error) = append(config, &entry(config, launch, record, &costed, now)) {
-        eprintln!("agentc-supervisor run: record cost: {error:#}");
-    }
-    note(&costed.usage)
+    costed
 }
 
 /// Records a finished reviewer launch's cost in the ledger against its task
@@ -319,17 +351,24 @@ struct Costed {
     reason: Option<String>,
 }
 
+impl Costed {
+    /// The cost of a launch that left no output: no tokens and no dollars.
+    fn unknown() -> Self {
+        Self {
+            usage: Usage::default(),
+            priced_as: None,
+            reason: None,
+        }
+    }
+}
+
 /// `usage` with dollars from the price table when the harness gave none.
 /// An estimated row is priced by the model its events `reported` (the
 /// configured model may be `default`, which names no real model), then by
 /// the `configured` one, then by a `default` entry of `[shadow.prices]`; if
 /// none has a price the row says why.
 fn priced(mut usage: Usage, config: &Config, configured: &str, reported: Option<&str>) -> Costed {
-    let mut costed = Costed {
-        usage: Usage::default(),
-        priced_as: None,
-        reason: None,
-    };
+    let mut costed = Costed::unknown();
     if usage.usd.is_none() {
         let table = config.shadow.price_table();
         let candidates: Vec<&str> = reported

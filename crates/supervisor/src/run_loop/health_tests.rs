@@ -500,3 +500,104 @@ fn the_launch_record_keeps_the_choice_for_recovery() {
     let record = LaunchRecord::new(&off, &Fake::lease(), &on_boot("boot-0"), 0);
     assert!(!serde_json::to_string(&record).unwrap().contains("choice"));
 }
+
+/// Events of a launch that cost `usd`.
+fn paid(usd: f64) -> String {
+    json!({"type": "result", "total_cost_usd": usd}).to_string()
+}
+
+#[test]
+fn a_cost_that_cannot_be_read_yet_delays_no_release_and_is_recorded_by_a_later_poll() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path());
+    let mut fake = Fake::new();
+    fake.events = paid(1.5);
+    fake.unread.set(2);
+    iterate(&mut fake, &config);
+    assert!(fake.releases[0].contains("Cost: not known yet."));
+    assert!(
+        ledger(&config).is_empty(),
+        "a cost nobody read was recorded"
+    );
+    fake.next = json!({"action": null});
+    iterate(&mut fake, &config);
+    let kept = LaunchRecord::load_all(&config);
+    assert!(kept[0].released && !kept[0].cost_recorded, "{kept:?}");
+    for _ in 0..2 {
+        iterate(&mut fake, &config);
+        assert_eq!(ledger(&config).len(), 1);
+    }
+    assert_eq!(ledger(&config)[0]["usd"], 1.5);
+    assert!(LaunchRecord::load_all(&config).is_empty());
+    assert_eq!(fake.releases.len(), 1, "it was released twice");
+    let starts = fake.steps.iter().filter(|step| *step == "start").count();
+    assert_eq!(starts, 1, "it was started twice");
+}
+
+#[test]
+fn an_open_cost_does_not_keep_the_next_launch_from_starting() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path());
+    let mut fake = Fake::new();
+    fake.events = paid(1.5);
+    fake.unread.set(2);
+    iterate(&mut fake, &config);
+    let outcome = iterate(&mut fake, &config);
+    assert!(matches!(outcome, Outcome::Launched { .. }), "{outcome:?}");
+}
+
+#[test]
+fn a_ledger_that_cannot_be_written_leaves_the_cost_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path());
+    let mut fake = Fake::new();
+    fake.events = paid(1.5);
+    let ledger_path = super::cost::ledger(&config);
+    fs::create_dir_all(&ledger_path).unwrap();
+    iterate(&mut fake, &config);
+    assert!(!LaunchRecord::load_all(&config)[0].cost_recorded);
+    fs::remove_dir(&ledger_path).unwrap();
+    fake.next = json!({"action": null});
+    iterate(&mut fake, &config);
+    assert_eq!(ledger(&config).len(), 1);
+    assert!(LaunchRecord::load_all(&config).is_empty());
+}
+
+#[test]
+fn a_launch_without_output_is_settled_at_once_with_no_dollars() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = config(dir.path());
+    config.run.harness = Harness::Claude;
+    config.run.model = "claude-opus-5-5".into();
+    let mut fake = Fake::new();
+    iterate(&mut fake, &config);
+    let rows = ledger(&config);
+    assert_eq!((rows.len(), &rows[0]["usd"]), (1, &Value::Null));
+    fake.next = json!({"action": null});
+    iterate(&mut fake, &config);
+    assert_eq!(ledger(&config).len(), 1);
+    assert!(LaunchRecord::load_all(&config).is_empty());
+}
+
+#[test]
+fn a_recovered_launch_is_kept_until_its_cost_is_recorded_also_when_its_release_was_given_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path());
+    let launch = planned(dir.path());
+    fs::create_dir_all(&launch.run).unwrap();
+    fs::write(launch.run.join("events.jsonl"), paid(2.5)).unwrap();
+    let mut record = LaunchRecord::new(&launch, &Fake::lease(), &on_boot("boot-0"), 0);
+    record.release_failures = record::MAX_RELEASE_TRIES;
+    record.save(&config).unwrap();
+    let mut fake = Fake::new();
+    fake.unread.set(1);
+    record::recover(&mut fake, &config);
+    assert!(ledger(&config).is_empty() && launch.run.exists());
+    record::recover(&mut fake, &config);
+    assert_eq!(ledger(&config)[0]["usd"], 2.5);
+    assert!(fake.releases.is_empty(), "a given-up release was tried");
+    record::reset_retries(&config);
+    record::recover(&mut fake, &config);
+    assert_eq!((ledger(&config).len(), fake.releases.len()), (1, 1));
+    assert!(!launch.run.exists() && LaunchRecord::load_all(&config).is_empty());
+}

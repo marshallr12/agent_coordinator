@@ -684,6 +684,10 @@ impl<H: HostRuntime, W: Work, P: Pace> Driver for LoopDriver<H, W, P> {
         self.host.output(launch)
     }
 
+    fn final_events(&self, launch: &Launch) -> Result<Option<Vec<u8>>> {
+        self.host.final_output(launch)
+    }
+
     fn stderr(&self, _launch: &Launch) -> Option<Vec<u8>> {
         None
     }
@@ -1176,6 +1180,9 @@ mod tests {
         let records = LaunchRecord::load_all(&config);
         assert_eq!(records.len(), 1);
         assert!(!records[0].released);
+        // Nor is its cost recorded, since it may still spend.
+        assert!(!records[0].cost_recorded);
+        assert!(!crate::run_loop::cost::ledger(&config).exists());
         let problems = judge(&ledger(dir.path()).events());
         assert_eq!(problems.len(), 2, "{problems:?}");
         assert!(problems[0].ends_with("was started and never released"));
