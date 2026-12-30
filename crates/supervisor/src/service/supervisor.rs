@@ -736,7 +736,13 @@ mod tests {
         /// How long each launch's output is said to be; a launch that is
         /// not named has none the host reads.
         outputs: Rc<RefCell<BTreeMap<Uuid, u64>>>,
+        /// How many reads of an ended launch's output fail before one
+        /// answers with [`PAID`]; `None`: there is no output.
+        unread: Option<Cell<u32>>,
     }
+
+    /// The output of a launch that cost a dollar and a half.
+    const PAID: &[u8] = br#"{"type": "result", "total_cost_usd": 1.5}"#;
 
     impl Scripted {
         fn new(behaviour: Behaviour) -> Self {
@@ -747,6 +753,16 @@ mod tests {
                 cleaned: 0,
                 exceeded: Vec::new(),
                 outputs: Rc::default(),
+                unread: None,
+            }
+        }
+
+        /// Whose launches exit, with an output that cannot be read before
+        /// the read after `failures` ones.
+        fn unread(failures: u32) -> Self {
+            Self {
+                unread: Some(Cell::new(failures)),
+                ..Self::new(Behaviour::Exits)
             }
         }
     }
@@ -796,6 +812,16 @@ mod tests {
 
         fn output_size(&self, launch: &Launch) -> Option<u64> {
             self.outputs.borrow().get(&launch.session_id).copied()
+        }
+
+        fn final_output(&self, _launch: &Launch) -> Result<Option<Vec<u8>>> {
+            let Some(unread) = &self.unread else {
+                return Ok(None);
+            };
+            let left = unread.get();
+            unread.set(left.saturating_sub(1));
+            anyhow::ensure!(left == 0, "the runner cannot be asked");
+            Ok(Some(PAID.to_vec()))
         }
     }
 
@@ -1187,6 +1213,47 @@ mod tests {
         assert_eq!(problems.len(), 2, "{problems:?}");
         assert!(problems[0].ends_with("was started and never released"));
         assert_eq!(events(dir.path(), "claim").len(), 1);
+    }
+
+    /// The rows of the cost ledger.
+    fn costs(config: &Config) -> Vec<Value> {
+        let text = std::fs::read_to_string(crate::run_loop::cost::ledger(config));
+        let text = text.unwrap_or_default();
+        text.lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn a_launchs_cost_is_what_its_runner_says_once_it_can_be_asked() {
+        let (dir, config) = fixture(&["item-a"]);
+        let mut driver = driver(dir.path(), Behaviour::Exits, None);
+        driver.host = Recorded::new(Scripted::unread(2), ledger(dir.path()));
+        for expected in [0, 0, 1, 1] {
+            iterate(&mut driver, &config);
+            assert_eq!(costs(&config).len(), expected);
+        }
+        assert_eq!(costs(&config)[0]["usd"], 1.5);
+        assert!(LaunchRecord::load_all(&config).is_empty());
+        assert_eq!(events(dir.path(), "release").len(), 1);
+        assert_eq!(events(dir.path(), "cleanup").len(), 1);
+    }
+
+    #[test]
+    fn a_cost_that_stays_open_does_not_use_up_the_concurrency_cap() {
+        let (dir, config) = fixture(&["item-a", "item-b"]);
+        let mut driver = driver(dir.path(), Behaviour::Exits, None);
+        driver.host = Recorded::new(Scripted::unread(u32::MAX), ledger(dir.path()));
+        for item in ["item-a", "item-b"] {
+            let outcome = iterate(&mut driver, &config);
+            let launched = matches!(&outcome, Outcome::Launched { task, .. } if task == item);
+            assert!(launched, "{item}: {outcome:?}");
+        }
+        let kept = LaunchRecord::load_all(&config);
+        assert_eq!(kept.len(), 2);
+        assert!(kept.iter().all(|record| !record.holds()), "{kept:?}");
+        assert_eq!(events(dir.path(), "release").len(), 2);
+        assert!(costs(&config).is_empty() && events(dir.path(), "cleanup").is_empty());
     }
 
     #[test]

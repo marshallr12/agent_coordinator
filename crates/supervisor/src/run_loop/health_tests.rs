@@ -601,3 +601,21 @@ fn a_recovered_launch_is_kept_until_its_cost_is_recorded_also_when_its_release_w
     assert_eq!((ledger(&config).len(), fake.releases.len()), (1, 1));
     assert!(!launch.run.exists() && LaunchRecord::load_all(&config).is_empty());
 }
+
+#[test]
+fn a_recovered_launch_that_left_no_events_gets_one_row_without_dollars_and_is_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path());
+    let launch = planned(dir.path());
+    fs::create_dir_all(&launch.run).unwrap();
+    let record = LaunchRecord::new(&launch, &Fake::lease(), &on_boot("boot-0"), 0);
+    record.save(&config).unwrap();
+    let mut fake = Fake::new();
+    fake.fail_release = true;
+    record::recover(&mut fake, &config);
+    fake.fail_release = false;
+    record::recover(&mut fake, &config);
+    let rows = ledger(&config);
+    assert_eq!((rows.len(), &rows[0]["usd"]), (1, &Value::Null));
+    assert!(!launch.run.exists() && LaunchRecord::load_all(&config).is_empty());
+}

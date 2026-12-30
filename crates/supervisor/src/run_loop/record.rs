@@ -166,6 +166,13 @@ impl LaunchRecord {
         records.filter_map(parse).collect()
     }
 
+    /// Whether the launch still counts as one this host holds. It does not
+    /// when it is over and released and is kept for its cost alone, which
+    /// may stay open for as long as its output cannot be read.
+    pub fn holds(&self) -> bool {
+        !self.released || self.cost_recorded
+    }
+
     /// Removes the record of `session`.
     pub fn remove(config: &Config, session: &Uuid) {
         match fs::remove_file(Self::path(config, session)) {

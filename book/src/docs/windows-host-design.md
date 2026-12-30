@@ -5526,7 +5526,9 @@ task `766582d1`:
 - **The same holds for an implementer's cost**, on Linux too (since task `4c5e1968`).
   It was marked as recorded even when the output could not be read, so
   `implementer_daily_usd` counted too little. The attempt is still released or handed in at
-  once; the release then says that the cost is not known yet. A launch that left no
+  once; the release then says that the cost is not known yet. The next launch starts all
+  the same: one kept only for its cost does not count towards `concurrent_launches`,
+  though its directories stay on the disk. A launch that left no
   output gets a row without dollars, and the log says so once. While a cost is open,
   the daily cap does not count it.
 

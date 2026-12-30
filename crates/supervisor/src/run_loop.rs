@@ -460,7 +460,8 @@ pub fn iterate_reporting(driver: &mut impl Driver, config: &Config) -> (Outcome,
     if let Some(reason) = refusal(driver, &config.run) {
         return (Outcome::Refused(reason), skipped);
     }
-    let held = LaunchRecord::load_all(config).len();
+    let records = LaunchRecord::load_all(config);
+    let held = records.iter().filter(|record| record.holds()).count();
     if let Some(reason) = driver.admission(held) {
         return (Outcome::Refused(reason), skipped);
     }
