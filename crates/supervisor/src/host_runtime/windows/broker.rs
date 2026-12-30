@@ -543,16 +543,17 @@ fn registered(grants: &Grants, package: &str) -> Option<Arc<Grant>> {
 #[cfg(test)]
 impl Broker {
     /// Has `launch` open with a session that ends only once the returned
-    /// sender is dropped, whatever it is asked.
-    pub(super) fn open_stuck(&mut self, launch: &str) -> std::sync::mpsc::Sender<()> {
+    /// sender is dropped, whatever the returned [`Halt`] asks of it.
+    pub(super) fn open_stuck(&mut self, launch: &str) -> (std::sync::mpsc::Sender<()>, Arc<Halt>) {
         let (go, held) = std::sync::mpsc::channel::<()>();
+        let halt = Arc::new(Halt::new().unwrap());
         let server = Server {
             package: "S-1-15-2-7".to_owned(),
-            halt: Arc::new(Halt::new().unwrap()),
+            halt: halt.clone(),
             threads: vec![std::thread::spawn(move || _ = held.recv())],
         };
         self.open.insert(launch.to_owned(), server);
-        go
+        (go, halt)
     }
 }
 
@@ -708,7 +709,7 @@ mod tests {
     fn a_close_a_stop_cuts_short_leaves_the_launch_to_the_broker_s_end() {
         let recorder = Arc::new(Recorder::default());
         let mut broker = broker(&recorder);
-        let go = broker.open_stuck("l");
+        let (go, _) = broker.open_stuck("l");
         let looks = std::cell::Cell::new(0);
         let stop = || looks.replace(looks.get() + 1) >= 3;
         let left = broker.close_unless("l", &stop).unwrap_err().to_string();

@@ -4655,10 +4655,11 @@ A service that stops waits at most 90 seconds for all its sessions together
 (`STOP_LIMIT`), whatever keeps them, and then ends. A close that is waiting for a
 session when the stop comes gives up its wait, and the session has what is left
 of the same limit; the runner is told that the close failed. The 90 seconds begin
-when the broker's control loop has seen the stop, normally within a second and at
-most about ten seconds after it, if a runner does not read its answer. Together
-that is less than the 120 seconds Windows allows at preshutdown and the 150 an
-update waits. While no stop is asked for, a close still waits until the session
+once the broker's control loop has seen the stop, which is normally at once. Two
+things can hold it: an answer that the runner does not read, for ten seconds, and
+the removal of the repository of a launch that has just closed, which is local
+work without a limit of its own. With the ten seconds it is 100 in all, less than
+the 120 Windows allows at preshutdown and the 150 an update waits. While no stop is asked for, a close still waits until the session
 has ended. A session of a
 hanging push normally needs about 25; revoking its token can add 30. If the
 process ends before a token was revoked, the token lapses by itself within an

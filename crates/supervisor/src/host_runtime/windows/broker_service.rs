@@ -14,10 +14,12 @@
 //! access list.
 //!
 //! One thread serves the control pipe; each launch's pipe has threads of
-//! its own ([`Broker`]). A stop or preshutdown request ends the control
-//! loop within one [`TICK`]; dropping the broker then closes every launch,
-//! which ends its sessions and removes its pipe, so a stopped broker serves
-//! nothing and ongoing egress ends with it.
+//! its own ([`Broker`]). A stop or preshutdown request wakes the control
+//! loop, also from its wait for a closing launch's session; only an answer
+//! the runner leaves unread holds it longer, for ten seconds, or the removal
+//! of a closed launch's repository. Dropping the broker then closes every
+//! launch within [`STOP_LIMIT`], which ends its sessions and removes its
+//! pipe, so a stopped broker serves nothing and ongoing egress ends with it.
 use super::authority_pipe::AuthorityRoute;
 use super::broker::{Broker, Handler, STOP_LIMIT};
 use super::broker_control::Control;

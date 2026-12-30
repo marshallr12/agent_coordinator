@@ -589,27 +589,33 @@ mod tests {
         assert_eq!(server.join().unwrap(), ["held"]);
     }
 
+    /// Waits up to a minute for `ready`; whether it was.
+    fn within_a_minute(ready: &dyn Fn() -> bool) -> bool {
+        let began = std::time::Instant::now();
+        while !ready() && began.elapsed() < Duration::from_secs(60) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        ready()
+    }
+
     #[test]
     fn a_stop_is_seen_while_a_close_waits_for_a_session_that_does_not_end() {
         let (name, done) = (unique(), Arc::new(AtomicBool::new(false)));
         let broker = Broker::new("ctltest", &me(), Arc::new(Unused)).unwrap();
         let mut control = Control::new(&name, broker, &[(&me(), Serves::Any)], None).unwrap();
-        let go = control.broker().open_stuck("l");
+        let (go, halt) = control.broker().open_stuck("l");
         let server = serve_until(control, done.clone());
         let asked = std::thread::spawn(move || {
             let mut client = ControlClient::connect(&name, &me()).unwrap();
             client.close("l").unwrap_err().to_string()
         });
-        std::thread::sleep(Duration::from_secs(1));
-        assert!(!asked.is_finished(), "the close did not wait");
+        // The close asks the session to end and then waits for it.
+        let closing = within_a_minute(&|| halt.asked());
         done.store(true, Ordering::SeqCst);
-        let began = std::time::Instant::now();
-        while !asked.is_finished() && began.elapsed() < Duration::from_secs(20) {
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        let seen = asked.is_finished();
-        // Before the assertion, so that a failure ends the threads too.
+        let seen = within_a_minute(&|| asked.is_finished());
+        // Before the assertions, so that a failure ends the threads too.
         drop(go);
+        assert!(closing, "the close never came");
         assert!(seen, "the stop waited for the close");
         assert!(asked.join().unwrap().contains("has not ended"));
         assert_eq!(server.join().unwrap(), ["l"], "left to the broker's end");
