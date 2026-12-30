@@ -4312,7 +4312,7 @@ Windows' own restart is shown for at most the first two crashes of a service.
 | Finding | Task |
 | --- | --- |
 | The runner's own messages reach no file, and the release of a launch that a limit ended says only that it exited with code 1. The supervisor's ledger names the limit | `d50b8d1f` |
-| While a runner stays stopped, the supervisor renews the lease of the launch that died with it, 15 minutes here, until someone starts the runner or the budget is spent | `f1347402` |
+| While a runner stays stopped, the supervisor renews the lease of the launch that died with it, 15 minutes here, until someone starts the runner or the budget is spent | `f1347402`, [changed since](#a-runner-that-stays-stopped-2026-12-29); not yet run on an installed host |
 | A reviewer's launch that outlives a supervisor crash runs on unwatched and without a budget; its verdict is lost and its directories stay until the runner starts again, more than a second after its stop. [Step 8d](#step-8d-the-provider-harness-driver-2026-12-12) lists this as open; it was seen here for the first time | `766582d1` |
 | A release that never reached the service uses up one of the five tries. When a launch ends during a longer loss, the host gives up within two minutes and does nothing more until someone restarts it, also when the network is back | `fd3697fa` |
 | A push that hangs keeps the publication broker from stopping. An update and its undo then give up after 150 s each, with the other services stopped, until they are run again after the push has ended. The hang was the kit's doing | `63fe317c` |
@@ -5396,6 +5396,34 @@ on an interactive desktop too.
 **Not demonstrated**: a client and a runner in two different real accounts;
 the ownership check against a pipe a second account really made; a launch
 carried through the remote runtime under a role account.
+
+### A runner that stays stopped, 2026-12-29
+
+Windows starts a service that crashed again after a minute, but only twice in 24
+hours. A runner that stays stopped cannot say what became of its launch, so the
+supervisor went on renewing that launch's attempt. Since task `f1347402`:
+
+- **Windows is asked instead.** A launch's job dies with the runner process that
+  made it. While the runner does not answer, each look also asks Windows whether
+  that process and the launch's root process, both known by pid and creation time,
+  are still there. If both were gone at one look, that holds, even when a pid
+  belongs to another process later.
+- **After three minutes that word is taken** (`RESTART_PATIENCE`): the launch
+  counts as gone, and its attempt is released once, with the handoff described
+  [below](#settling-a-launch-the-runner-no-longer-holds). A runner that is back
+  earlier settles its launch itself, as before. The launch's directories, profile
+  and entry stay until the runner starts again and removes them.
+- **A launch that may still run is not released.** That is so when one of the
+  processes is there, or Windows does not say. Then only the rules for every launch
+  end the renewals: no harness event for 15 minutes, no checkpoint for 60, or the
+  budget. The attempt is left for recovery, which judges it by the same rule.
+- **The log names the service.** While the runner's service is stopped, every line
+  about the pipe that is not there begins with "the service … is stopped", and
+  says that an administrator has to start it if it stays so. A poll that fails for
+  that reason puts the same text into the heartbeat's `outcome`.
+
+This is tested with a runner that is back in time, one that stays away and one
+whose launch may still run. It has not run on an installed host yet.
 
 ### Settling a launch the runner no longer holds
 
