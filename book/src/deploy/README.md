@@ -964,7 +964,12 @@ time may be alive: it is never respawned, and the loop claims nothing while
 it lives. A record without a pid (the loop died between writing the record
 and spawning) counts as alive for two minutes. Any other recorded launch has
 its attempt released (unless that was done) and its clone, run and record
-removed. After five failed releases the loop logs an error and leaves that
+removed. A release that the service gave no answer to, for example while there is
+no network, is tried again at every poll until it is answered; a request of the
+session that was left unanswered before it is sent again first. If the lease
+ran out meanwhile, the service refuses the release, the launch counts as settled
+and the loop claims again; that task waits for a recovery. After five
+releases that failed in another way the loop logs an error and leaves that
 record alone until it restarts. To clear a stuck record by hand, check that
 no `launch-root` for its session runs, release the attempt with
 `agent-coordinator release` (or let the lease lapse), then remove
