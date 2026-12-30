@@ -415,6 +415,8 @@ impl LiveReviewer {
             choice: claim.choice.recorded(),
             boot_id: super::record::boot_id(),
             recorded_ms: now_ms(),
+            job: None,
+            root: None,
         }
     }
 

@@ -5463,7 +5463,11 @@ task `766582d1`:
 - **Nothing else starts while it may still run.** The supervisor waits a minute for
   its end. That covers a runner started again so soon that its predecessor's process
   is still there. After that the poll is refused, the heartbeat says which launch may
-  still run, and the next poll asks again.
+  still run, and the next poll asks again. So a reviewer runner that is stopped
+  while such a launch is there holds implementers back too, for as long as it takes to
+  know from Windows that the launch ended
+  ([about three minutes](#a-runner-that-stays-stopped-2026-12-29)); a launch that may
+  still run holds them back until its runner is started.
 - **Its verdict is not read**, whether or not the review's lease is over. The lease
   runs out, and the next claim of the review decides it.
 - **A reviewer's cost is recorded**, once for each launch, as an implementer's is. So

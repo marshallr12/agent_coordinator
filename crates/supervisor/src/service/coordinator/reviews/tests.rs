@@ -108,6 +108,9 @@ struct Scripted {
     removes: bool,
     /// How many times the host says an earlier launch may still run.
     lingers: Cell<u32>,
+    started: Cell<bool>,
+    /// Where its launch is written down.
+    config: Config,
 }
 
 impl Scripted {
@@ -119,13 +122,19 @@ impl Scripted {
 }
 
 impl HostRuntime for Scripted {
+    /// The launch is written down before it is prepared.
     fn prepare(&mut self, launch: &Launch) -> Result<StartIntent> {
         self.note("prepare", launch);
-        Ok(StartIntent::default())
+        assert_eq!(ReviewLaunch::load_all(&self.config).len(), 1);
+        Ok(StartIntent {
+            job: Some("runner:10:500".into()),
+            ..StartIntent::default()
+        })
     }
 
     fn start(&mut self, launch: &Launch) -> Result<LaunchIdentity> {
         self.note("start", launch);
+        self.started.set(true);
         Ok(LaunchIdentity {
             pid: 1,
             started: None,
@@ -133,6 +142,11 @@ impl HostRuntime for Scripted {
     }
 
     fn observe(&mut self, _launch: &Launch) -> Observation {
+        if self.started.get() {
+            let left = &ReviewLaunch::load_all(&self.config)[0];
+            assert_eq!(left.job.as_deref(), Some("runner:10:500"));
+            assert_eq!(left.root.as_ref().map(|root| root.pid), Some(1));
+        }
         if self.looks == 0 {
             return Observation::Exited { code: 0 };
         }
@@ -146,7 +160,10 @@ impl HostRuntime for Scripted {
         self.note("terminate", launch);
     }
 
-    fn recover(&self, _record: &LaunchRecord, _now_ms: i64) -> Recovery {
+    fn recover(&self, record: &LaunchRecord, _now_ms: i64) -> Recovery {
+        // What the launch is judged by when its runner stays away.
+        assert_eq!(record.job.as_deref(), Some("runner:10:500"));
+        assert_eq!((record.pid, record.start_ticks), (Some(20), Some(700)));
         let left = self.lingers.get();
         self.lingers.set(left.saturating_sub(1));
         match left {
@@ -262,6 +279,8 @@ fn reviewer(case: Case) -> (HostReviewer<Scripted, Recording>, Seen, tempfile::T
         output: case.output,
         removes: case.removes,
         lingers: Cell::new(case.lingers),
+        started: Cell::default(),
+        config: parts.config.clone(),
     };
     let cli = Recording {
         seen: seen.clone(),
@@ -544,6 +563,11 @@ fn left_with(case: Case) -> (HostReviewer<Scripted, Recording>, Seen, tempfile::
         choice: None,
         boot_id: String::new(),
         recorded_ms: 1,
+        job: Some("runner:10:500".into()),
+        root: Some(LaunchIdentity {
+            pid: 20,
+            started: Some(700),
+        }),
     };
     launch.save(&reviewer.parts.config).unwrap();
     (reviewer, seen, work)

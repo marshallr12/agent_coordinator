@@ -35,6 +35,7 @@ use super::launch_calls::submit::CANDIDATE_REFS;
 use crate::config::Config;
 use crate::host_runtime::{HostRuntime, Observation};
 use crate::run_loop::review::{self, Review, ReviewClaim, ReviewDriver, Strikes};
+use crate::run_loop::review_cost::ReviewLaunch;
 use crate::run_loop::select::Choice;
 use crate::run_loop::{Launch, Suggestion};
 use crate::service::interrupt::{Interrupt, Limit};
@@ -216,12 +217,18 @@ impl<H: HostRuntime, C: Cli> HostReviewer<H, C> {
     }
 
     /// Prepares, prompts, starts and waits for `launch`, and returns what
-    /// its harness wrote.
-    fn run(&mut self, launch: &Launch, review: &Review, claim: &ReviewClaim) -> Result<String> {
+    /// its harness wrote. What identifies the launch is added to `recorded`.
+    fn run(
+        &mut self,
+        launch: &Launch,
+        review: &Review,
+        claim: &ReviewClaim,
+        recorded: &mut ReviewLaunch,
+    ) -> Result<String> {
         let began = Instant::now();
-        self.host
-            .prepare(launch)
-            .context("prepare the reviewer launch")?;
+        let intent = (self.host.prepare(launch)).context("prepare the reviewer launch")?;
+        recorded.job = intent.job;
+        self.note(recorded);
         ensure!(
             began.elapsed() <= self.limit,
             "its preparation left the reviewer launch no time"
@@ -233,9 +240,9 @@ impl<H: HostRuntime, C: Cli> HostReviewer<H, C> {
             claim,
         );
         self.host.stage_prompt(launch, &prompt).context("prompt")?;
-        self.host
-            .start(launch)
-            .context("start the reviewer launch")?;
+        let root = (self.host.start(launch)).context("start the reviewer launch")?;
+        recorded.root = Some(root);
+        self.note(recorded);
         self.wait(launch, began)?;
         let output = self
             .host
@@ -416,10 +423,10 @@ impl<H: HostRuntime, C: Cli> ReviewDriver for HostReviewer<H, C> {
     fn run_reviewer(&mut self, review: &Review, claim: &ReviewClaim) -> Result<String> {
         let candidate = candidate_of(&claim.submission)?;
         let launch = self.launch_of(review, claim);
-        let recorded = self.recorded(review, claim);
+        let mut recorded = self.recorded(review, claim);
         (recorded.save(&self.parts.config)).context("record the review launch")?;
         (self.parts.name)(claim.session, Some(candidate));
-        let output = self.run(&launch, review, claim);
+        let output = self.run(&launch, review, claim, &mut recorded);
         self.settle(&launch, &recorded);
         output
     }

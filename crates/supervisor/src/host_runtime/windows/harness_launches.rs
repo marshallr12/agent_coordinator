@@ -303,6 +303,36 @@ mod tests {
         config.windows_publication.remote.clear();
         assert_eq!(clone_settings(&config), None);
     }
+
+    /// A runner that answers a read with one line of output.
+    struct Reads(Vec<Value>);
+
+    impl super::super::remote::Link for Reads {
+        fn ask(&mut self, request: &Value) -> Result<Value> {
+            self.0.push(request.clone());
+            let from = request["offset"].as_u64().unwrap_or(0) as usize;
+            let left = hex::encode(&b"{}\n"[from.min(3)..]);
+            Ok(json!({"ok": true, "size": 3, "hex": left}))
+        }
+    }
+
+    #[test]
+    fn the_output_of_a_review_launch_of_an_earlier_supervisor_can_be_read() {
+        use crate::host_runtime::HostRuntime;
+        use crate::run_loop::{Launch, Suggestion};
+        let settings = SupervisorSettings::default();
+        // No candidate is named for it, and it was not prepared here.
+        let planner = reviewer_planner(&settings, "https://github.com/o/r", Reviewed::default());
+        let host = RemoteHost::new(planner, Reads(Vec::new()));
+        let suggestion = Suggestion {
+            task: "t".into(),
+            revision: 0,
+            title: String::new(),
+        };
+        let launch = Launch::plan(&Config::default(), "p", suggestion);
+        assert_eq!(host.output(&launch).as_deref(), Some(&b"{}\n"[..]));
+    }
+
     #[test]
     fn a_reviews_candidate_reaches_its_launchs_planner_until_it_is_forgotten() {
         use super::super::Planner;

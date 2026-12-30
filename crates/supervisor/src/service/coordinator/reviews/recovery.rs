@@ -40,8 +40,15 @@ fn asked(launch: &Launch, recorded: &ReviewLaunch) -> LaunchRecord {
         renew_after_seconds: 0,
         progress_age_ms: 0,
     };
-    let intent = StartIntent::default();
-    LaunchRecord::new(launch, &lease, &intent, recorded.recorded_ms)
+    let intent = StartIntent {
+        job: recorded.job.clone(),
+        ..StartIntent::default()
+    };
+    let mut record = LaunchRecord::new(launch, &lease, &intent, recorded.recorded_ms);
+    if let Some(root) = &recorded.root {
+        record.identify(root);
+    }
+    record
 }
 
 impl<H: HostRuntime, C: Cli> HostReviewer<H, C> {
@@ -57,6 +64,16 @@ impl<H: HostRuntime, C: Cli> HostReviewer<H, C> {
             choice: claim.choice.recorded(),
             boot_id: String::new(),
             recorded_ms: now_ms(),
+            job: None,
+            root: None,
+        }
+    }
+
+    /// Saves `recorded` again. A failure is only logged: the record is there,
+    /// and a launch it does not identify is judged by its runner alone.
+    pub(super) fn note(&self, recorded: &ReviewLaunch) {
+        if let Err(error) = recorded.save(&self.parts.config) {
+            eprintln!("agentc-supervisor run: record the review launch: {error:#}");
         }
     }
 
