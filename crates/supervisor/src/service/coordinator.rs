@@ -24,6 +24,7 @@ use crate::run_loop::Launch;
 use crate::run_loop::binding::Binding;
 use crate::run_loop::lease::Lease;
 use crate::run_loop::renewal::{self, AttemptEnded, CliError};
+use crate::run_loop::unanswered::{self, LOCAL_EXIT, LOST_EXIT};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -386,11 +387,9 @@ impl<A: Api, C: Cli> Work for CoordinatorWork<A, C> {
         let input = serde_json::to_vec(&json!({"summary": bounded(summary)}))?;
         let output = self.change(&limit, launch, lease, &args, &input)?;
         let ended = output.code == Some(CONFLICT_EXIT) || closed(&output);
-        ensure!(
-            output.succeeded() || ended,
-            "release failed: {}",
-            output.failure()
-        );
+        if !output.succeeded() && !ended {
+            return Err(unanswered::failed("release", &output.failure()));
+        }
         let lapsed = ended && output.failure().code == lapse::LAPSED;
         if lapsed {
             (self.interrupt.check()).context("leave the lapsed attempt to the next start")?;
@@ -450,12 +449,6 @@ fn reply(name: &str, output: &CliOutput) -> Result<Value> {
     serde_json::from_slice(&output.stdout).context("the CLI printed no JSON")
 }
 
-/// The CLI's exit code for a local failure, such as a session with no
-/// saved state.
-const LOCAL_EXIT: i32 = 2;
-/// The CLI's exit code for a transport failure, whose response may have
-/// been lost.
-const LOST_EXIT: i32 = 7;
 /// What `session close` reports for a session with no saved state.
 const SESSION_MISSING: &str = "local_session_missing";
 

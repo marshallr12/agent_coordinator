@@ -101,6 +101,8 @@ impl Pace for Clock {
 struct Queue {
     tasks: Vec<String>,
     asked: Mutex<Vec<String>>,
+    /// The state every task's detail gives attempt `a1`.
+    attempt: &'static str,
 }
 
 impl Api for Queue {
@@ -114,7 +116,7 @@ impl Api for Queue {
     }
 
     fn task(&self, _project: &str, _task: &str) -> Result<Value> {
-        let ended = json!({"id": "a1", "generation": 1, "state": "released"});
+        let ended = json!({"id": "a1", "generation": 1, "state": self.attempt});
         Ok(json!({"revision": 1, "attempts": [ended]}))
     }
 }
@@ -201,11 +203,17 @@ type UnderTest = LoopDriver<Recorded<Scripted>, CoordinatorWork<Queue, Commands>
 /// A loop over the ready `tasks`, keeping its ledger in `root`, whose
 /// launches and recoveries follow `host` and whose CLI is `cli`.
 fn driver(root: &Path, tasks: &[&str], host: Scripted, cli: Commands) -> UnderTest {
-    let ledger = Ledger::at(&root.join("ledger.jsonl"));
     let api = Queue {
         tasks: tasks.iter().map(|t| (*t).to_owned()).collect(),
         asked: Mutex::default(),
+        attempt: "released",
     };
+    driver_over(root, api, host, cli)
+}
+
+/// [`driver`] over the project `api`.
+fn driver_over(root: &Path, api: Queue, host: Scripted, cli: Commands) -> UnderTest {
+    let ledger = Ledger::at(&root.join("ledger.jsonl"));
     let signal = cli.signal.clone();
     let work = CoordinatorWork::new("p1", Arc::new(api), cli, ledger.clone())
         .interrupted_by(Interrupt::by(signal.clone()));
