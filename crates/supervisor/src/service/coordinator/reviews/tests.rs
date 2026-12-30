@@ -104,6 +104,10 @@ struct Scripted {
     seen: Seen,
     looks: u32,
     output: String,
+    /// How many times the output cannot be read to its end.
+    unread: Cell<u32>,
+    /// How often the whole output was asked for.
+    reads: Cell<u32>,
     /// Whether a launch is prepared when that is asked for.
     prepares: bool,
     /// Whether the records cannot be written any more once it is prompted.
@@ -181,7 +185,13 @@ impl HostRuntime for Scripted {
         }
         // What the launch is judged by when its runner stays away.
         assert_eq!(record.job.as_deref(), Some("runner:10:500"));
-        assert_eq!((record.pid, record.start_ticks), (Some(20), Some(700)));
+        let own = (Some(1), None);
+        let root = if self.started.get() {
+            own
+        } else {
+            (Some(20), Some(700))
+        };
+        assert_eq!((record.pid, record.start_ticks), root);
         let left = self.lingers.get();
         self.lingers.set(left.saturating_sub(1));
         match left {
@@ -213,6 +223,14 @@ impl HostRuntime for Scripted {
 
     fn output(&self, _launch: &Launch) -> Option<Vec<u8>> {
         Some(self.output.clone().into_bytes())
+    }
+
+    fn final_output(&self, launch: &Launch) -> Result<Option<Vec<u8>>> {
+        self.reads.set(self.reads.get() + 1);
+        let left = self.unread.get();
+        self.unread.set(left.saturating_sub(1));
+        ensure!(left == 0, "the output was not read to its end");
+        Ok(self.output(launch))
     }
 }
 
@@ -247,6 +265,8 @@ struct Case {
     loses_decision: bool,
     /// What the host's stop is recorded in.
     signal: Arc<Signal>,
+    /// How many times the output cannot be read to its end.
+    unread: u32,
     /// Whether the host prepares the launch when asked.
     prepares: bool,
     /// Whether the records cannot be written any more once it is prompted.
@@ -270,6 +290,7 @@ impl Default for Case {
             output,
             go_on: true,
             loses_decision: false,
+            unread: 0,
             prepares: true,
             loses_records: false,
             removes: true,
@@ -309,6 +330,8 @@ fn reviewer(case: Case) -> (HostReviewer<Scripted, Recording>, Seen, tempfile::T
         seen: seen.clone(),
         looks: case.looks,
         output: case.output,
+        unread: Cell::new(case.unread),
+        reads: Cell::default(),
         prepares: case.prepares,
         loses_records: case.loses_records,
         removes: case.removes,
@@ -687,6 +710,11 @@ fn a_launch_that_cannot_be_removed_is_tried_again_and_paid_for_once() {
     });
     assert_eq!(reviewer.recover(), None, "it ended, so others may start");
     assert_eq!(kept(&reviewer), (1, 1));
+    for _ in 0..3 {
+        assert_eq!(reviewer.recover(), None);
+    }
+    assert_eq!(reviewer.host.reads.get(), 1, "its cost is in the ledger");
+    assert!(reviewer.uncosted.is_empty(), "it has a cost");
     reviewer.host.removes = true;
     reviewer.recover();
     assert_eq!(kept(&reviewer), (0, 1));
@@ -736,4 +764,55 @@ fn a_record_that_does_not_say_whether_it_started_is_of_a_launch_that_may_run() {
     assert!(!read.unstarted);
     left.unstarted = true;
     assert_eq!(serde_json::to_value(&left).unwrap()["unstarted"], true);
+}
+
+#[test]
+fn a_launch_whose_output_is_not_read_to_its_end_is_kept_until_it_is() {
+    let (mut reviewer, seen, _work) = left_with(Case {
+        unread: 2,
+        ..Case::default()
+    });
+    for _ in 0..2 {
+        assert_eq!(reviewer.recover(), None, "it ended, so others may start");
+        assert_eq!(kept(&reviewer), (1, 0), "nothing is recorded for a part");
+    }
+    assert_eq!(lines(&seen), Vec::<String>::new(), "it was removed");
+    assert_eq!(reviewer.recover(), None);
+    assert_eq!(kept(&reviewer), (0, 1));
+    assert_eq!(lines(&seen), ["host cleanup", "named None"]);
+}
+
+#[test]
+fn a_finished_review_whose_output_is_not_read_again_is_decided_and_paid_for_later() {
+    let (mut reviewer, _seen, _work) = reviewer(Case {
+        unread: 1,
+        ..Case::default()
+    });
+    let outcome = review::review(&mut reviewer, &RunConfig::default());
+    assert!(
+        matches!(outcome, ReviewOutcome::Decided { .. }),
+        "{outcome:?}"
+    );
+    assert_eq!(kept(&reviewer), (1, 0));
+    assert_eq!(reviewer.recover(), None);
+    assert_eq!(kept(&reviewer), (0, 1));
+}
+
+#[test]
+fn a_launch_without_an_output_is_said_once_to_have_no_cost_and_is_removed() {
+    let (mut reviewer, _seen, _work) = left_with(Case {
+        output: String::new(),
+        removes: false,
+        ..Case::default()
+    });
+    let session = ReviewLaunch::load_all(&reviewer.parts.config)[0].session;
+    for _ in 0..3 {
+        assert_eq!(reviewer.recover(), None);
+        assert_eq!(kept(&reviewer), (1, 0));
+    }
+    assert!(!reviewer.uncosted.insert(session), "it was not said");
+    reviewer.host.removes = true;
+    assert_eq!(reviewer.recover(), None);
+    assert_eq!(kept(&reviewer), (0, 0));
+    assert!(reviewer.uncosted.is_empty(), "it is gone");
 }

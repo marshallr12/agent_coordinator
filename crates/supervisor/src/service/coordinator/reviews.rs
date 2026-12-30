@@ -111,6 +111,8 @@ pub struct HostReviewer<H: HostRuntime, C: Cli> {
     strikes: Strikes,
     /// The submissions refused as not this host's to review.
     unsupported: BTreeSet<String>,
+    /// The launches it was said of that no cost is recorded for them.
+    uncosted: BTreeSet<Uuid>,
 }
 
 impl<H: HostRuntime, C: Cli> HostReviewer<H, C> {
@@ -124,6 +126,7 @@ impl<H: HostRuntime, C: Cli> HostReviewer<H, C> {
             limit: MAX_REVIEW,
             strikes: Strikes::default(),
             unsupported: BTreeSet::new(),
+            uncosted: BTreeSet::new(),
         }
     }
 

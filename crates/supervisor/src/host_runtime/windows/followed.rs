@@ -37,6 +37,12 @@ impl Followed {
         self.size
     }
 
+    /// Whether all of the file that is ever kept has been read, as long as
+    /// it was at the last read.
+    pub fn whole(&self) -> bool {
+        self.bytes.len() as u64 >= self.size.min(KEPT as u64)
+    }
+
     /// The `read` request for what follows in the file `output`: the next
     /// chunk, or the file's length alone once [`KEPT`] bytes are held.
     pub fn request(&self, output: &Path) -> Option<Value> {

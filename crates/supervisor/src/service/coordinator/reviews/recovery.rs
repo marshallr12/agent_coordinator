@@ -17,6 +17,7 @@
 //! nothing else back.
 use super::HostReviewer;
 use crate::host_runtime::{HostRuntime, Recovery, StartIntent};
+use crate::run_loop::cost;
 use crate::run_loop::lease::Lease;
 use crate::run_loop::record::LaunchRecord;
 use crate::run_loop::review::{Review, ReviewClaim};
@@ -25,6 +26,7 @@ use crate::run_loop::{Launch, Suggestion};
 use crate::service::coordinator::Cli;
 use anyhow::{Context, Result};
 use std::time::{SystemTime, UNIX_EPOCH};
+use uuid::Uuid;
 
 /// How many looks an earlier launch is given to end, a tick apart: a minute.
 /// A runner that was started again right after it stopped still finds its
@@ -97,25 +99,44 @@ impl<H: HostRuntime, C: Cli> HostReviewer<H, C> {
     pub(super) fn settle(&mut self, launch: &Launch, recorded: &ReviewLaunch) {
         if self.paid(launch, recorded) && self.discard(launch) {
             ReviewLaunch::remove(&self.parts.config, &launch.session_id);
+            self.uncosted.remove(&launch.session_id);
         }
     }
 
     /// Whether the cost of the ended `launch` is in the ledger, or it has
-    /// none: one that was never started spent nothing.
-    fn paid(&self, launch: &Launch, recorded: &ReviewLaunch) -> bool {
-        if recorded.unstarted {
+    /// none: one that was never started spent nothing. It is not while its
+    /// output can still be read later: a cost is recorded once, so a part of
+    /// the output would leave it too low for good.
+    fn paid(&mut self, launch: &Launch, recorded: &ReviewLaunch) -> bool {
+        if recorded.unstarted || cost::review_settled(&self.parts.config, recorded) {
             return true;
         }
-        let output = self.host.output(launch).filter(|bytes| !bytes.is_empty());
+        let session = launch.session_id;
+        let output = match self.host.final_output(launch) {
+            Ok(output) => output.filter(|bytes| !bytes.is_empty()),
+            Err(error) => {
+                eprintln!(
+                    "agentc-supervisor run: the cost of review launch {session} is not recorded \
+                     yet, and the launch is kept: {error:#}"
+                );
+                return false;
+            }
+        };
         if output.is_none() {
-            let session = launch.session_id;
+            self.say_uncosted(session);
+        }
+        let config = &self.parts.config;
+        review_cost::settle(config, recorded, output.as_deref(), now_ms())
+    }
+
+    /// Says once that the launch `session` has no cost to record.
+    fn say_uncosted(&mut self, session: Uuid) {
+        if self.uncosted.insert(session) {
             eprintln!(
                 "agentc-supervisor run: review launch {session} has no output to read, so no cost \
                  is recorded for it"
             );
         }
-        let config = &self.parts.config;
-        review_cost::settle(config, recorded, output.as_deref(), now_ms())
     }
 
     /// Ends and removes every launch an earlier supervisor left. Says why no

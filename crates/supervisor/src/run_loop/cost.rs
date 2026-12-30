@@ -255,7 +255,7 @@ pub fn settle(
 /// and session, unless the ledger already holds that session's reviewer row.
 /// Returns whether the ledger now holds it.
 pub fn settle_review(config: &Config, launch: &ReviewLaunch, events: &[u8], now: i64) -> bool {
-    if recorded(config, Role::Reviewer, &launch.session.to_string()) {
+    if review_settled(config, launch) {
         return true;
     }
     let digest = digest(events);
@@ -293,6 +293,11 @@ pub fn settle_review(config: &Config, launch: &ReviewLaunch, events: &[u8], now:
         eprintln!("agentc-supervisor run: record review cost: {error:#}");
     }
     appended.is_ok()
+}
+
+/// Whether the ledger holds the reviewer launch's cost.
+pub fn review_settled(config: &Config, launch: &ReviewLaunch) -> bool {
+    recorded(config, Role::Reviewer, &launch.session.to_string())
 }
 
 /// Whether the ledger holds a row of `role` for `session`.

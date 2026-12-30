@@ -9,12 +9,12 @@
 //! which this module does not provide.
 use super::sys::{Descriptor, Handle, check};
 use super::text::wide;
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::os::windows::io::BorrowedHandle;
 use std::path::Path;
-use windows_sys::Win32::Foundation::GENERIC_READ;
+use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, GENERIC_READ};
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_DIRECTORY,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
@@ -36,6 +36,17 @@ impl std::fmt::Display for PathRefused {
 }
 
 impl std::error::Error for PathRefused {}
+
+/// Said of a [`PathRefused`] whose path does not exist, unlike one that
+/// exists and cannot be opened now.
+#[derive(Debug)]
+pub struct Missing;
+
+impl std::fmt::Display for Missing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("there is no such file")
+    }
+}
 
 /// Refuses with `reason`.
 fn refuse<T>(reason: impl Into<String>) -> Result<T> {
@@ -141,6 +152,18 @@ pub fn read_some(source: &mut (impl Read + Seek), offset: u64, limit: usize) -> 
     Ok(Part { bytes, size })
 }
 
+/// The refusal of a path that could not be opened for `reason`, said to be
+/// [`Missing`] when `code` is Windows' for a file or directory that is not
+/// there.
+fn unopened<T>(reason: String, code: Option<i32>) -> Result<T> {
+    let refused = refuse(reason);
+    let absent = [ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND];
+    if code.is_some_and(|code| absent.contains(&(code as u32))) {
+        return refused.context(Missing);
+    }
+    refused
+}
+
 /// Opens `path` for reading without resolving a final reparse point.
 fn open_unresolved(path: &Path) -> Result<Handle> {
     let name = wide(&path.display().to_string())?;
@@ -159,7 +182,8 @@ fn open_unresolved(path: &Path) -> Result<Handle> {
             template,
         )
     };
-    Handle::owned(raw, "opening a worker path").or_else(|error| refuse(error.to_string()))
+    let code = std::io::Error::last_os_error().raw_os_error();
+    Handle::owned(raw, "opening a worker path").or_else(|error| unopened(error.to_string(), code))
 }
 
 /// Refuses a reparse point, the wrong kind of object and a file with more

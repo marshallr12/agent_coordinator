@@ -5503,7 +5503,12 @@ task `766582d1`:
 - **A reviewer's cost is recorded**, once for each launch, as an implementer's is. So
   `reviewer_daily_usd` (50 dollars unless set) now holds reviews back on Windows too.
   A launch whose output is gone, because its runner removed it first, has no cost
-  recorded, and the log says so.
+  recorded, and the log says so once.
+- **A cost is recorded from the whole output only** (since task `57a2a30d`). While the
+  launch may still write, or its runner cannot be asked or fails to read the output
+  to its end, nothing is recorded and the launch is not removed; the next poll tries
+  again. Such a launch has ended, so it holds nothing back. A runner that starts again
+  removes it first, and then only what was read before counts.
 
 This is tested with a launch that still runs, one that ended while no supervisor
 ran, a runner started again right after its stop and one that is stopped at the

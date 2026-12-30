@@ -50,6 +50,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
@@ -430,6 +431,37 @@ impl<P: Planner, L: Link> RemoteHost<P, L> {
         Some(followed.size())
     }
 
+    /// Whether the launch `id` has an output at the runner. Fails while the
+    /// launch may still write to it, or when the runner cannot say.
+    fn has_output(&self, id: &str) -> Result<bool> {
+        let over = match self.standing(id)? {
+            Standing::Absent => return Ok(false),
+            Standing::Ended => true,
+            Standing::Held { started } => !started || self.root_exited(id),
+            Standing::MayRun => false,
+        };
+        ensure!(over, "launch {id} may still write to its output");
+        Ok(true)
+    }
+
+    /// Reads what `followed` lacks of the file `output`, to its end. A file
+    /// that is not there ends it too, with what was read of it before.
+    fn read_out(&self, followed: &mut Followed, output: &Path) -> Result<()> {
+        while let Some(request) = followed.request(output) {
+            let answer = self.link.borrow_mut().ask(&request)?;
+            if answer["missing"] == json!(true) {
+                return Ok(());
+            }
+            let reason = answer["error"].as_str().unwrap_or("no reason given");
+            ensure!(answer["ok"] == json!(true), "read the output: {reason}");
+            if !followed.take(&answer) {
+                break;
+            }
+        }
+        ensure!(followed.whole(), "the output was not read to its end");
+        Ok(())
+    }
+
     /// The request `op` about `launch`.
     fn about(op: &str, launch: &Launch) -> Value {
         json!({ "op": op, "launch": launch.session_id.to_string() })
@@ -605,6 +637,23 @@ impl<P: Planner, L: Link> HostRuntime for RemoteHost<P, L> {
         outputs
             .get(&launch.session_id)
             .map(|read| read.bytes().to_vec())
+    }
+
+    /// A harness launch's whole output once the launch is over. What was
+    /// read of it before is the answer when the runner has removed it since.
+    fn final_output(&self, launch: &Launch) -> Result<Option<Vec<u8>>> {
+        if !self.planner.harness() {
+            return Ok(None);
+        }
+        let there = self.has_output(&launch.session_id.to_string())?;
+        let (_, command) = self.planner.plan(launch)?;
+        let mut outputs = self.outputs.borrow_mut();
+        let followed = outputs.entry(launch.session_id).or_default();
+        if there {
+            self.read_out(followed, &command.output)?;
+        }
+        let bytes = followed.bytes();
+        Ok((!bytes.is_empty()).then(|| bytes.to_vec()))
     }
 
     /// The commit the launch's clone was made at, once its runner made it.
@@ -791,6 +840,8 @@ fn exit_in(answer: &Value) -> Observation {
 mod clone_tests;
 #[cfg(test)]
 mod crash_tests;
+#[cfg(test)]
+mod final_tests;
 #[cfg(test)]
 mod slow_tests;
 #[cfg(test)]

@@ -169,6 +169,13 @@ pub trait HostRuntime {
     fn output(&self, _launch: &Launch) -> Option<Vec<u8>> {
         None
     }
+    /// The output of a launch that is over, to its end, for what is kept of
+    /// it for good, such as its cost. `None` when it has none any more, or
+    /// never had. Fails when it may still be read later, so that the caller
+    /// keeps the launch and asks again.
+    fn final_output(&self, launch: &Launch) -> Result<Option<Vec<u8>>> {
+        Ok(self.output(launch))
+    }
     /// The commit the launch's clone was made at, on a host that makes
     /// the clone itself when it prepares the launch; `None` anywhere else
     /// and for a launch without a clone.

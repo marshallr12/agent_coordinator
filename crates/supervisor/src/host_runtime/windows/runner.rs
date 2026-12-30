@@ -19,7 +19,7 @@ use super::launch_coordinator_pipe::{self as coordinator_pipe, Caller, Route};
 use super::launcher::{LaunchSpec, Launcher, Prepared, Seen, Staged, job_owner};
 use super::process::Command;
 use super::provider_credential::Store;
-use super::reader::{Part, PathRefused, validated_read, validated_read_some};
+use super::reader::{Missing, Part, PathRefused, validated_read, validated_read_some};
 use super::recovery;
 use super::text::wide;
 use super::tree_state;
@@ -1230,7 +1230,8 @@ pub fn read_answer(part: &Part) -> Value {
 }
 
 /// The answer line for a request's outcome: `ok` with the answer's fields,
-/// or the error and, when it is one of the launcher's typed refusals, which.
+/// or the error, whether it is that a path does not exist, and, when it is
+/// one of the launcher's typed refusals, which.
 pub fn answer(outcome: Result<Value>) -> Value {
     match outcome {
         Ok(Value::Object(mut fields)) => {
@@ -1250,7 +1251,9 @@ pub fn answer(outcome: Result<Value>) -> Value {
             } else {
                 None
             };
-            json!({ "ok": false, "error": format!("{error:#}"), "refusal": refusal })
+            let missing = error.downcast_ref::<Missing>().is_some();
+            json!({ "ok": false, "error": format!("{error:#}"), "refusal": refusal,
+                    "missing": missing })
         }
     }
 }
@@ -1413,6 +1416,12 @@ pub(super) mod tests {
         assert_eq!((&size["hex"], &size["size"]), (&json!(""), &json!(16)));
         let refused = ask(json!({"offset": 8, "limit": 7}));
         assert_eq!(refused["refusal"], "path_refused", "more than the limit");
+        assert_eq!(refused["missing"], false, "it is there");
+        for absent in ["other", "no/such"] {
+            let absent = ask(json!({"relative": absent}));
+            assert_eq!(absent["refusal"], "path_refused", "{absent}");
+            assert_eq!(absent["missing"], true, "{absent}");
+        }
     }
 
     #[test]

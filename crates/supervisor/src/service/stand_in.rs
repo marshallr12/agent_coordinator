@@ -362,6 +362,10 @@ impl<H: HostRuntime> HostRuntime for Recorded<H> {
         self.inner.output(launch)
     }
 
+    fn final_output(&self, launch: &Launch) -> Result<Option<Vec<u8>>> {
+        self.inner.final_output(launch)
+    }
+
     fn base(&self, launch: &Launch) -> Option<String> {
         self.inner.base(launch)
     }
