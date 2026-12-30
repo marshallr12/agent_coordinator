@@ -1362,7 +1362,8 @@ fn refuse_outgoing_secrets(
     revision: &str,
     known_digests: &[&str],
 ) -> Result<()> {
-    let findings = outgoing_secret_findings(checkout, remote, revision, known_digests, &[])?;
+    let listed = |arguments: [OsString; 3]| git_raw(checkout, arguments, None, &[]);
+    let findings = outgoing_secret_findings(checkout, remote, revision, known_digests, &listed)?;
     ensure!(
         findings.is_empty(),
         "{}",
@@ -1371,17 +1372,21 @@ fn refuse_outgoing_secrets(
     Ok(())
 }
 
+/// Runs Git with the arguments of a `ls-remote` and returns its output.
+type ListRemote<'a> = &'a dyn Fn([OsString; 3]) -> Result<Output>;
+
 /// The secret-scan findings for every commit a push of `revision` to `remote`
-/// would send. `environment` is passed to the Git child that lists the
-/// remote's refs, so a caller holding push credentials can supply them.
+/// would send. `at_remote` runs the one Git command that contacts the
+/// remote, the listing of its refs, so a caller can supply push credentials
+/// and end a listing that hangs.
 pub(crate) fn outgoing_secret_findings(
     checkout: &Path,
     remote: OsString,
     revision: &str,
     known_digests: &[&str],
-    environment: &[(&str, &str)],
+    at_remote: ListRemote<'_>,
 ) -> Result<Vec<crate::secret_scan::Finding>> {
-    let revisions = outgoing_revisions(checkout, remote, revision, environment)?;
+    let revisions = outgoing_revisions(checkout, remote, revision, at_remote)?;
     secret_findings_for_revisions(checkout, &revisions, known_digests)
 }
 
@@ -1412,9 +1417,9 @@ fn outgoing_revisions(
     checkout: &Path,
     remote: OsString,
     revision: &str,
-    environment: &[(&str, &str)],
+    at_remote: ListRemote<'_>,
 ) -> Result<Vec<u8>> {
-    let advertised = advertised_objects(checkout, remote, environment)?;
+    let advertised = advertised_objects(remote, at_remote)?;
     let mut input = format!("{revision}\n");
     for commit in local_commits(checkout, &advertised)? {
         input.push_str(&format!("^{commit}\n"));
@@ -1424,17 +1429,13 @@ fn outgoing_revisions(
 
 /// Every object ID the configured remote advertises for its refs. The push
 /// negotiates against exactly these, so they bound what it will send.
-fn advertised_objects(
-    checkout: &Path,
-    remote: OsString,
-    environment: &[(&str, &str)],
-) -> Result<Vec<String>> {
+fn advertised_objects(remote: OsString, at_remote: ListRemote<'_>) -> Result<Vec<String>> {
     let arguments = [
         OsString::from("ls-remote"),
         OsString::from("--refs"),
         remote,
     ];
-    let output = git_raw(checkout, arguments, None, environment)?;
+    let output = at_remote(arguments)?;
     ensure!(
         output.status.success(),
         "Git could not list the configured remote's refs for the secret scan"

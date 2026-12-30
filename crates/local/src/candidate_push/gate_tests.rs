@@ -300,6 +300,32 @@ fn a_push_cut_short_is_not_accepted_and_the_next_one_settles_it_from_the_remote(
 }
 
 #[test]
+fn every_contact_with_the_remote_goes_through_the_runner() {
+    // Ends the n-th contact of a launch's first push and starts nothing more:
+    // why the push was refused, and how many contacts there were.
+    let end_at = |n: u32| {
+        let (fixture, reached) = (fixture(), Cell::new(0));
+        let runner = |git: &mut Command| {
+            reached.set(reached.get() + 1);
+            ensure!(reached.get() < n, "the host stops");
+            Ok(git.output()?)
+        };
+        let (reply, _) = fixture.serve_running(&|| Ok(()), &runner);
+        assert!(!fixture.refs().contains("refs/agent-coordinator/"));
+        match reply {
+            PushReply::Refused(refused) => (refused.code, reached.get()),
+            accepted => panic!("{accepted:?}"),
+        }
+    };
+    // The bundle's base is fetched, then the secret scan lists the refs, and
+    // then the candidate ref is looked at. A listing run past the runner
+    // would make that look the second contact.
+    assert_eq!(end_at(1), (RefusalCode::BundleInvalid, 1));
+    assert_eq!(end_at(2), (RefusalCode::Internal, 2));
+    assert_eq!(end_at(3), (RefusalCode::PushFailed, 3));
+}
+
+#[test]
 fn a_directory_without_a_repository_holds_no_unsettled_push() {
     let directory = tempfile::tempdir().unwrap();
     assert_eq!(unsettled_push(directory.path()), None);
