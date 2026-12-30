@@ -24,7 +24,7 @@ pub const STOPPING: &str = "the service is stopping, so the preparation was give
 /// Why a step that was given time to end failed.
 pub const OVERDUE: &str = "the service is stopping, and this took longer than it may then";
 /// How often something that runs for a step is looked at.
-pub(super) const LOOK: Duration = Duration::from_millis(50);
+pub(crate) const LOOK: Duration = Duration::from_millis(50);
 
 /// Whether to go on with a long step. The default never says to stop, which
 /// is right for everything outside a service.

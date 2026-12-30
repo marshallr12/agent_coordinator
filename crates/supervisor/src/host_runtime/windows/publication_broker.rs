@@ -34,7 +34,9 @@
 //! launch is open. The broker removes it when the launch is closed
 //! ([`Handler::closed`]), and removes whatever is left below the work root
 //! when it stops and when it starts ([`Publication::sweep`]): what a crash,
-//! a kill or a failed removal left behind. A launch's turn ([`Turn`]) is
+//! a kill or a failed removal left behind. One that holds the intent of a
+//! push whose outcome is not known is kept for a day, so that the launch's
+//! next push looks at the remote and settles it. A launch's turn ([`Turn`]) is
 //! held while its repository is removed, so one whose push is under way is
 //! kept, and a push cannot begin in a repository that is going. A launch
 //! opened again while it is open keeps its repository, and with it the
@@ -44,10 +46,12 @@ use super::broker::{Grant, Halt, Handler, Role};
 use super::pipe::{Received, Session};
 use super::publication_credentials::{NoToken, PushAuthority, Token};
 use crate::service::authority::Verdict;
+use crate::service::interrupt::{Interrupt, Limit};
 use agentc_integrator::push_preamble::Preamble;
 use anyhow::Result;
 use coordinator_local::candidate_push::{
-    DEFAULT_MAX_BUNDLE_BYTES, HelperSpec, PushRefusal, PushReply, RefusalCode, serve_one_gated,
+    DEFAULT_MAX_BUNDLE_BYTES, HelperSpec, PushRefusal, PushReply, RefusalCode, serve_one_running,
+    unsettled_push,
 };
 use std::collections::BTreeSet;
 use std::io::{self, Read, Write};
@@ -70,6 +74,15 @@ const TICK: Duration = Duration::from_millis(250);
 const LINGER: Duration = Duration::from_secs(5);
 /// The most bytes one read of a session takes.
 const CHUNK: usize = 64 * 1024;
+/// How long Git may still take at the remote, all commands of a push
+/// together, once the launch closes or the broker stops. A push that is
+/// being written then may end and be looked at; one that hangs is ended.
+const REMOTE_GRACE: Duration = Duration::from_secs(20);
+/// How long the repository of a push whose outcome is not known is kept, so
+/// that the launch's next push can settle it.
+const UNSETTLED_KEPT: Duration = Duration::from_secs(24 * 60 * 60);
+/// The refusal of a push that would begin while the launch closes.
+const CLOSING: &str = "the broker is closing this launch; nothing was published";
 /// The refusal while another push of the launch is under way.
 const BUSY: &str = "another push of this launch is under way";
 /// The refusal when no helper spec can be made for the launch.
@@ -101,6 +114,8 @@ pub struct Publication {
     push: Option<Arc<PushAuthority>>,
     /// The launches with a push under way.
     busy: Mutex<BTreeSet<String>>,
+    /// [`REMOTE_GRACE`], less in a test.
+    remote_grace: Duration,
 }
 
 impl Publication {
@@ -115,6 +130,7 @@ impl Publication {
             git_environment: Vec::new(),
             push: None,
             busy: Mutex::default(),
+            remote_grace: REMOTE_GRACE,
         }
     }
 
@@ -148,39 +164,53 @@ impl Publication {
         let Ok(spec) = self.spec(grant, task) else {
             return reply_with(session, refusal(RefusalCode::Internal, UNPUBLISHABLE));
         };
-        self.serve_stream(grant.launch(), task, spec, &mut Stream::new(session, halt))
+        let mut stream = Stream::new(session, halt);
+        self.serve_stream((grant.launch(), task), spec, &mut stream, &halt.interrupt())
     }
 
     /// Serves the push protocol on `stream` for `launch` with `spec`. With
     /// push credentials, the request's preamble is read first, as the
     /// Linux helper does: only a version 1 request line with a bundle
     /// length within the limit is worth a token, so anything else is
-    /// refused by the protocol without a mint.
+    /// refused by the protocol without a mint. Once `stop` says so nothing
+    /// more is begun and Git has [`REMOTE_GRACE`] left.
     fn serve_stream<S: Read + Write>(
         &self,
-        launch: &str,
-        task: &str,
+        (launch, task): (&str, &str),
         spec: HelperSpec,
         stream: &mut S,
+        stop: &Interrupt,
     ) -> Result<PushReply> {
-        let gate = || self.gate(launch, task);
+        let limit = stop.closing(self.remote_grace);
+        let gate = || self.open_gate((launch, task), stop);
         let Some(push) = &self.push else {
-            return serve_one_gated(stream, &spec, &gate);
+            return push_on(stream, &spec, &gate, &limit);
         };
         let preamble = Preamble::read(stream);
         let worth = preamble.worth_minting(DEFAULT_MAX_BUNDLE_BYTES);
         let mut replayed = preamble.replay(stream);
         if !worth {
             let spec = spec.with_git_environment(push.untokened_environment()?);
-            return serve_one_gated(&mut replayed, &spec, &gate);
+            return push_on(&mut replayed, &spec, &gate, &limit);
         }
-        let token = match self.token_for(launch, task) {
+        let token = match still_open(stop).and_then(|()| self.token_for(launch, task)) {
             Ok(Some(token)) => token,
-            Ok(None) => return serve_one_gated(&mut replayed, &spec, &gate),
+            Ok(None) => return push_on(&mut replayed, &spec, &gate, &limit),
             Err(refused) => return reply_on(&mut replayed, refused),
         };
         let spec = spec.with_git_environment(token.git_environment()?);
-        serve_one_gated(&mut replayed, &spec, &gate)
+        push_on(&mut replayed, &spec, &gate, &limit)
+    }
+
+    /// [`Publication::gate`], closed to everything once `stop` says so.
+    fn open_gate(
+        &self,
+        (launch, task): (&str, &str),
+        stop: &Interrupt,
+    ) -> std::result::Result<(), PushRefusal> {
+        still_open(stop)?;
+        self.gate(launch, task)?;
+        still_open(stop)
     }
 
     /// The token for one push of `launch`, minted only after the supervisor
@@ -246,13 +276,18 @@ impl Publication {
     }
 
     /// Removes what the work root holds under `name` (a launch's private
-    /// repository) unless that launch's push is under way, and logs the
-    /// outcome. The launch's turn is held meanwhile.
+    /// repository) unless that launch's push is under way or the outcome of
+    /// its last one is not known ([`kept_unsettled`]), and logs the outcome.
+    /// The launch's turn is held meanwhile.
     fn discard(&self, name: &str) {
         let Some(_turn) = Turn::take(&self.busy, name) else {
             return log_removal(name, "kept: a push is under way");
         };
-        match remove_entry(&self.work_root.join(name)) {
+        let path = self.work_root.join(name);
+        if let Some(why) = kept_unsettled(&path) {
+            return log_removal(name, &why);
+        }
+        match remove_entry(&path) {
             Ok(true) => log_removal(name, "removed"),
             Ok(false) => {}
             Err(error) => log_removal(name, &format!("not removed: {error}")),
@@ -296,6 +331,39 @@ impl Handler for Publication {
     fn stopped(&self) {
         self.sweep();
     }
+}
+
+/// Refuses to begin anything once `stop` says so.
+fn still_open(stop: &Interrupt) -> std::result::Result<(), PushRefusal> {
+    let closing = |_| refusal(RefusalCode::Internal, CLOSING);
+    stop.check().map_err(closing)
+}
+
+/// Serves the push protocol on `stream`, with Git at the remote ended once
+/// `limit` is over. Git that is ended then may have changed
+/// the remote: the protocol keeps its intent and never reports it accepted.
+fn push_on<S: Read + Write>(
+    stream: &mut S,
+    spec: &HelperSpec,
+    gate: &dyn Fn() -> std::result::Result<(), PushRefusal>,
+    limit: &Limit,
+) -> Result<PushReply> {
+    serve_one_running(stream, spec, gate, &|git| limit.output(git, b""))
+}
+
+/// Why the repository at `path` is kept although its launch closed: it holds
+/// the intent of a push nobody could settle yet, and was used less than
+/// [`UNSETTLED_KEPT`] ago. Never for a link.
+fn kept_unsettled(path: &std::path::Path) -> Option<String> {
+    let entry = std::fs::symlink_metadata(path).ok()?;
+    let age = entry.modified().ok()?.elapsed().unwrap_or_default();
+    if !entry.is_dir() || age >= UNSETTLED_KEPT {
+        return None;
+    }
+    let (reference, revision) = unsettled_push(path)?;
+    Some(format!(
+        "kept: it is not known whether {revision} reached {reference}"
+    ))
 }
 
 /// Removes the file, directory tree or link at `path`, never following a
@@ -391,17 +459,19 @@ fn log(grant: &Grant, outcome: &Result<PushReply>) {
 
 /// Reads and discards what the client still sends, until it leaves, stays
 /// quiet for [`LINGER`] or the launch closes, so it can read the reply.
+///
+/// A launch that is closing leaves the client [`LINGER`] in all.
 fn drain(session: &mut Session<'_>, halt: &Halt) -> Result<()> {
     let mut quiet_since = Instant::now();
     while !halt.asked() {
         match session.read(CHUNK, TICK)? {
-            Received::Closed => break,
+            Received::Closed => return Ok(()),
             Received::Data(_) => quiet_since = Instant::now(),
-            Received::Idle if quiet_since.elapsed() >= LINGER => break,
+            Received::Idle if quiet_since.elapsed() >= LINGER => return Ok(()),
             Received::Idle => {}
         }
     }
-    Ok(())
+    session.see_off(LINGER)
 }
 
 /// A session as the byte stream the push protocol reads and writes. A read

@@ -4315,7 +4315,7 @@ Windows' own restart is shown for at most the first two crashes of a service.
 | While a runner stays stopped, the supervisor renews the lease of the launch that died with it, 15 minutes here, until someone starts the runner or the budget is spent | `f1347402` |
 | A reviewer's launch that outlives a supervisor crash runs on unwatched and without a budget; its verdict is lost and its directories stay until the runner starts again, more than a second after its stop. [Step 8d](#step-8d-the-provider-harness-driver-2026-12-12) lists this as open; it was seen here for the first time | `766582d1` |
 | A release that never reached the service uses up one of the five tries. When a launch ends during a longer loss, the host gives up within two minutes and does nothing more until someone restarts it, also when the network is back | `fd3697fa` |
-| A push that hangs keeps the publication broker from stopping. An update and its undo then give up after 150 s each, with the other services stopped, until they are run again after the push has ended. The hang was the kit's doing | `63fe317c` |
+| A push that hangs keeps the publication broker from stopping. An update and its undo then give up after 150 s each, with the other services stopped, until they are run again after the push has ended. The hang was the kit's doing | `63fe317c`, [changed since](#a-push-that-hangs-at-a-stop-2026-12-29); not yet run on an installed host |
 | The publication broker waits one second for the supervisor to confirm an attempt, and the supervisor asks the coordinator first. Three hand-ins of one launch were refused so while the attempt was current, and its finished work was lost to the next launch | `5d26be38` |
 | Before one reviewer's clone of a tool round the supervisor waited 8.6 minutes (`attack-2`), elsewhere the check of the tools took up to 63 seconds. New Defender signatures had been installed at that time, and the wait ended about when another script of the kit asked the supervisor to stop. The cause was not found | None |
 
@@ -4593,7 +4593,9 @@ restarts; a close that arrives while a push is importing, scanning or
 writing the remote waits for that Git work; and no harness has published
 through it. Step 6d, task `daa42f71`, took the service accounts, the push
 key and its token minting, the protected work directory and the broker's
-half of the credential digests; the rest of that list still stands.
+half of the credential digests; the rest of that list still stands. Task
+`63fe317c` later limited the wait of a close
+([below](#a-push-that-hangs-at-a-stop-2026-12-29)).
 
 #### Step 6d: the brokers as services (2026-11-20)
 
@@ -4615,6 +4617,38 @@ launch's sessions and removes its pipe before the service reports stopped.
 except the accounts and the publication remote, so neither broker starts
 from an empty configuration; `deploy/agentc/supervisor-windows.example.toml`
 shows them.
+
+##### A push that hangs at a stop, 2026-12-29
+
+Until task `63fe317c` the broker waited for a push's Git however long it took,
+so one that hung kept the service from stopping, and an update gave up after
+150 seconds. Now, once a launch closes or the service is asked to stop:
+
+| What is under way | What happens |
+| --- | --- |
+| A push that has not begun to write | The launch is told `internal`: the broker is closing the launch, and nothing was published |
+| Git at the remote | All its commands of that push together have 20 seconds more (`REMOTE_GRACE`); then Git and everything it started is ended |
+| A push that ends in that time | The remote is looked at as always, and the launch has 5 seconds to read the answer |
+| A push that was ended | The launch is told `push_failed`, never that it was accepted |
+| Git's work on the bundle in the broker's own repository | It is not cut short, but a stop does not wait for it beyond the limit below |
+
+A service that stops waits at most 90 seconds for all its sessions together
+(`STOP_LIMIT`), whatever keeps them, and then ends. That is less than the 120
+seconds Windows allows at preshutdown and the 150 an update waits. A session of a
+hanging push normally needs about 25; revoking its token can add 30. If the
+process ends before a token was revoked, the token lapses by itself within an
+hour, as after a crash.
+
+A push that was ended may still have reached the remote. Its intent says so, and
+the broker now keeps a repository that holds one: when the launch closes, when the
+service stops and when it starts, for a day after its last use. The log names the
+commit and the ref (`kept: it is not known whether …`). The launch's next push
+looks at the remote first and settles it; after a day the next start or stop
+removes the repository. A push of work in progress has no intent: its ref names
+the commit, so a second push of the same commit finds it there.
+
+The tests use a real Git push to a local repository whose hook does not return,
+or returns in time. This has not run on an installed host yet.
 
 **State directories.** A missing state directory is made with a protected
 access list for the broker's account, the system and administrators. Every
