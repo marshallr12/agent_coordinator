@@ -172,20 +172,21 @@ impl BrokerRoute {
     ) -> Result<T> {
         let (pipe, broker) = (self.control_pipe.clone(), self.broker_sid.clone());
         let label = self.kind.label();
-        within(label, pipe, broker, move |client| {
+        within(label, pipe, broker, CONTROL_PATIENCE, move |client| {
             ask(&mut ControlClient::from(client))
         })
     }
 }
 
 /// Runs `ask` on a connection to the pipe `pipe`, which the account `owner`
-/// must own, on a thread of its own, and waits for it at most
-/// [`CONTROL_PATIENCE`]. An exchange still running then is cancelled, and
+/// must own, on a thread of its own, and waits for it at most `patience`
+/// (longer than [`BUSY_PATIENCE`]). An exchange still running then is cancelled, and
 /// its outcome is unknown. `label` names the service in messages.
 pub fn within<T: Send + 'static>(
     label: &'static str,
     pipe: String,
     owner: String,
+    patience: Duration,
     ask: impl FnOnce(pipe_client::Client) -> Result<T> + Send + 'static,
 ) -> Result<T> {
     let (sender, receiver) = std::sync::mpsc::channel();
@@ -196,11 +197,11 @@ pub fn within<T: Send + 'static>(
             .with_context(|| format!("reach the pipe {pipe} of {label}"));
         let _ = sender.send(reached.and_then(ask));
     });
-    match receiver.recv_timeout(CONTROL_PATIENCE) {
+    match receiver.recv_timeout(patience) {
         Ok(answer) => answer,
         Err(RecvTimeoutError::Timeout) => {
             cancel(&worker);
-            bail!("{label} did not answer within {CONTROL_PATIENCE:?}")
+            bail!("{label} did not answer within {patience:?}")
         }
         Err(RecvTimeoutError::Disconnected) => bail!("the exchange with {label} ended unheard"),
     }

@@ -112,7 +112,8 @@ pub enum RefusalCode {
     /// pushed commit.
     PushFailed,
     /// The helper could not prepare its private repository, store the bundle,
-    /// run the secret scan, or record its lease or intent.
+    /// run the secret scan, or record its lease or intent; or a gated helper
+    /// could not find out whether the launch may publish.
     Internal,
     /// The helper's authority check refused the push: the calling launch
     /// may not publish, or the coordinator no longer authorizes its

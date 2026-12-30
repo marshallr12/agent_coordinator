@@ -75,6 +75,11 @@ const BUSY: &str = "another push of this launch is under way";
 /// The refusal when no helper spec can be made for the launch.
 const UNPUBLISHABLE: &str = "the broker cannot publish this launch";
 /// The refusals when no token was minted, as the Linux helper words them.
+/// What a launch is told whose attempt is no longer its own.
+const UNAUTHORIZED: &str = "the coordinator does not authorize this launch to publish now";
+/// What a launch is told when nobody could say whether it may publish.
+const UNCHECKED: &str = "the host could not check now whether this launch still holds its \
+    attempt; nothing was published, and the same push may be tried again";
 const NO_CREDENTIALS: &str = "helper could not obtain push credentials";
 const RATE_LIMITED: &str = "push rate limit reached; retry later";
 
@@ -214,19 +219,26 @@ impl Publication {
     }
 
     /// The supervisor's verdict as the push protocol's gate; the reason of
-    /// a refusal is logged, and the launch is told fixed text.
+    /// a refusal is logged, and the launch is told fixed text: that it may
+    /// not publish, or that this could not be checked, which is worth
+    /// another try.
     fn gate(&self, launch: &str, task: &str) -> std::result::Result<(), PushRefusal> {
-        match self.gatekeeper.ask(launch, task) {
-            Verdict::Current => Ok(()),
+        let (key, reason, told) = match self.gatekeeper.ask(launch, task) {
+            Verdict::Current => return Ok(()),
             Verdict::Refused(reason) => {
-                let line = serde_json::json!({"publication": launch, "authority": reason});
-                eprintln!("{line}");
-                Err(refusal(
-                    RefusalCode::NotAuthorized,
-                    "the coordinator does not authorize this launch to publish now",
-                ))
+                let told = refusal(RefusalCode::NotAuthorized, UNAUTHORIZED);
+                ("authority", reason, told)
             }
-        }
+            Verdict::Unchecked(why) => {
+                let told = refusal(RefusalCode::Internal, UNCHECKED);
+                ("authority_unchecked", why, told)
+            }
+        };
+        eprintln!(
+            "{}",
+            serde_json::json!({"publication": launch, key: reason})
+        );
+        Err(told)
     }
 
     /// Removes everything below the work root except the repository of a

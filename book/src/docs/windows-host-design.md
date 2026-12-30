@@ -4316,7 +4316,7 @@ Windows' own restart is shown for at most the first two crashes of a service.
 | A reviewer's launch that outlives a supervisor crash runs on unwatched and without a budget; its verdict is lost and its directories stay until the runner starts again, more than a second after its stop. [Step 8d](#step-8d-the-provider-harness-driver-2026-12-12) lists this as open; it was seen here for the first time | `766582d1` |
 | A release that never reached the service uses up one of the five tries. When a launch ends during a longer loss, the host gives up within two minutes and does nothing more until someone restarts it, also when the network is back | `fd3697fa` |
 | A push that hangs keeps the publication broker from stopping. An update and its undo then give up after 150 s each, with the other services stopped, until they are run again after the push has ended. The hang was the kit's doing | `63fe317c` |
-| The publication broker waits one second for the supervisor to confirm an attempt, and the supervisor asks the coordinator first. Three hand-ins of one launch were refused so while the attempt was current, and its finished work was lost to the next launch | `5d26be38` |
+| The publication broker waits one second for the supervisor to confirm an attempt, and the supervisor asks the coordinator first. Three hand-ins of one launch were refused so while the attempt was current, and its finished work was lost to the next launch | `5d26be38`, changed since; not yet run on an installed host |
 | Before one reviewer's clone of a tool round the supervisor waited 8.6 minutes (`attack-2`), elsewhere the check of the tools took up to 63 seconds. New Defender signatures had been installed at that time, and the wait ended about when another script of the kit asked the supervisor to stop. The cause was not found | None |
 
 **Faults of the kit.** Some logs say something that is not so, or end with a
@@ -4536,6 +4536,24 @@ service has no coordinator but the acceptance stand-in, so the attempt is
 read from the stand-in's ledger; a Windows provider harness would read it
 from the coordinator through the same `AttemptReader`. The Linux helper
 fixes its launch at spawn and keeps `serve_one`, whose gate always passes.
+
+Two of these points changed with task `5d26be38`, after a slow coordinator had
+cost a launch its finished work ([step 8j](#step-8j-the-blockers-of-step-8h-run-2026-12-29)):
+
+- *The time.* The supervisor gives its read of the attempt 10 seconds
+  (`READ_PATIENCE`), and 5 at most once it was asked to stop. The broker waits
+  12 for the answer (`authority_pipe::PATIENCE`), so it hears of a read that
+  failed. A push asks up to three times: before a token is made for it, before
+  its bundle is read and before the remote is written.
+- *What the launch is told.* `not_authorized` now means that the supervisor
+  knows the launch may not publish. When nobody could say (a read that failed or
+  took too long, a supervisor that is not serving, no answer) the refusal is
+  `internal` with a text that says so, which the CLI reports as worth another
+  try. The broker logs the reason as `authority_unchecked`. Nothing is published
+  in either case.
+
+This is tested on the pipe with a stand-in coordinator; it has not run on an
+installed host yet.
 
 The runner admits implementer launches to a configured publication broker
 before they start, as with egress, sending the task the supervisor's
@@ -5673,7 +5691,8 @@ seconds for the CLI and 5 for its processes in place of the first two rows, 50
 in all. The code gives up each part at its limit, and does not wait
 for a process that is still not gone then. A review is released without a
 checkpoint, and its session stays open at the service. One whose claim named no
-attempt has 5 seconds more to read it. The 5 seconds that are left are for what
+attempt has 5 seconds more to read it. A question of the publication broker that
+is being answered when the loop ends has 5 seconds more as well. The 5 seconds that are left are for what
 has no limit of its own: starting the processes, removing a review's clean clone
 from the local disk, and a look-up of the service's name that Windows has not answered. Without a
 claim there are at most 20 seconds for Git in the mirror and the 15 for the

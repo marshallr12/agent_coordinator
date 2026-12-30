@@ -16,7 +16,7 @@
 //! closed at the service (step 8c). A launch holds no coordinator token:
 //! the calls it makes reach the coordinator through the host
 //! ([`launch_calls`]).
-use super::authority::{AttemptReader, AttemptView};
+use super::authority::{AttemptReader, AttemptView, READ_PATIENCE};
 use super::interrupt::{Interrupt, Limit};
 use super::stand_in::Ledger;
 use super::supervisor::Work;
@@ -161,6 +161,11 @@ pub trait Api: Send + Sync {
     fn next(&self, project: &str, exclude: &[String]) -> Result<Value>;
     /// The detail of `task` in `project`.
     fn task(&self, project: &str, task: &str) -> Result<Value>;
+    /// As [`Api::task`], an error when there is no answer within
+    /// `patience`. A client that answers at once needs no limit.
+    fn task_within(&self, project: &str, task: &str, _patience: Duration) -> Result<Value> {
+        self.task(project, task)
+    }
     /// `project` as the service lists it: its repository, target branch
     /// and policy revision. A client that reads none says so.
     fn project(&self, _project: &str) -> Result<Value> {
@@ -530,7 +535,7 @@ impl<A: Api> AttemptReader for Reader<A> {
     /// The attempt as `task`'s detail describes it now; an unreadable
     /// detail is an error, so authority fails closed.
     fn read(&self, task: &str, attempt: &str) -> Result<Option<AttemptView>> {
-        let detail = self.api.task(&self.project, task)?;
+        let detail = (self.api).task_within(&self.project, task, READ_PATIENCE)?;
         Ok(view(&detail, attempt))
     }
 }
