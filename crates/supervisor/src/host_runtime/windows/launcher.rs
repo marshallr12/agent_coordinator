@@ -175,6 +175,15 @@ impl Drop for Made {
     }
 }
 
+/// The log line for the launch `id`, stopped for the bounds `exceeded` of
+/// its job, by the names the ledger gives them.
+fn stopped_line(id: &str, exceeded: &[Exceeded]) -> String {
+    let time = chrono::Utc::now().to_rfc3339();
+    let names: Vec<_> = exceeded.iter().map(|bound| bound.name()).collect();
+    let names = names.join(", ");
+    format!("{time} agentc launcher: launch {id} exceeded {names}; it is stopped")
+}
+
 /// The launches of one account's logon session.
 pub struct Launcher {
     owner: String,
@@ -329,13 +338,10 @@ impl Launcher {
         let ended = ended_within(running.process.raw(), millis)?;
         let stopped = slot.stop_if_exceeded();
         slot.read_cpu();
+        if stopped {
+            eprintln!("{}", stopped_line(id, &slot.exceeded));
+        }
         if !ended {
-            if stopped {
-                eprintln!(
-                    "agentc launcher: launch {id} exceeded {:?}; it is stopped",
-                    slot.exceeded
-                );
-            }
             return Ok(Seen::Running);
         }
         let running = slot.root.as_ref().context("the launch is not started")?;

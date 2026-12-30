@@ -64,7 +64,9 @@ fn start_in_new_session(role: &str, report: &Path) -> Option<PROCESS_INFORMATION
     let exe = std::env::current_exe().unwrap();
     let line = format!("\"{}\" {CHILD} --exact --ignored", exe.display());
     let report = report.display().to_string();
-    let block = environment_block(&[(ROLE, role), (REPORT, &report)]);
+    // What the child says on standard error goes where the child sends it.
+    let said = ("RUST_TEST_NOCAPTURE", "1");
+    let block = environment_block(&[(ROLE, role), (REPORT, &report), said]);
     let (user, domain, password) = (wide("agentc-test"), wide("."), wide("unused"));
     let startup = STARTUPINFOW {
         cb: size_of::<STARTUPINFOW>() as u32,

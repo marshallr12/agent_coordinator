@@ -2950,6 +2950,13 @@ writes one ledger line, `limit_exceeded` with `limits`, before the
 launch's `exited` line. The launch is then released and cleaned up like
 any launch that exited non-zero.
 
+Since task `d50b8d1f` the reason is found in three places: that ledger line; the
+runner's `service.log` ("launch … exceeded processes; it is stopped"), to which
+the runner service now sends its standard error as the other services do; and the
+summary of the release ("the launch exited with code 1, stopped by the host for
+going over its limit on processes"). A reviewer's launch that was stopped before
+it gave its verdict is released with the same words.
+
 Microsoft documents that delivery of these three messages to the port is
 not guaranteed. A lost message means a launch that ran into a bound is
 not stopped for it and no line is written; the bound itself still holds.
@@ -4283,7 +4290,7 @@ each canary task that was handed in. The canary repository's `main` never moved.
 | No network for the supervisor, longer than the lease; the harness frozen meanwhile, then let go | It asked for a push twice after its lease, and both were refused as not authorized: the supervisor could not vouch for the attempt. 33 s after the network was back the host recovered the attempt, and claimed the task again, without a person (`push-lapse`) | Not run |
 | The same while the hand-in is held for 704 s | The hand-in after the lease made no submission. Recovered and claimed again without a person. The next launch's hand-in was refused three times for a reason of its own, a finding below, and the one after handed in (`push-lapse`) | Not run |
 | Cap 0; the daily spend reached | No launch, and the host says why (`cap-zero`, `spend`) | The cap of 0 is the host's. A reviewer's costs are not recorded on Windows, so its daily cap cannot trip ([step 8d](#step-8d-the-provider-harness-driver-2026-12-12)) |
-| The process cap, by a launch at work | The launch was ended at the script that went over 16; with 64 allowed the same script ran (`limits`, `budget`) | |
+| The process cap, by a launch at work | The launch was ended at the script that went over 16; with 64 allowed the same script ran (`limits`, `budget`). The reason is found in the ledger, and since `d50b8d1f` in the runner's `service.log` and in the release ([step 8f](#step-8f-resource-caps-and-quiet-hours-proposed-2026-12-10)) | |
 | Quiet hours; the budget | Asked to stop 0.3 s and 1 s after the bound; both handed in within the drain. Nothing was claimed until the quiet hours were over (`quiet`, `budget`) | |
 
 **A launch that outlives the egress broker's crash cannot use it again.** Its
@@ -4311,7 +4318,7 @@ Windows' own restart is shown for at most the first two crashes of a service.
 
 | Finding | Task |
 | --- | --- |
-| The runner's own messages reach no file, and the release of a launch that a limit ended says only that it exited with code 1. The supervisor's ledger names the limit | `d50b8d1f` |
+| The runner's own messages reach no file, and the release of a launch that a limit ended says only that it exited with code 1. The supervisor's ledger names the limit | `d50b8d1f`, changed since; not yet run on an installed host |
 | While a runner stays stopped, the supervisor renews the lease of the launch that died with it, 15 minutes here, until someone starts the runner or the budget is spent | `f1347402` |
 | A reviewer's launch that outlives a supervisor crash runs on unwatched and without a budget; its verdict is lost and its directories stay until the runner starts again, more than a second after its stop. [Step 8d](#step-8d-the-provider-harness-driver-2026-12-12) lists this as open; it was seen here for the first time | `766582d1` |
 | A release that never reached the service uses up one of the five tries. When a launch ends during a longer loss, the host gives up within two minutes and does nothing more until someone restarts it, also when the network is back | `fd3697fa` |

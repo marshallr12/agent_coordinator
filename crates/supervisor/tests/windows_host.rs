@@ -2,16 +2,20 @@
 //! loop uses: prepare, start, observe, request_stop, terminate, recover and
 //! cleanup, with the identities each returns.
 //!
-//! One process can hold one launcher, so this is a single test. Where
+//! One process can hold one launcher, so this is a single test, and what the
+//! runner service logs is tested in a child process. Where
 //! another program already made the logon session's window station, the
 //! backend must refuse to prepare, and the test checks that instead.
 #![cfg(windows)]
+
+mod support;
 
 use agentc_supervisor::config::Config;
 use agentc_supervisor::host_runtime::windows::desktop::StationNotOurs;
 use agentc_supervisor::host_runtime::windows::job::Limits;
 use agentc_supervisor::host_runtime::windows::launcher::{LaunchSpec, STOP_MARKER};
 use agentc_supervisor::host_runtime::windows::process::Command;
+use agentc_supervisor::host_runtime::windows::runner_service::Log;
 use agentc_supervisor::host_runtime::windows::{Planner, WindowsHost};
 use agentc_supervisor::host_runtime::{HostRuntime, Observation, Recovery, Removed, StartIntent};
 use agentc_supervisor::run_loop::lease::Lease;
@@ -157,6 +161,42 @@ fn the_loop_interface_runs_stops_and_recovers_a_contained_launch() {
         }
     }
     eprintln!("memory bounds: {REPEATS} of {REPEATS} launches stopped at each bound");
+}
+
+/// The service's log holds its own lines and the launcher's, each once: the
+/// launch stopped for a limit is named there with the limit.
+#[test]
+fn a_launch_stopped_for_a_limit_is_named_in_the_service_s_log() {
+    support::in_a_new_session("limit");
+}
+
+/// The child process of the test above, its window station its own.
+#[test]
+#[ignore = "started by the test above in a new logon session"]
+fn child_in_a_new_logon_session() {
+    support::child_main(|_| logs_the_limit());
+}
+
+/// Opens the runner service's log, as the service does, runs a launch over
+/// its process bound and returns the log, once it was checked.
+fn logs_the_limit() -> String {
+    let dir = tempfile::tempdir().unwrap();
+    let mut log = Log::open(dir.path());
+    log.line("running");
+    let limits = Limits {
+        stop_when_exceeded: true,
+        ..ROOMY
+    };
+    let planner = Scripted {
+        root: dir.path().to_owned(),
+        limits: Arc::new(Mutex::new(limits)),
+    };
+    is_stopped_for_its_process_bound(&mut WindowsHost::new(planner).unwrap());
+    let said = std::fs::read_to_string(dir.path().join("service.log")).unwrap();
+    let naming = |text: &str| said.lines().filter(|line| line.contains(text)).count();
+    assert_eq!(naming("running"), 1, "{said}");
+    assert_eq!(naming("exceeded processes; it is stopped"), 1, "{said}");
+    said
 }
 
 /// The built fixture's path; `None` when no fixture is named.

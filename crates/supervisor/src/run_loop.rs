@@ -43,7 +43,7 @@ pub mod usage;
 use crate::host_runtime::rooted;
 
 use crate::config::Config;
-use crate::host_runtime::HostRuntime;
+use crate::host_runtime::{HostRuntime, stopped_for};
 use crate::profile::{Harness, Role};
 use anyhow::{Context, Result, ensure};
 use lease::Lease;
@@ -612,7 +612,8 @@ fn work(driver: &mut impl Driver, config: &Config, launch: &Launch) -> Result<i3
         unsubmitted::submitted(config, &launch.suggestion.task);
     } else {
         let evidence = unsubmitted::evidence(driver, config, launch, &result);
-        let summary = handoff(&result, &cost, &evidence);
+        let limits = stopped_for(&driver.host().exceeded(launch));
+        let summary = handoff(&result, &limits, &cost, &evidence);
         record::release(driver, config, launch, &mut record, &summary);
     }
     result.map(|ended| ended.code.unwrap_or(UNSEEN_EXIT_CODE))
@@ -675,9 +676,10 @@ fn run_claimed(
 }
 
 /// The handoff summary a launch's attempt is released with, carrying the
-/// launch's `cost` sentence and the `evidence` of a launch that ended
-/// without a submission ([`unsubmitted::evidence`]).
-fn handoff(result: &Result<lease::Ended>, cost: &str, evidence: &str) -> String {
+/// `limits` it was stopped for ([`stopped_for`]), its `cost` sentence and the
+/// `evidence` of a launch that ended without a submission
+/// ([`unsubmitted::evidence`]).
+fn handoff(result: &Result<lease::Ended>, limits: &str, cost: &str, evidence: &str) -> String {
     let (how, why) = match result {
         Ok(ended) => (
             match ended.code {
@@ -691,7 +693,7 @@ fn handoff(result: &Result<lease::Ended>, cost: &str, evidence: &str) -> String 
         Err(error) => (format!("the launch failed: {error:#}"), String::new()),
     };
     let text = format!(
-        "agentc-supervisor released the attempt: {how}{why}. {cost}{evidence} Read the last checkpoint before resuming."
+        "agentc-supervisor released the attempt: {how}{limits}{why}. {cost}{evidence} Read the last checkpoint before resuming."
     );
     text.chars().take(4000).collect()
 }

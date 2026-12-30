@@ -105,6 +105,8 @@ struct Scripted {
     output: String,
     /// Whether a launch is removed when that is asked for.
     removes: bool,
+    /// The bounds its launch ran into.
+    exceeded: Vec<String>,
 }
 
 impl Scripted {
@@ -135,6 +137,10 @@ impl HostRuntime for Scripted {
         }
         self.looks -= 1;
         Observation::Running
+    }
+
+    fn exceeded(&mut self, _launch: &Launch) -> Vec<String> {
+        self.exceeded.clone()
     }
 
     fn request_stop(&mut self, _launch: &Launch) {}
@@ -201,6 +207,8 @@ struct Case {
     signal: Arc<Signal>,
     /// Whether the host removes the launch when asked.
     removes: bool,
+    /// The bounds the launch ran into.
+    exceeded: Vec<String>,
 }
 
 impl Default for Case {
@@ -215,6 +223,7 @@ impl Default for Case {
             go_on: true,
             loses_decision: false,
             removes: true,
+            exceeded: Vec::new(),
             signal: Arc::default(),
         }
     }
@@ -247,6 +256,7 @@ fn reviewer(case: Case) -> (HostReviewer<Scripted, Recording>, Seen, tempfile::T
         looks: case.looks,
         output: case.output,
         removes: case.removes,
+        exceeded: case.exceeded,
     };
     let cli = Recording {
         seen: seen.clone(),
@@ -358,6 +368,26 @@ fn a_submission_without_a_candidate_of_this_host_is_refused_before_any_claim() {
         let held = review::review(&mut reviewer, &settings);
         assert_eq!(held, ReviewOutcome::Idle, "the submission is passed over");
     }
+}
+
+#[test]
+fn a_launch_stopped_for_a_limit_names_it_unless_it_gave_its_verdict_before() {
+    let ran = |output: String| {
+        let case = Case {
+            output,
+            exceeded: vec!["process_memory".into()],
+            ..Case::default()
+        };
+        let (mut reviewer, seen, _work) = reviewer(case);
+        review::review(&mut reviewer, &RunConfig::default());
+        lines(&seen).pop().unwrap()
+    };
+    let released = ran("{\"type\":\"system\"}\n".into());
+    let named = "stopped by the host for going over its limit on process_memory";
+    assert!(released.starts_with("cli reviews release"), "{released}");
+    assert!(released.contains(named), "{released}");
+    let decided = ran(approval());
+    assert!(decided.starts_with("cli reviews decide"), "{decided}");
 }
 
 #[test]

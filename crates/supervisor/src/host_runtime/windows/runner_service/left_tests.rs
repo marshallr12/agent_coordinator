@@ -23,7 +23,7 @@ fn serve_in_a_thread(state: &Path, pipe: Pipe, host: &'static Host) {
         for (launch, stage) in [("waits", Stage::Prepared), ("runs", Stage::Started)] {
             held_at(&mut runner, launch, stage, &state.join(launch));
         }
-        Hub::new(&ServiceSettings::default(), host, runner, Log(None)).work(pipe)
+        Hub::new(&ServiceSettings::default(), host, runner, Log).work(pipe)
     });
 }
 

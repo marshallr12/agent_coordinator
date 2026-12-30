@@ -69,6 +69,16 @@ pub enum Observation {
     Gone,
 }
 
+/// What a release says of a launch the host stopped for the bounds
+/// `exceeded` ([`HostRuntime::exceeded`]); nothing for one within them.
+pub fn stopped_for(exceeded: &[String]) -> String {
+    if exceeded.is_empty() {
+        return String::new();
+    }
+    let names = exceeded.join(", ");
+    format!(", stopped by the host for going over its limit on {names}")
+}
+
 /// What a backend concludes about a launch recorded by an earlier supervisor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Recovery {

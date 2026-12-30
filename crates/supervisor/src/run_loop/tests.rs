@@ -29,6 +29,8 @@ struct Fake {
     stop_at: Option<i64>,
     /// How often the loop asked to report the cost ledger.
     cost_reports: u32,
+    /// The bounds the host says its launch ran into.
+    exceeded: Vec<String>,
     /// Exit this long after SIGTERM; `None` ignores SIGTERM.
     term_exit_ms: Option<i64>,
     /// Live pids and their start ticks, all on boot `boot-1`.
@@ -124,6 +126,7 @@ impl Fake {
             honors_exclusions: true,
             asked: Vec::new(),
             cost_reports: 0,
+            exceeded: Vec::new(),
         }
     }
 
@@ -345,6 +348,10 @@ impl HostRuntime for Fake {
         Observation::Exited { code: 0 }
     }
 
+    fn exceeded(&mut self, _launch: &Launch) -> Vec<String> {
+        self.exceeded.clone()
+    }
+
     fn request_stop(&mut self, _launch: &Launch) {
         self.steps.push("signal:term".into());
         if let Some(grace) = self.term_exit_ms {
@@ -398,6 +405,17 @@ fn config(dir: &Path) -> Config {
 /// The entries left under the implementer's `name` directory.
 fn left(dir: &Path, name: &str) -> usize {
     fs::read_dir(dir.join("impl").join(name)).map_or(0, Iterator::count)
+}
+
+#[test]
+fn a_launch_stopped_for_a_limit_is_released_with_the_limit_s_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut fake = Fake::new();
+    fake.exceeded = vec!["processes".into(), "job_memory".into()];
+    iterate(&mut fake, &config(dir.path()));
+    let named = "the launch exited with code 0, stopped by the host for going over its limit \
+                 on processes, job_memory. ";
+    assert!(fake.releases[0].contains(named), "{}", fake.releases[0]);
 }
 
 #[test]

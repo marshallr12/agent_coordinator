@@ -35,7 +35,7 @@
 use super::Cli;
 use super::launch_calls::submit::CANDIDATE_REFS;
 use crate::config::Config;
-use crate::host_runtime::{HostRuntime, Observation};
+use crate::host_runtime::{HostRuntime, Observation, stopped_for};
 use crate::run_loop::review::{self, Review, ReviewClaim, ReviewDriver, Strikes};
 use crate::run_loop::select::Choice;
 use crate::run_loop::{Launch, Suggestion};
@@ -409,14 +409,22 @@ impl<H: HostRuntime, C: Cli> ReviewDriver for HostReviewer<H, C> {
     }
 
     /// Names the candidate for the launch, runs it to its end and removes
-    /// it, whatever its end was.
+    /// it, whatever its end was. One stopped for a limit before it gave its
+    /// verdict fails with that limit's name.
     fn run_reviewer(&mut self, review: &Review, claim: &ReviewClaim) -> Result<String> {
         let candidate = candidate_of(&claim.submission)?;
         let launch = self.launch_of(review, claim);
         (self.parts.name)(claim.session, Some(candidate));
         let output = self.run(&launch, review, claim);
+        let limits = stopped_for(&self.host.exceeded(&launch));
         self.discard(&launch);
-        output
+        let output = output?;
+        if !limits.is_empty()
+            && review::final_verdict(claim.choice.vendor.harness, &output).is_err()
+        {
+            bail!("the reviewer launch ended without a verdict{limits}");
+        }
+        Ok(output)
     }
 
     /// Posts the decision; the CLI adds the generation and the submission.
