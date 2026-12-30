@@ -413,8 +413,17 @@ fn stopping(root: &std::path::Path, remote: &std::path::Path, grace: Duration) -
 /// Serves `sent` for launch `l` and asks for a stop once its push began:
 /// the reply, and how long it took from the stop.
 fn stopped_during(publication: &Publication, sent: Vec<u8>) -> (PushReply, Duration) {
-    let halt = Halt::new().unwrap();
     let repository = publication.work_root.join("l");
+    stopped_once(publication, sent, &|| unsettled_push(&repository).is_some())
+}
+
+/// As [`stopped_during`], the stop asked for once `begun` says so.
+fn stopped_once(
+    publication: &Publication,
+    sent: Vec<u8>,
+    begun: &(dyn Fn() -> bool + Sync),
+) -> (PushReply, Duration) {
+    let halt = Halt::new().unwrap();
     let spec = publication.spec(&grant(Role::Implementer, Some("t")), "t");
     let mut duplex = Duplex {
         sent: std::io::Cursor::new(sent),
@@ -423,8 +432,8 @@ fn stopped_during(publication: &Publication, sent: Vec<u8>) -> (PushReply, Durat
     std::thread::scope(|scope| {
         let stop = scope.spawn(|| {
             let began = Instant::now();
-            while unsettled_push(&repository).is_none() {
-                assert!(began.elapsed() < Duration::from_secs(60), "no push began");
+            while !begun() {
+                assert!(began.elapsed() < Duration::from_secs(60), "nothing began");
                 std::thread::sleep(Duration::from_millis(50));
             }
             halt.ask().unwrap();
@@ -462,6 +471,24 @@ fn a_push_that_never_ends_is_ended_after_a_stop_and_its_repository_is_kept() {
     assert!(matches!(reply.unwrap(), PushReply::Accepted(_)));
     Handler::closed(&publication, "l");
     assert!(!publication.work_root.join("l").exists());
+}
+
+#[test]
+fn a_remote_that_hangs_before_the_push_is_given_up_after_a_stop_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, sent) = slow_remote(dir.path(), 0);
+    // Git's first contact with the remote, the secret scan's listing.
+    let mark = dir.path().join("contacted");
+    let hang = format!("touch '{}'; sleep 300; false", mark.display()).replace('\\', "/");
+    let remote = std::path::Path::new("ssh://remote.invalid/r.git");
+    let publication = stopping(dir.path(), remote, Duration::from_secs(2))
+        .with_git_environment(vec![("GIT_SSH_COMMAND".to_owned(), hang)]);
+    let (reply, took) = stopped_once(&publication, sent, &|| mark.exists());
+    let refused = matches!(&reply, PushReply::Refused(r) if r.code == RefusalCode::Internal);
+    assert!(refused, "{reply:?}");
+    assert!(took < Duration::from_secs(20), "{took:?}");
+    Handler::closed(&publication, "l");
+    assert!(!publication.work_root.join("l").exists(), "nothing to keep");
 }
 
 #[test]
