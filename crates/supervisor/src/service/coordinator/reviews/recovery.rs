@@ -145,6 +145,9 @@ impl<H: HostRuntime> LeftBehind<H> {
 }
 
 impl<H: HostRuntime> LeftReviews for LeftBehind<H> {
+    /// The runner serves one client at a time, and this one is not the only
+    /// one it has: the reviewer side or a probe comes next. So the
+    /// connection is closed after each look, whatever the look came to.
     fn recover(&mut self) -> Option<String> {
         let mut settling = Settling {
             host: &mut self.host,
@@ -152,7 +155,9 @@ impl<H: HostRuntime> LeftReviews for LeftBehind<H> {
             tick: &mut self.tick,
             uncosted: &mut self.uncosted,
         };
-        settling.settle_earlier()
+        let reason = settling.settle_earlier();
+        self.host.leave();
+        reason
     }
 }
 

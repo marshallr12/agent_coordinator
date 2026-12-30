@@ -76,6 +76,10 @@ pub trait Link {
     /// takes as many requests as it takes, so after a stop each has a limit
     /// of its own; all others share one. A link without limits ignores it.
     fn looks_after(&mut self, _started: bool) {}
+
+    /// Closes what is kept open between two requests: a runner serves one
+    /// client until it leaves. The next request connects again.
+    fn leave(&mut self) {}
 }
 
 /// The link over the runner service's pipe. It connects when first needed
@@ -177,6 +181,10 @@ impl Link for PipeLink {
 
     fn looks_after(&mut self, started: bool) {
         self.started = started;
+    }
+
+    fn leave(&mut self) {
+        self.client = None;
     }
 }
 
@@ -639,6 +647,12 @@ impl<P: Planner, L: Link> HostRuntime for RemoteHost<P, L> {
             .map(|read| read.bytes().to_vec())
     }
 
+    /// Closes the connection to the runner, which serves nobody else while
+    /// it is open.
+    fn leave(&mut self) {
+        self.link.get_mut().leave();
+    }
+
     /// A harness launch's whole output once the launch is over. What was
     /// read of it before is the answer when the runner has removed it since.
     fn final_output(&self, launch: &Launch) -> Result<Option<Vec<u8>>> {
@@ -842,6 +856,8 @@ mod clone_tests;
 mod crash_tests;
 #[cfg(test)]
 mod final_tests;
+#[cfg(test)]
+mod left_tests;
 #[cfg(test)]
 mod slow_tests;
 #[cfg(test)]
@@ -1470,7 +1486,7 @@ mod tests {
     }
 
     /// Serves one client of `pipe` with a real runner until it leaves.
-    fn serve_one(pipe: &mut Pipe, runner: &mut Runner) {
+    pub(super) fn serve_one(pipe: &mut Pipe, runner: &mut Runner) {
         let patience = std::time::Duration::from_secs(10);
         let Accepted::Client(mut session) = pipe.accept(patience).unwrap() else {
             panic!("the runtime was not admitted");

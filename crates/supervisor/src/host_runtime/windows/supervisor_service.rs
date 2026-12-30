@@ -112,8 +112,12 @@ fn serve(config: &Config, host: &Host) -> Result<bool> {
 /// ([`left_reviews_first`]), before anything here can fail.
 fn supervise(config: &Config, settings: &SupervisorSettings, host: &Host) -> Result<()> {
     let pace = ServicePace(settings.state_dir.clone());
+    let stopping = || host.signal().ending();
     let mut left = left_reviews(config, settings, host);
-    if !left_reviews_first(left.as_mut(), config, settings, || host.signal().ending()) {
+    let go_on = left_reviews_first(left.as_mut(), config, settings, stopping);
+    // The reviewer runner serves one client at a time, and others come next.
+    drop(left);
+    if !go_on {
         return Ok(());
     }
     if settings.probe.enabled || settings.tool_probe.enabled {

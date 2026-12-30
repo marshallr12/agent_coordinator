@@ -147,6 +147,9 @@ pub trait HostRuntime {
     /// Judges a saved record at `now_ms` (milliseconds since the epoch)
     /// without starting anything.
     fn recover(&self, record: &LaunchRecord, now_ms: i64) -> Recovery;
+    /// Gives up what the host keeps open to be asked again, so that another
+    /// client of the same runner is served. The next question opens it anew.
+    fn leave(&mut self) {}
     /// Removes the launch's source tree and run directory, and says
     /// whether there was anything to remove.
     fn cleanup(&mut self, launch: &Launch) -> Result<Removed>;
