@@ -1507,4 +1507,51 @@ mod tests {
         crate::run_loop::iterate(&mut driver, &config);
         assert_eq!(events(dir.path(), "claim").len(), 1);
     }
+
+    #[test]
+    fn a_left_implementer_launch_nobody_can_judge_keeps_no_left_review_from_being_settled() {
+        use crate::host_runtime::Refusing;
+        let (dir, config) = fixture(&[]);
+        save_a_left_launch(&config);
+        let looks = Rc::new(Cell::new(0));
+        let pace = driver(dir.path(), Behaviour::Exits, None).pace;
+        let refusing = Refusing::new(NO_HARNESS);
+        let driver = LoopDriver::new(refusing, NoHarness, pace, Arc::default());
+        let mut driver = driver.with_left(Box::new(Counted(looks.clone())));
+        for _ in 0..3 {
+            let outcome = crate::run_loop::iterate(&mut driver, &config);
+            let refused = matches!(&outcome, crate::run_loop::Outcome::Refused(why)
+                if why.contains("an earlier launch may still run"));
+            assert!(refused, "{outcome:?}");
+        }
+        assert_eq!(looks.get(), 3);
+    }
+
+    /// Counts how often left reviews are looked for; none is there.
+    struct Counted(Rc<Cell<u32>>);
+
+    impl LeftReviews for Counted {
+        fn recover(&mut self) -> Option<String> {
+            self.0.set(self.0.get() + 1);
+            None
+        }
+    }
+
+    /// Writes down an implementer's launch that an earlier supervisor left.
+    fn save_a_left_launch(config: &Config) {
+        let suggestion = crate::run_loop::Suggestion {
+            task: "item-a".into(),
+            revision: 1,
+            title: String::new(),
+        };
+        let launch = Launch::plan(config, "local", suggestion);
+        let lease = Lease {
+            attempt: "a1".into(),
+            generation: 1,
+            renew_after_seconds: 60,
+            progress_age_ms: 0,
+        };
+        let record = LaunchRecord::new(&launch, &lease, &StartIntent::default(), 0);
+        record.save(config).unwrap();
+    }
 }

@@ -444,11 +444,7 @@ pub fn iterate_reporting(driver: &mut impl Driver, config: &Config) -> (Outcome,
     let projects = driver.projects();
     let main = projects.first().cloned().unwrap_or_default();
     driver.select(&main);
-    if let Some(reason) = record::recover(driver, config) {
-        return (Outcome::Refused(reason), skipped);
-    }
-    driver.select(&main);
-    if let Some(reason) = recover_reviews(driver, config) {
+    if let Some(reason) = recover_launches(driver, config, &main) {
         return (Outcome::Refused(reason), skipped);
     }
     if let Some(reason) = refusal(driver, &config.run) {
@@ -556,6 +552,16 @@ pub fn refusal(driver: &impl Driver, settings: &RunConfig) -> Option<String> {
     }
 }
 
+/// Settles what earlier launches left, implementers' and reviewers', for the
+/// project `main`; answers why no launch may start yet, if so. One that has
+/// to be waited for keeps none of the others from being settled.
+fn recover_launches(driver: &mut impl Driver, config: &Config, main: &str) -> Option<String> {
+    let implementers = record::recover(driver, config);
+    driver.select(main);
+    let reviewers = recover_reviews(driver, config);
+    implementers.or(reviewers)
+}
+
 /// Settles the reviewer launches an earlier supervisor left, whether or not
 /// this host still reviews; answers why no launch may start yet, if so.
 fn recover_reviews(driver: &mut impl Driver, config: &Config) -> Option<String> {
@@ -563,6 +569,16 @@ fn recover_reviews(driver: &mut impl Driver, config: &Config) -> Option<String> 
         return reviewer.recover();
     }
     driver.left_reviews()?.recover()
+}
+
+/// Looks once for the reviewer launches that `left` settles, before a loop
+/// is made: what the loop needs first may fail, and then nothing would look
+/// for them. One that may still run is only logged, since the loop starts
+/// nothing beside it.
+pub fn look_for_left_reviews(left: &mut dyn review::LeftReviews) {
+    if let Some(reason) = left.recover() {
+        eprintln!("agentc-supervisor run: before the first poll: {reason}");
+    }
 }
 
 /// Waits until none of the reviewer launches that `left` settles may still

@@ -49,8 +49,8 @@ use super::tool_round;
 use crate::config::Config;
 use crate::host_runtime::{HostRuntime, Refusing};
 use crate::run_loop::Launch;
-use crate::run_loop::await_left_reviews;
 use crate::run_loop::review::{LeftReviews, ReviewDriver};
+use crate::run_loop::{await_left_reviews, look_for_left_reviews};
 use crate::service::authority::{AttemptReader, Authority};
 use crate::service::caps::Caps;
 use crate::service::coordinator::launch_calls::{Answerer, Judge, Live, Role, RoleAccess};
@@ -108,15 +108,15 @@ fn serve(config: &Config, host: &Host) -> Result<bool> {
 }
 
 /// Runs the loop, with what the settings enable, until the service is asked
-/// to end. A probe starts its launches before the loop, so it waits first
-/// for the review launches that were left.
+/// to end. The review launches that were left come first
+/// ([`left_reviews_first`]), before anything here can fail.
 fn supervise(config: &Config, settings: &SupervisorSettings, host: &Host) -> Result<()> {
     let pace = ServicePace(settings.state_dir.clone());
+    let mut left = left_reviews(config, settings, host);
+    if !left_reviews_first(left.as_mut(), config, settings, || host.signal().ending()) {
+        return Ok(());
+    }
     if settings.probe.enabled || settings.tool_probe.enabled {
-        let mut left = left_reviews(config, settings, host);
-        if !await_left_reviews(left.as_mut(), config, || host.signal().ending()) {
-            return Ok(());
-        }
         probe_round(config, settings)?;
         without_harness(config, settings, host, pace)
     } else if settings.stand_in.enabled {
@@ -126,6 +126,24 @@ fn supervise(config: &Config, settings: &SupervisorSettings, host: &Host) -> Res
     } else {
         without_harness(config, settings, host, pace)
     }
+}
+
+/// Settles the review launches that were left before the enabled mode is set
+/// up, which may need a credential and the coordinator. A probe starts its
+/// launches before the loop, so it waits until none may still run; a loop
+/// asks again at each poll, so one look is enough. False when the service is
+/// `stopping`.
+fn left_reviews_first(
+    left: &mut dyn LeftReviews,
+    config: &Config,
+    settings: &SupervisorSettings,
+    stopping: impl Fn() -> bool,
+) -> bool {
+    if settings.probe.enabled || settings.tool_probe.enabled {
+        return await_left_reviews(left, config, stopping);
+    }
+    look_for_left_reviews(left);
+    !stopping()
 }
 
 /// What settles the review launches an earlier supervisor left, for a loop
@@ -593,6 +611,41 @@ mod tests {
     use super::super::Planner;
     use super::*;
     use crate::run_loop::Suggestion;
+
+    /// A left review launch that may still run for so many looks.
+    struct Waits(u32);
+
+    impl LeftReviews for Waits {
+        fn recover(&mut self) -> Option<String> {
+            self.0 = self.0.checked_sub(1)?;
+            Some("review launch r1 may still run".to_owned())
+        }
+    }
+
+    #[test]
+    fn every_mode_looks_for_left_reviews_first_and_a_probe_waits_for_them() {
+        let state = tempfile::tempdir().unwrap();
+        let config = Config {
+            state_dir: state.path().to_owned(),
+            ..Config::default()
+        };
+        let looks = |settings: &SupervisorSettings, stopping: bool| {
+            let mut left = Waits(5);
+            let go_on = left_reviews_first(&mut left, &config, settings, || stopping);
+            (5 - left.0, go_on)
+        };
+        let mut settings = SupervisorSettings::default();
+        assert_eq!(looks(&settings, false), (1, true), "nothing is enabled");
+        settings.coordinator.enabled = true;
+        assert_eq!(looks(&settings, false), (1, true), "a coordinator");
+        assert_eq!(looks(&settings, true), (1, false), "it is stopping");
+        settings.tool_probe.enabled = true;
+        assert_eq!(looks(&settings, false), (5, true), "a tool probe");
+        settings.tool_probe.enabled = false;
+        settings.probe.enabled = true;
+        assert_eq!(looks(&settings, false), (5, true), "a probe");
+        assert_eq!(looks(&settings, true), (1, false), "it is stopping");
+    }
 
     fn launch() -> Launch {
         let suggestion = Suggestion {

@@ -5500,8 +5500,11 @@ task `766582d1`:
   carry on, and each poll tries again to remove what the preparation left.
 - **It is taken up whether or not the host still reviews** (since task `ee5f6da1`). A
   supervisor that starts with its harness off, without a reviewer's credential, with
-  the stand-in or with nothing to do settles such a launch the same way at each poll.
-  A probe starts its launches before the first poll, so it waits first, and the
+  the stand-in or with nothing to do settles such a launch the same way at each poll,
+  also when an implementer's launch was left that nobody can judge. In every mode it
+  is looked for once before that, when the service starts, so a coordinator that
+  cannot be reached or a credential that is missing does not leave it running. A probe
+  starts its launches before the first poll, so it waits first, and the
   heartbeat says for what; a stop of the service ends that wait and the probe does
   not run. None of this needs a credential or asks the coordinator, only the reviewer
   runner. When `reviewer_runner_sid` is empty no runner can be asked: Windows then
