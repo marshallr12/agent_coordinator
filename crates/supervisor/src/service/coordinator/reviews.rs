@@ -240,6 +240,7 @@ impl<H: HostRuntime, C: Cli> HostReviewer<H, C> {
             claim,
         );
         self.host.stage_prompt(launch, &prompt).context("prompt")?;
+        self.note_start(recorded)?;
         let root = (self.host.start(launch)).context("start the reviewer launch")?;
         recorded.root = Some(root);
         self.note(recorded);

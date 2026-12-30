@@ -417,6 +417,7 @@ impl LiveReviewer {
             recorded_ms: now_ms(),
             job: None,
             root: None,
+            unstarted: false,
         }
     }
 

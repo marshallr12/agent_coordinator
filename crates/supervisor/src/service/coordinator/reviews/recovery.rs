@@ -10,6 +10,11 @@
 //! Its verdict is not read. The supervisor that claimed the review is gone,
 //! the review's lease is not renewed, and whoever claims the review next
 //! decides it.
+//!
+//! Until the start is asked for, the record says that it was not
+//! ([`ReviewLaunch::unstarted`]). Such a launch cannot run, also when nobody
+//! can be asked about it, so it is removed when that is possible and holds
+//! nothing else back.
 use super::HostReviewer;
 use crate::host_runtime::{HostRuntime, Recovery, StartIntent};
 use crate::run_loop::lease::Lease;
@@ -18,6 +23,7 @@ use crate::run_loop::review::{Review, ReviewClaim};
 use crate::run_loop::review_cost::{self, ReviewLaunch};
 use crate::run_loop::{Launch, Suggestion};
 use crate::service::coordinator::Cli;
+use anyhow::{Context, Result};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// How many looks an earlier launch is given to end, a tick apart: a minute.
@@ -66,6 +72,7 @@ impl<H: HostRuntime, C: Cli> HostReviewer<H, C> {
             recorded_ms: now_ms(),
             job: None,
             root: None,
+            unstarted: true,
         }
     }
 
@@ -77,10 +84,28 @@ impl<H: HostRuntime, C: Cli> HostReviewer<H, C> {
         }
     }
 
+    /// Writes down that the start of the launch is asked for. Without that no
+    /// start may be: its record would say that nothing of it can run.
+    pub(super) fn note_start(&self, recorded: &mut ReviewLaunch) -> Result<()> {
+        recorded.unstarted = false;
+        let saved = recorded.save(&self.parts.config);
+        saved.context("record the start of the review launch")
+    }
+
     /// Records what the ended `launch` cost, once, and removes it. Its
     /// record stays when either fails, and the next poll tries again.
     pub(super) fn settle(&mut self, launch: &Launch, recorded: &ReviewLaunch) {
-        let config = &self.parts.config;
+        if self.paid(launch, recorded) && self.discard(launch) {
+            ReviewLaunch::remove(&self.parts.config, &launch.session_id);
+        }
+    }
+
+    /// Whether the cost of the ended `launch` is in the ledger, or it has
+    /// none: one that was never started spent nothing.
+    fn paid(&self, launch: &Launch, recorded: &ReviewLaunch) -> bool {
+        if recorded.unstarted {
+            return true;
+        }
         let output = self.host.output(launch).filter(|bytes| !bytes.is_empty());
         if output.is_none() {
             let session = launch.session_id;
@@ -89,10 +114,8 @@ impl<H: HostRuntime, C: Cli> HostReviewer<H, C> {
                  is recorded for it"
             );
         }
-        let costed = review_cost::settle(config, recorded, output.as_deref(), now_ms());
-        if costed && self.discard(launch) {
-            ReviewLaunch::remove(&self.parts.config, &launch.session_id);
-        }
+        let config = &self.parts.config;
+        review_cost::settle(config, recorded, output.as_deref(), now_ms())
     }
 
     /// Ends and removes every launch an earlier supervisor left. Says why no
@@ -103,10 +126,11 @@ impl<H: HostRuntime, C: Cli> HostReviewer<H, C> {
     }
 
     /// Settles one launch that was left; the reason when it may still run.
+    /// One whose start was never asked for is not waited for.
     fn settle_left(&mut self, recorded: &ReviewLaunch) -> Option<String> {
         let (launch, session) = (self.left(recorded), recorded.session);
         eprintln!("agentc-supervisor run: ending review launch {session}, which was left");
-        if !self.ended(&launch, recorded) {
+        if !recorded.unstarted && !self.ended(&launch, recorded) {
             return Some(format!("review launch {session} may still run"));
         }
         self.settle(&launch, recorded);

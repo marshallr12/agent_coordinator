@@ -5468,6 +5468,10 @@ task `766582d1`:
   know from Windows that the launch ended
   ([about three minutes](#a-runner-that-stays-stopped-2026-12-29)); a launch that may
   still run holds them back until its runner is started.
+- **A launch that was never started holds nothing back.** The record says so until
+  the start is asked for, and no start is asked for before the record says that it
+  is. When the runner is stopped at the claim, the review goes back, implementers
+  carry on, and each poll tries again to remove what the preparation left.
 - **Its verdict is not read**, whether or not the review's lease is over. The lease
   runs out, and the next claim of the review decides it.
 - **A reviewer's cost is recorded**, once for each launch, as an implementer's is. So
@@ -5475,9 +5479,10 @@ task `766582d1`:
   A launch whose output is gone, because its runner removed it first, has no cost
   recorded, and the log says so.
 
-This is tested with a launch that still runs, one that ended while no supervisor ran
-and a runner started again right after its stop. It has not run on an installed host
-yet.
+This is tested with a launch that still runs, one that ended while no supervisor
+ran, a runner started again right after its stop and one that is stopped at the
+claim. It has not run on an installed host yet.
+
 ### A runner that stays stopped, 2026-12-29
 
 Windows starts a service that crashed again after a minute, but only twice in 24

@@ -104,6 +104,10 @@ struct Scripted {
     seen: Seen,
     looks: u32,
     output: String,
+    /// Whether a launch is prepared when that is asked for.
+    prepares: bool,
+    /// Whether the records cannot be written any more once it is prompted.
+    loses_records: bool,
     /// Whether a launch is removed when that is asked for.
     removes: bool,
     /// How many times the host says an earlier launch may still run.
@@ -125,7 +129,9 @@ impl HostRuntime for Scripted {
     /// The launch is written down before it is prepared.
     fn prepare(&mut self, launch: &Launch) -> Result<StartIntent> {
         self.note("prepare", launch);
-        assert_eq!(ReviewLaunch::load_all(&self.config).len(), 1);
+        let written = ReviewLaunch::load_all(&self.config);
+        assert!(written.len() == 1 && written[0].unstarted);
+        ensure!(self.prepares, "the runner is stopped");
         Ok(StartIntent {
             job: Some("runner:10:500".into()),
             ..StartIntent::default()
@@ -134,6 +140,7 @@ impl HostRuntime for Scripted {
 
     fn start(&mut self, launch: &Launch) -> Result<LaunchIdentity> {
         self.note("start", launch);
+        assert!(!ReviewLaunch::load_all(&self.config)[0].unstarted);
         self.started.set(true);
         Ok(LaunchIdentity {
             pid: 1,
@@ -160,7 +167,12 @@ impl HostRuntime for Scripted {
         self.note("terminate", launch);
     }
 
+    /// A launch the record does not identify may run, as on Windows while
+    /// its runner is stopped.
     fn recover(&self, record: &LaunchRecord, _now_ms: i64) -> Recovery {
+        if record.job.is_none() {
+            return Recovery::MayBeRunning;
+        }
         // What the launch is judged by when its runner stays away.
         assert_eq!(record.job.as_deref(), Some("runner:10:500"));
         assert_eq!((record.pid, record.start_ticks), (Some(20), Some(700)));
@@ -185,6 +197,11 @@ impl HostRuntime for Scripted {
             prompt.contains("\"s1\"")
         );
         self.seen.lock().unwrap().push(line);
+        if self.loses_records {
+            let records = crate::run_loop::review_cost::dir(&self.config);
+            std::fs::remove_dir_all(&records)?;
+            std::fs::write(&records, "not a directory")?;
+        }
         Ok(())
     }
 
@@ -224,6 +241,10 @@ struct Case {
     loses_decision: bool,
     /// What the host's stop is recorded in.
     signal: Arc<Signal>,
+    /// Whether the host prepares the launch when asked.
+    prepares: bool,
+    /// Whether the records cannot be written any more once it is prompted.
+    loses_records: bool,
     /// Whether the host removes the launch when asked.
     removes: bool,
     /// How many times the host says an earlier launch may still run.
@@ -241,6 +262,8 @@ impl Default for Case {
             output,
             go_on: true,
             loses_decision: false,
+            prepares: true,
+            loses_records: false,
             removes: true,
             lingers: 0,
             signal: Arc::default(),
@@ -277,6 +300,8 @@ fn reviewer(case: Case) -> (HostReviewer<Scripted, Recording>, Seen, tempfile::T
         seen: seen.clone(),
         looks: case.looks,
         output: case.output,
+        prepares: case.prepares,
+        loses_records: case.loses_records,
         removes: case.removes,
         lingers: Cell::new(case.lingers),
         started: Cell::default(),
@@ -568,6 +593,7 @@ fn left_with(case: Case) -> (HostReviewer<Scripted, Recording>, Seen, tempfile::
             pid: 20,
             started: Some(700),
         }),
+        unstarted: false,
     };
     launch.save(&reviewer.parts.config).unwrap();
     (reviewer, seen, work)
@@ -634,4 +660,50 @@ fn a_launch_that_cannot_be_removed_is_tried_again_and_paid_for_once() {
     reviewer.host.removes = true;
     reviewer.recover();
     assert_eq!(kept(&reviewer), (0, 1));
+}
+
+#[test]
+fn a_launch_whose_runner_was_stopped_at_the_claim_holds_nothing_back() {
+    let (mut reviewer, seen, _work) = reviewer(Case {
+        prepares: false,
+        removes: false,
+        ..Case::default()
+    });
+    let outcome = review::review(&mut reviewer, &RunConfig::default());
+    let requeued = matches!(outcome, ReviewOutcome::Requeued { .. });
+    assert!(requeued, "{outcome:?}");
+    assert_eq!(kept(&reviewer), (1, 0), "its removal is still to be tried");
+    for _ in 0..3 {
+        assert_eq!(reviewer.recover(), None, "nothing of it can run");
+    }
+    assert!(!lines(&seen).contains(&"host start".to_owned()));
+    reviewer.host.removes = true;
+    assert_eq!(reviewer.recover(), None);
+    assert_eq!(kept(&reviewer), (0, 0), "removed, and nothing was spent");
+}
+
+#[test]
+fn a_launch_whose_start_cannot_be_written_down_is_not_started() {
+    let (mut reviewer, seen, _work) = reviewer(Case {
+        loses_records: true,
+        ..Case::default()
+    });
+    let outcome = review::review(&mut reviewer, &RunConfig::default());
+    let requeued = matches!(outcome, ReviewOutcome::Requeued { .. });
+    assert!(requeued, "{outcome:?}");
+    let lines = lines(&seen);
+    assert!(!lines.contains(&"host start".to_owned()), "{lines:?}");
+    assert!(lines.contains(&"host cleanup".to_owned()), "{lines:?}");
+}
+
+#[test]
+fn a_record_that_does_not_say_whether_it_started_is_of_a_launch_that_may_run() {
+    let (reviewer, _seen, _work) = left_with(Case::default());
+    let mut left = ReviewLaunch::load_all(&reviewer.parts.config).remove(0);
+    let silent = serde_json::to_value(&left).unwrap();
+    assert!(silent.get("unstarted").is_none(), "{silent}");
+    let read: ReviewLaunch = serde_json::from_value(silent).unwrap();
+    assert!(!read.unstarted);
+    left.unstarted = true;
+    assert_eq!(serde_json::to_value(&left).unwrap()["unstarted"], true);
 }

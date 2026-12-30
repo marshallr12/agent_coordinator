@@ -48,6 +48,10 @@ pub struct ReviewLaunch {
     /// Its root process, where the host knows it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root: Option<LaunchIdentity>,
+    /// That its start was not asked for yet, so that nothing of it can run. A
+    /// record that does not say so is of a launch that may have started.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unstarted: bool,
 }
 
 /// The root-owned directory of reviewer launch records, `<state_dir>/reviews`.
@@ -163,6 +167,7 @@ mod tests {
             recorded_ms,
             job: None,
             root: None,
+            unstarted: false,
         }
     }
 
