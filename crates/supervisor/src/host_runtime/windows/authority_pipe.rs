@@ -9,13 +9,16 @@
 //! task its grant carries; the answer is the supervisor's [`Verdict`],
 //! judged afresh from the coordinator ([`Authority::judge`]).
 //!
-//! Every way an answer can fail to arrive is a refusal: a supervisor that
-//! is not running, a pipe another account owns, a malformed answer and one
-//! that does not come within [`CONTROL_PATIENCE`]. Nothing is published on
-//! a guess.
-use super::egress_admission::{CONTROL_PATIENCE, within};
+//! The supervisor reads the attempt from the coordinator before it answers,
+//! for at most [`READ_PATIENCE`]; the broker waits [`PATIENCE`], which is
+//! longer, so a slow coordinator does not look like a silent supervisor.
+//!
+//! Every way an answer can fail to arrive is [`Verdict::Unchecked`]: a
+//! supervisor that is not running, a pipe another account owns, a malformed
+//! answer and one that comes too late. Nothing is published on a guess.
+use super::egress_admission::within;
 use super::pipe::{Accepted, Line, Pipe, Session};
-use crate::service::authority::{Authority, Verdict};
+use crate::service::authority::{Authority, READ_PATIENCE, Verdict};
 use crate::service::pipe_policy::{checked_sid, pipe_path};
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
@@ -29,6 +32,9 @@ pub const DEFAULT_PIPE: &str = "agentc-supervisor-authority";
 /// How long the server waits for the next line of a connected broker
 /// before it looks whether it should stop.
 const LINE_PATIENCE: Duration = Duration::from_millis(500);
+/// The bound every question to the supervisor is held to: its read of the
+/// attempt and time for the exchange itself.
+pub const PATIENCE: Duration = READ_PATIENCE.saturating_add(Duration::from_secs(2));
 
 /// One question on the authority pipe.
 #[derive(Debug, Deserialize)]
@@ -96,7 +102,8 @@ fn answer_all(
 }
 
 /// The answer to one question line: `ok` with `current` and, for a
-/// refusal, its `reason`; or `ok` false for a line that is no question.
+/// refusal, its `reason`; or `ok` false with an `error` for a line that is
+/// no question and for an attempt that could not be checked.
 fn respond(authority: &Authority, line: &[u8]) -> Value {
     let question: Question = match serde_json::from_slice(line) {
         Ok(question) => question,
@@ -108,13 +115,17 @@ fn respond(authority: &Authority, line: &[u8]) -> Value {
     match verdict {
         Verdict::Current => json!({"ok": true, "current": true}),
         Verdict::Refused(reason) => json!({"ok": true, "current": false, "reason": reason}),
+        Verdict::Unchecked(why) => json!({"ok": false, "error": why}),
     }
 }
 
-/// One JSON line per judgement.
+/// One JSON line per judgement; `unchecked` says why there was none.
 fn log(launch: &str, task: &str, verdict: &Verdict) {
     let current = *verdict == Verdict::Current;
-    let line = json!({"authority": launch, "task": task, "current": current});
+    let mut line = json!({"authority": launch, "task": task, "current": current});
+    if let Verdict::Unchecked(why) = verdict {
+        line["unchecked"] = json!(why);
+    }
     eprintln!("{line}");
 }
 
@@ -137,17 +148,21 @@ impl AuthorityRoute {
     }
 
     /// The supervisor's verdict on `launch` working on `task`. A question
-    /// that gets no answer within [`CONTROL_PATIENCE`], or a malformed one,
-    /// is a refusal saying so.
+    /// that gets no answer within [`PATIENCE`], or a malformed one, is
+    /// [`Verdict::Unchecked`] saying so.
     pub fn ask(&self, launch: &str, task: &str) -> Verdict {
         let question = json!({"op": "authority", "launch": launch, "task": task});
         let (pipe, owner) = (self.pipe.clone(), self.supervisor_sid.clone());
-        let answer = within("the supervisor", pipe, owner, move |mut client| {
-            client.ask(&question)
-        });
+        let answer = within(
+            "the supervisor",
+            pipe,
+            owner,
+            PATIENCE,
+            move |mut client| client.ask(&question),
+        );
         match answer.and_then(|answer| verdict_of(&answer)) {
             Ok(verdict) => verdict,
-            Err(error) => Verdict::Refused(format!("the supervisor could not be asked: {error:#}")),
+            Err(error) => Verdict::Unchecked(format!("the supervisor gave no verdict: {error:#}")),
         }
     }
 }
@@ -156,7 +171,7 @@ impl AuthorityRoute {
 fn verdict_of(answer: &Value) -> Result<Verdict> {
     if answer["ok"] != json!(true) {
         let why = answer["error"].as_str().unwrap_or("no reason given");
-        bail!("the supervisor refused the question: {why}");
+        bail!("{why}");
     }
     match answer["current"].as_bool() {
         Some(true) => Ok(Verdict::Current),
@@ -168,9 +183,6 @@ fn verdict_of(answer: &Value) -> Result<Verdict> {
     }
 }
 
-/// The bound every question to the supervisor is held to.
-pub const PATIENCE: Duration = CONTROL_PATIENCE;
-
 #[cfg(test)]
 mod tests {
     use super::super::token;
@@ -180,12 +192,22 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Instant;
 
-    /// A coordinator whose one attempt is in the state the test sets.
+    /// A coordinator whose one attempt is in the state the test sets. It
+    /// answers after a wait when the state is `slow`, and not at all when it
+    /// is `unread`.
     struct Switch(Mutex<&'static str>);
+
+    /// Longer than the broker once waited for its answer.
+    const SLOW: Duration = Duration::from_millis(1_500);
 
     impl AttemptReader for Arc<Switch> {
         fn read(&self, _task: &str, _attempt: &str) -> Result<Option<AttemptView>> {
-            let state = (*self.0.lock().unwrap()).to_owned();
+            let mut state = (*self.0.lock().unwrap()).to_owned();
+            if state == "slow" {
+                std::thread::sleep(SLOW);
+                state = ACTIVE.to_owned();
+            }
+            anyhow::ensure!(state != "unread", "the service did not answer in time");
             Ok(Some(AttemptView {
                 state,
                 generation: 1,
@@ -236,6 +258,28 @@ mod tests {
         matches!(verdict, Verdict::Refused(reason) if reason.contains(why))
     }
 
+    /// Whether `verdict` says that nothing was found out, because of `why`.
+    fn unchecked_for(verdict: &Verdict, why: &str) -> bool {
+        matches!(verdict, Verdict::Unchecked(reason) if reason.contains(why))
+    }
+
+    #[test]
+    fn a_slow_coordinator_is_waited_for_and_one_that_cannot_be_read_is_no_refusal() {
+        let (name, done) = (unique(), Arc::new(AtomicBool::new(false)));
+        let (authority, switch) = authority();
+        let server = serving(&name, authority, done.clone());
+        let route = AuthorityRoute::new(&name, &me()).unwrap();
+        *switch.0.lock().unwrap() = "slow";
+        let started = Instant::now();
+        assert_eq!(route.ask("l", "t"), Verdict::Current);
+        assert!(started.elapsed() >= SLOW);
+        *switch.0.lock().unwrap() = "unread";
+        let unread = route.ask("l", "t");
+        assert!(unchecked_for(&unread, "could not be read"), "{unread:?}");
+        done.store(true, Ordering::SeqCst);
+        server.join().unwrap();
+    }
+
     #[test]
     fn the_broker_hears_the_supervisors_verdict_asked_afresh_each_time() {
         let (name, done) = (unique(), Arc::new(AtomicBool::new(false)));
@@ -258,13 +302,13 @@ mod tests {
     fn a_supervisor_that_is_missing_or_another_accounts_refuses_the_push() {
         let missing = AuthorityRoute::new(&unique(), &me()).unwrap();
         let gone = missing.ask("l", "t");
-        assert!(refused_for(&gone, "could not be asked"), "{gone:?}");
+        assert!(unchecked_for(&gone, "gave no verdict"), "{gone:?}");
         let (name, done) = (unique(), Arc::new(AtomicBool::new(false)));
         let server = serving(&name, authority().0, done.clone());
         let foreign = AuthorityRoute::new(&name, "S-1-5-80-1-2-3-4-5").unwrap();
         let squatted = foreign.ask("l", "t");
         assert!(
-            refused_for(&squatted, "not by the serving account"),
+            unchecked_for(&squatted, "not by the serving account"),
             "{squatted:?}"
         );
         done.store(true, Ordering::SeqCst);
@@ -277,14 +321,14 @@ mod tests {
         let mut pipe = Pipe::control(&name, &me(), &[&me()], None).unwrap();
         std::thread::spawn(move || {
             if let Ok(Accepted::Client(mut session)) = pipe.accept(Duration::from_secs(10)) {
-                let _ = session.read_line(Duration::from_secs(10));
-                std::thread::sleep(Duration::from_secs(30));
+                let _ = session.read_line(PATIENCE);
+                std::thread::sleep(3 * PATIENCE);
             }
         });
         let route = AuthorityRoute::new(&name, &me()).unwrap();
         let started = Instant::now();
         let silent = route.ask("l", "t");
-        assert!(refused_for(&silent, "did not answer"), "{silent:?}");
+        assert!(unchecked_for(&silent, "did not answer"), "{silent:?}");
         assert!(started.elapsed() < PATIENCE + Duration::from_secs(1));
     }
 

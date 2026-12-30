@@ -22,13 +22,11 @@
 //! - the submission's artifacts are not staged for the launch;
 //! - the repository's instruction files are not added to the prompt (the
 //!   launch reads them in the tree, at the candidate, as data);
-//! - what a review used is not recorded, so the reviewer's daily cap
-//!   never refuses one;
-//! - a reviewer launch left by a supervisor that stopped is not settled
-//!   here: its runner ends it when it restarts, and its review's lease
-//!   runs out;
 //! - the launch makes no coordinator call, so the judge is told nothing
 //!   of it.
+//!
+//! A launch left by a supervisor that stopped is ended and removed before
+//! any other launch starts ([`recovery`]); its review's lease runs out.
 //!
 //! The host keeps the first 64 MiB of a launch's output. A review that
 //! wrote more has lost its verdict, which is at the end, and is released.
@@ -37,6 +35,7 @@ use super::launch_calls::submit::CANDIDATE_REFS;
 use crate::config::Config;
 use crate::host_runtime::{HostRuntime, Observation, stopped_for};
 use crate::run_loop::review::{self, Review, ReviewClaim, ReviewDriver, Strikes};
+use crate::run_loop::review_cost::ReviewLaunch;
 use crate::run_loop::select::Choice;
 use crate::run_loop::{Launch, Suggestion};
 use crate::service::interrupt::{Interrupt, Limit};
@@ -48,6 +47,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
+
+mod recovery;
 
 /// The harness name a review's session connects with.
 pub const HARNESS: &str = "agentc-supervisor-windows-reviewer";
@@ -216,12 +217,18 @@ impl<H: HostRuntime, C: Cli> HostReviewer<H, C> {
     }
 
     /// Prepares, prompts, starts and waits for `launch`, and returns what
-    /// its harness wrote.
-    fn run(&mut self, launch: &Launch, review: &Review, claim: &ReviewClaim) -> Result<String> {
+    /// its harness wrote. What identifies the launch is added to `recorded`.
+    fn run(
+        &mut self,
+        launch: &Launch,
+        review: &Review,
+        claim: &ReviewClaim,
+        recorded: &mut ReviewLaunch,
+    ) -> Result<String> {
         let began = Instant::now();
-        self.host
-            .prepare(launch)
-            .context("prepare the reviewer launch")?;
+        let intent = (self.host.prepare(launch)).context("prepare the reviewer launch")?;
+        recorded.job = intent.job;
+        self.note(recorded);
         ensure!(
             began.elapsed() <= self.limit,
             "its preparation left the reviewer launch no time"
@@ -233,9 +240,9 @@ impl<H: HostRuntime, C: Cli> HostReviewer<H, C> {
             claim,
         );
         self.host.stage_prompt(launch, &prompt).context("prompt")?;
-        self.host
-            .start(launch)
-            .context("start the reviewer launch")?;
+        let root = (self.host.start(launch)).context("start the reviewer launch")?;
+        recorded.root = Some(root);
+        self.note(recorded);
         self.wait(launch, began)?;
         let output = self
             .host
@@ -265,12 +272,15 @@ impl<H: HostRuntime, C: Cli> HostReviewer<H, C> {
         self.unsupported.insert(submission.to_owned());
     }
 
-    /// Removes the launch and forgets what was held for it.
-    fn discard(&mut self, launch: &Launch) {
-        if let Err(error) = self.host.cleanup(launch) {
+    /// Removes the launch, forgets what was held for it and says whether it
+    /// is gone.
+    fn discard(&mut self, launch: &Launch) -> bool {
+        let removed = self.host.cleanup(launch);
+        if let Err(error) = &removed {
             eprintln!("agentc-supervisor run: review cleanup: {error:#}");
         }
         (self.parts.name)(launch.session_id, None);
+        removed.is_ok()
     }
 }
 
@@ -408,16 +418,18 @@ impl<H: HostRuntime, C: Cli> ReviewDriver for HostReviewer<H, C> {
         })
     }
 
-    /// Names the candidate for the launch, runs it to its end and removes
-    /// it, whatever its end was. One stopped for a limit before it gave its
-    /// verdict fails with that limit's name.
+    /// Writes the launch down, names its candidate, runs it to its end and
+    /// settles it, whatever its end was. One stopped for a limit before it
+    /// gave its verdict fails with that limit's name.
     fn run_reviewer(&mut self, review: &Review, claim: &ReviewClaim) -> Result<String> {
         let candidate = candidate_of(&claim.submission)?;
         let launch = self.launch_of(review, claim);
+        let mut recorded = self.recorded(review, claim);
+        (recorded.save(&self.parts.config)).context("record the review launch")?;
         (self.parts.name)(claim.session, Some(candidate));
-        let output = self.run(&launch, review, claim);
+        let output = self.run(&launch, review, claim, &mut recorded);
         let limits = stopped_for(&self.host.exceeded(&launch));
-        self.discard(&launch);
+        self.settle(&launch, &recorded);
         let output = output?;
         if !limits.is_empty()
             && review::final_verdict(claim.choice.vendor.harness, &output).is_err()
@@ -425,6 +437,11 @@ impl<H: HostRuntime, C: Cli> ReviewDriver for HostReviewer<H, C> {
             bail!("the reviewer launch ended without a verdict{limits}");
         }
         Ok(output)
+    }
+
+    /// Ends and removes what an earlier supervisor's reviews left.
+    fn recover(&mut self) -> Option<String> {
+        self.settle_earlier()
     }
 
     /// Posts the decision; the CLI adds the generation and the submission.

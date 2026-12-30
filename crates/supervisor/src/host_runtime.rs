@@ -46,7 +46,7 @@ pub struct StartIntent {
 }
 
 /// The operating system's identity for a started launch.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct LaunchIdentity {
     /// The launch's root process.
     pub pid: u32,

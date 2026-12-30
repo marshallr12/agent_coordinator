@@ -674,11 +674,12 @@ fn lost() -> String {
             (&opened, &repository),
             "good",
         );
-        assert_eq!(
-            outcome(&lines, "good"),
-            "refused not_authorized",
-            "{step}: {lines:?}"
-        );
+        let refused = match step {
+            "ended" => "refused not_authorized",
+            // Nobody could say whether the launch may publish.
+            _ => "refused internal",
+        };
+        assert_eq!(outcome(&lines, "good"), refused, "{step}: {lines:?}");
         said.push(format!("{step}: {}", lines.join(", ")));
     }
     let refs = repository.refs();

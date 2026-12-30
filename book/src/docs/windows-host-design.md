@@ -3429,10 +3429,10 @@ project's repository. Not shown on installed services.
 - The provider token's digest is not among a launch's known digests, so the
   publication broker's secret scan would not refuse a candidate that
   commits it. No installer argument clears an enrolled token.
-- A review has no artifact staging, no instruction files in its prompt and
-  no cost recording, so the reviewer's daily cap never trips; a reviewer
-  launch left by a stopped supervisor is not recovered; a launch's output
-  is followed to its first 64 MiB.
+- A review has no artifact staging and no instruction files in its prompt; a
+  launch's output is followed to its first 64 MiB. (Its cost was not recorded and
+  a launch left by a stopped supervisor was not recovered until
+  [2026-12-29](#a-reviewers-launch-that-was-left-2026-12-29).)
 - A submission sends the current task and policy revisions, as a Linux
   launch does, where the server pins those of the claim.
 
@@ -4289,7 +4289,7 @@ each canary task that was handed in. The canary repository's `main` never moved.
 | The same from an open push on | The push failed and none was accepted. The same: recovered at a restart by hand (`network-lapse`) | Has none |
 | No network for the supervisor, longer than the lease; the harness frozen meanwhile, then let go | It asked for a push twice after its lease, and both were refused as not authorized: the supervisor could not vouch for the attempt. 33 s after the network was back the host recovered the attempt, and claimed the task again, without a person (`push-lapse`) | Not run |
 | The same while the hand-in is held for 704 s | The hand-in after the lease made no submission. Recovered and claimed again without a person. The next launch's hand-in was refused three times for a reason of its own, a finding below, and the one after handed in (`push-lapse`) | Not run |
-| Cap 0; the daily spend reached | No launch, and the host says why (`cap-zero`, `spend`) | The cap of 0 is the host's. A reviewer's costs are not recorded on Windows, so its daily cap cannot trip ([step 8d](#step-8d-the-provider-harness-driver-2026-12-12)) |
+| Cap 0; the daily spend reached | No launch, and the host says why (`cap-zero`, `spend`) | The cap of 0 is the host's. A reviewer's costs were not recorded on Windows then, so its daily cap could not trip ([step 8d](#step-8d-the-provider-harness-driver-2026-12-12)) |
 | The process cap, by a launch at work | The launch was ended at the script that went over 16; with 64 allowed the same script ran (`limits`, `budget`). The reason is found in the ledger, and since `d50b8d1f` in the runner's `service.log` and in the release ([step 8f](#step-8f-resource-caps-and-quiet-hours-proposed-2026-12-10)) | |
 | Quiet hours; the budget | Asked to stop 0.3 s and 1 s after the bound; both handed in within the drain. Nothing was claimed until the quiet hours were over (`quiet`, `budget`) | |
 
@@ -4319,11 +4319,11 @@ Windows' own restart is shown for at most the first two crashes of a service.
 | Finding | Task |
 | --- | --- |
 | The runner's own messages reach no file, and the release of a launch that a limit ended says only that it exited with code 1. The supervisor's ledger names the limit | `d50b8d1f`, changed since; not yet run on an installed host |
-| While a runner stays stopped, the supervisor renews the lease of the launch that died with it, 15 minutes here, until someone starts the runner or the budget is spent | `f1347402` |
-| A reviewer's launch that outlives a supervisor crash runs on unwatched and without a budget; its verdict is lost and its directories stay until the runner starts again, more than a second after its stop. [Step 8d](#step-8d-the-provider-harness-driver-2026-12-12) lists this as open; it was seen here for the first time | `766582d1` |
-| A release that never reached the service uses up one of the five tries. When a launch ends during a longer loss, the host gives up within two minutes and does nothing more until someone restarts it, also when the network is back | `fd3697fa` |
-| A push that hangs keeps the publication broker from stopping. An update and its undo then give up after 150 s each, with the other services stopped, until they are run again after the push has ended. The hang was the kit's doing | `63fe317c` |
-| The publication broker waits one second for the supervisor to confirm an attempt, and the supervisor asks the coordinator first. Three hand-ins of one launch were refused so while the attempt was current, and its finished work was lost to the next launch | `5d26be38` |
+| While a runner stays stopped, the supervisor renews the lease of the launch that died with it, 15 minutes here, until someone starts the runner or the budget is spent | `f1347402`, [changed since](#a-runner-that-stays-stopped-2026-12-29); not yet run on an installed host |
+| A reviewer's launch that outlives a supervisor crash runs on unwatched and without a budget; its verdict is lost and its directories stay until the runner starts again, more than a second after its stop. [Step 8d](#step-8d-the-provider-harness-driver-2026-12-12) lists this as open; it was seen here for the first time | `766582d1`, [changed since](#a-reviewers-launch-that-was-left-2026-12-29); not yet run on an installed host |
+| A release that never reached the service uses up one of the five tries. When a launch ends during a longer loss, the host gives up within two minutes and does nothing more until someone restarts it, also when the network is back | `fd3697fa`, changed since; not yet run on an installed host |
+| A push that hangs keeps the publication broker from stopping. An update and its undo then give up after 150 s each, with the other services stopped, until they are run again after the push has ended. The hang was the kit's doing | `63fe317c`, [changed since](#a-push-that-hangs-at-a-stop-2026-12-29); not yet run on an installed host |
+| The publication broker waits one second for the supervisor to confirm an attempt, and the supervisor asks the coordinator first. Three hand-ins of one launch were refused so while the attempt was current, and its finished work was lost to the next launch | `5d26be38`, changed since; not yet run on an installed host |
 | Before one reviewer's clone of a tool round the supervisor waited 8.6 minutes (`attack-2`), elsewhere the check of the tools took up to 63 seconds. New Defender signatures had been installed at that time, and the wait ended about when another script of the kit asked the supervisor to stop. The cause was not found | None |
 
 **Faults of the kit.** Some logs say something that is not so, or end with a
@@ -4544,6 +4544,24 @@ read from the stand-in's ledger; a Windows provider harness would read it
 from the coordinator through the same `AttemptReader`. The Linux helper
 fixes its launch at spawn and keeps `serve_one`, whose gate always passes.
 
+Two of these points changed with task `5d26be38`, after a slow coordinator had
+cost a launch its finished work ([step 8j](#step-8j-the-blockers-of-step-8h-run-2026-12-29)):
+
+- *The time.* The supervisor gives its read of the attempt 10 seconds
+  (`READ_PATIENCE`), and 5 at most once it was asked to stop. The broker waits
+  12 for the answer (`authority_pipe::PATIENCE`), so it hears of a read that
+  failed. A push asks up to three times: before a token is made for it, before
+  its bundle is read and before the remote is written.
+- *What the launch is told.* `not_authorized` now means that the supervisor
+  knows the launch may not publish. When nobody could say (a read that failed or
+  took too long, a supervisor that is not serving, no answer) the refusal is
+  `internal` with a text that says so, which the CLI reports as worth another
+  try. The broker logs the reason as `authority_unchecked`. Nothing is published
+  in either case.
+
+This is tested on the pipe with a stand-in coordinator; it has not run on an
+installed host yet.
+
 The runner admits implementer launches to a configured publication broker
 before they start, as with egress, sending the task the supervisor's
 `prepare` now carries, and passes the launch its pipe in
@@ -4600,7 +4618,9 @@ restarts; a close that arrives while a push is importing, scanning or
 writing the remote waits for that Git work; and no harness has published
 through it. Step 6d, task `daa42f71`, took the service accounts, the push
 key and its token minting, the protected work directory and the broker's
-half of the credential digests; the rest of that list still stands.
+half of the credential digests; the rest of that list still stands. Task
+`63fe317c` later limited the wait of a close
+([below](#a-push-that-hangs-at-a-stop-2026-12-29)).
 
 #### Step 6d: the brokers as services (2026-11-20)
 
@@ -4622,6 +4642,38 @@ launch's sessions and removes its pipe before the service reports stopped.
 except the accounts and the publication remote, so neither broker starts
 from an empty configuration; `deploy/agentc/supervisor-windows.example.toml`
 shows them.
+
+##### A push that hangs at a stop, 2026-12-29
+
+Until task `63fe317c` the broker waited for a push's Git however long it took,
+so one that hung kept the service from stopping, and an update gave up after
+150 seconds. Now, once a launch closes or the service is asked to stop:
+
+| What is under way | What happens |
+| --- | --- |
+| A push that has not begun to write | The launch is told `internal`: the broker is closing the launch, and nothing was published |
+| Git at the remote | All its commands of that push together have 20 seconds more (`REMOTE_GRACE`); then Git and everything it started is ended |
+| A push that ends in that time | The remote is looked at as always, and the launch has 5 seconds to read the answer |
+| A push that was ended | The launch is told `push_failed`, never that it was accepted |
+| Git's work on the bundle in the broker's own repository | It is not cut short, but a stop does not wait for it beyond the limit below |
+
+A service that stops waits at most 90 seconds for all its sessions together
+(`STOP_LIMIT`), whatever keeps them, and then ends. That is less than the 120
+seconds Windows allows at preshutdown and the 150 an update waits. A session of a
+hanging push normally needs about 25; revoking its token can add 30. If the
+process ends before a token was revoked, the token lapses by itself within an
+hour, as after a crash.
+
+A push that was ended may still have reached the remote. Its intent says so, and
+the broker now keeps a repository that holds one: when the launch closes, when the
+service stops and when it starts, for a day after its last use. The log names the
+commit and the ref (`kept: it is not known whether …`). The launch's next push
+looks at the remote first and settles it; after a day the next start or stop
+removes the repository. A push of work in progress has no intent: its ref names
+the commit, so a second push of the same commit finds it there.
+
+The tests use a real Git push to a local repository whose hook does not return,
+or returns in time. This has not run on an installed host yet.
 
 **State directories.** A missing state directory is made with a protected
 access list for the broker's account, the system and administrators. Every
@@ -5404,6 +5456,62 @@ on an interactive desktop too.
 the ownership check against a pipe a second account really made; a launch
 carried through the remote runtime under a role account.
 
+### A reviewer's launch that was left, 2026-12-29
+
+A supervisor that stopped during a review used to forget the review's launch. Since
+task `766582d1`:
+
+- **The launch is written down** in `reviews` in the supervisor's state directory
+  before it is prepared. The record goes when the launch is removed and its cost is
+  in the cost ledger.
+- **A launch that was left is ended first.** Each poll begins with the records that
+  are there, before anything is claimed. The runner is asked to end such a launch,
+  and then to remove its directories, profile and entry.
+- **Nothing else starts while it may still run.** The supervisor waits a minute for
+  its end. That covers a runner started again so soon that its predecessor's process
+  is still there. After that the poll is refused, the heartbeat says which launch may
+  still run, and the next poll asks again. So a reviewer runner that is stopped
+  while such a launch is there holds implementers back too, for as long as it takes to
+  know from Windows that the launch ended
+  ([about three minutes](#a-runner-that-stays-stopped-2026-12-29)); a launch that may
+  still run holds them back until its runner is started.
+- **Its verdict is not read**, whether or not the review's lease is over. The lease
+  runs out, and the next claim of the review decides it.
+- **A reviewer's cost is recorded**, once for each launch, as an implementer's is. So
+  `reviewer_daily_usd` (50 dollars unless set) now holds reviews back on Windows too.
+  A launch whose output is gone, because its runner removed it first, has no cost
+  recorded, and the log says so.
+
+This is tested with a launch that still runs, one that ended while no supervisor ran
+and a runner started again right after its stop. It has not run on an installed host
+yet.
+### A runner that stays stopped, 2026-12-29
+
+Windows starts a service that crashed again after a minute, but only twice in 24
+hours. A runner that stays stopped cannot say what became of its launch, so the
+supervisor went on renewing that launch's attempt. Since task `f1347402`:
+
+- **Windows is asked instead.** A launch's job dies with the runner process that
+  made it. While the runner does not answer, each look also asks Windows whether
+  that process and the launch's root process, both known by pid and creation time,
+  are still there. If both were gone at one look, that holds, even when a pid
+  belongs to another process later.
+- **After three minutes that word is taken** (`RESTART_PATIENCE`): the launch
+  counts as gone, and its attempt is released once, with the handoff described
+  [below](#settling-a-launch-the-runner-no-longer-holds). A runner that is back
+  earlier settles its launch itself, as before. The launch's directories, profile
+  and entry stay until the runner starts again and removes them.
+- **A launch that may still run is not released.** That is so when one of the
+  processes is there, or Windows does not say. Then only the rules for every launch
+  end the renewals: no harness event for 15 minutes, no checkpoint for 60, or the
+  budget. The attempt is left for recovery, which judges it by the same rule.
+- **The log names the service.** While the runner's service is stopped, every line
+  in `service.log` about the pipe that is not there also says "the service … is
+  stopped", and that an administrator has to start it if it stays so.
+
+This is tested with a runner that is back in time, one that stays away and one
+whose launch may still run. It has not run on an installed host yet.
+
 ### Settling a launch the runner no longer holds
 
 Task `76685e6b` changed this after the runner-crash round of the third 4c
@@ -5680,7 +5788,8 @@ seconds for the CLI and 5 for its processes in place of the first two rows, 50
 in all. The code gives up each part at its limit, and does not wait
 for a process that is still not gone then. A review is released without a
 checkpoint, and its session stays open at the service. One whose claim named no
-attempt has 5 seconds more to read it. The 5 seconds that are left are for what
+attempt has 5 seconds more to read it. A question of the publication broker that
+is being answered when the loop ends has 5 seconds more as well. The 5 seconds that are left are for what
 has no limit of its own: starting the processes, removing a review's clean clone
 from the local disk, and a look-up of the service's name that Windows has not answered. Without a
 claim there are at most 20 seconds for Git in the mirror and the 15 for the
@@ -5704,8 +5813,10 @@ carries the key it was first sent with, and then makes its own. If the old
 release had arrived after all, or the lease has run out, the service answers
 the new one with a conflict, which counts as released. While the service cannot
 be reached the record stays. It counts as the host's one launch, so no new
-work is taken, and the release is tried again at each poll, five times in all
-until the next start. The ledger notes each such step as `settle_pending`.
+work is taken, and the release is tried again at each poll until the service
+answers (task `fd3697fa`; before it, a try without an answer was one of five).
+Only a release that fails in another way is given up after five tries, until the
+next start. The ledger notes each such step as `settle_pending`.
 The same is done for an answer that was lost without a stop. A review's release
 sends an unanswered decision again first; if that then stands, the release is
 refused, and nothing is left to release. When the supervisor ended between
@@ -5865,15 +5976,21 @@ the launch's session and goes on with the step that is missing. If that attempt
 lapsed as well, it is recovered in the same way. A later try releases with the
 text of a recovered launch; the first summary is in the ledger.
 
-As with any release that failed, there are five tries, one at each poll, and
-five more after a restart. Until one gets its final answer the launch counts
-against the concurrency limit, which is one: the host claims nothing meanwhile,
-and after five failed tries nothing until it is restarted. A try that got no answer
-counts too, so a launch that ends early in a longer network loss leaves the host
-idle until someone restarts it, also when the network is back (seen in
-[step 8j](#step-8j-the-blockers-of-step-8h-run-2026-12-29), task `fd3697fa`). A CLI of another
-build than the service wants is such a failure, since it sends nothing: the host
-goes on after its restart with the right CLI.
+It is tried again at each poll. Until it gets its final answer the launch counts
+against the concurrency limit, which is one: the host claims nothing meanwhile.
+A try that got no answer (no network, a timeout, a service that is unavailable,
+or an earlier request of the session that is still unanswered for one of these
+reasons) is repeated for as long as that lasts, so the host goes on by itself
+when the network is back, however long it was away. Until task `fd3697fa` such a
+try was counted as well, and a launch that ended early in a longer loss left the
+host idle until someone restarted it (seen in
+[step 8j](#step-8j-the-blockers-of-step-8h-run-2026-12-29)). The change is
+tested with a stand-in for the CLI; it has not run on an installed host yet.
+
+Any other failure counts: after five of them the host claims nothing until it is
+restarted, and has five more tries then. A CLI of another build than the service
+wants is such a failure, since it sends nothing: the host goes on after its
+restart with the right CLI.
 
 The ledger's `lapse_recovery` line says what came of each try. A refusal by the
 service is final: the launch then counts as settled. A project whose

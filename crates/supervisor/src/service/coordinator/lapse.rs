@@ -20,9 +20,10 @@ use super::{Api, Cli, CliOutput, CoordinatorWork, LATE_CLAIM, LOCAL_EXIT, LOST_E
 use super::{attempt_args, bounded, reply};
 use crate::run_loop::Launch;
 use crate::run_loop::lease::Lease;
+use crate::run_loop::unanswered::{self, Unanswered};
 use crate::service::interrupt::Limit;
 use crate::shadow::ReadRefused;
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
 /// The service's code for a call on an attempt whose lease ran out. It
@@ -91,7 +92,7 @@ impl<A: Api, C: Cli> CoordinatorWork<A, C> {
     ) -> Result<Answer<String>> {
         let detail = match self.api.task(&self.project, &launch.suggestion.task) {
             Err(error) if error.is::<ReadRefused>() => return Ok(Err(format!("{error:#}"))),
-            read => read?,
+            read => read.map_err(|error| Unanswered(format!("{error:#}")))?,
         };
         let taken = match standing(&detail, lease) {
             Standing::Settled(why) => Err(why.to_owned()),
@@ -159,11 +160,10 @@ impl<A: Api, C: Cli> CoordinatorWork<A, C> {
         input: &[u8],
     ) -> Result<Answer<Value>> {
         let output = self.change(limit, launch, lease, args, input)?;
-        let answer = reply(&args[0], &output);
-        if unanswered(&output) {
-            bail!("{:#}", answer.err().context("the CLI had no exit code")?);
+        if not_final(&output) {
+            return Err(unanswered::failed(&args[0], &output.failure()));
         }
-        Ok(answer.map_err(|refusal| format!("{refusal:#}")))
+        Ok(reply(&args[0], &output).map_err(|refusal| format!("{refusal:#}")))
     }
 }
 
@@ -186,8 +186,9 @@ fn handoff(recovery: &Lease, summary: &str) -> (Vec<String>, Value) {
 /// Whether `output` says nothing final about what was asked: the answer was
 /// lost, the service was unavailable, or the CLI did not send it
 /// ([`NOT_SENT`], [`OTHER_CLI`]). Any other answer is a refusal by the
-/// service.
-fn unanswered(output: &CliOutput) -> bool {
+/// service. What the CLI did not send stays one of the counted tries, since
+/// waiting for the network does not change it.
+fn not_final(output: &CliOutput) -> bool {
     match output.code {
         None | Some(LOST_EXIT) => true,
         Some(LOCAL_EXIT) => output.failure().code == NOT_SENT,

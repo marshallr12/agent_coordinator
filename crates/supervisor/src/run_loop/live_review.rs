@@ -415,6 +415,8 @@ impl LiveReviewer {
             choice: claim.choice.recorded(),
             boot_id: super::record::boot_id(),
             recorded_ms: now_ms(),
+            job: None,
+            root: None,
         }
     }
 
@@ -597,7 +599,7 @@ impl ReviewDriver for LiveReviewer {
         output
     }
 
-    fn recover(&mut self) {
+    fn recover(&mut self) -> Option<String> {
         let boot = super::record::boot_id();
         let events = |launch: &ReviewLaunch| {
             let paths = Paths::new(&self.config, launch.session);
@@ -608,6 +610,7 @@ impl ReviewDriver for LiveReviewer {
             self.discard(&paths, launch.session);
         };
         review_cost::recover(&self.config, &boot, now_ms(), events, discard);
+        None
     }
 
     /// Posts the decision; the CLI adds the generation and submission.

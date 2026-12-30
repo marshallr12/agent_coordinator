@@ -43,13 +43,15 @@
 //! its gate is asked before any bundle byte is read and again just before
 //! the remote is written, and a refusal (normally
 //! [`RefusalCode::NotAuthorized`]) is the reply. The Linux helper fixes its
-//! launch at spawn and uses [`serve_one`], whose gate always passes.
+//! launch at spawn and uses [`serve_one`], whose gate always passes. A host
+//! that must be able to stop while Git hangs uses [`serve_one_running`].
 
 use std::ffi::OsString;
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -57,8 +59,8 @@ use serde_json::json;
 use uuid::Uuid;
 
 use crate::git_workflow::{
-    canonical_git_root, git_ok, git_raw, git_raw_from_file, git_remote_argument, git_text,
-    observe_remote_reference_with, outgoing_secret_findings, protected_create_new,
+    canonical_git_root, git_command, git_ok, git_raw, git_raw_from_file, git_remote_argument,
+    git_text, observation, observed_reference, outgoing_secret_findings, protected_create_new,
     resolve_exact_commit, validate_candidate_reference, validate_full_oid,
     validate_remote_argument,
 };
@@ -71,6 +73,10 @@ pub const PROTOCOL_VERSION: u32 = 1;
 pub const DEFAULT_MAX_BUNDLE_BYTES: u64 = 512 * 1024 * 1024;
 /// The namespace every helper-written ref lives under.
 pub const CANDIDATE_REF_PREFIX: &str = "refs/agent-coordinator/candidates/";
+
+/// Where a helper repository keeps the commit of a push it began, below the
+/// task and launch, until the push's outcome is known.
+const INTENTS: &str = "refs/agent-coordinator/intents/";
 
 /// The longest request line: a version and two object IDs need far less, and
 /// the bound keeps a peer from making the helper buffer without end.
@@ -112,7 +118,8 @@ pub enum RefusalCode {
     /// pushed commit.
     PushFailed,
     /// The helper could not prepare its private repository, store the bundle,
-    /// run the secret scan, or record its lease or intent.
+    /// run the secret scan, or record its lease or intent; or a gated helper
+    /// could not find out whether the launch may publish.
     Internal,
     /// The helper's authority check refused the push: the calling launch
     /// may not publish, or the coordinator no longer authorizes its
@@ -619,7 +626,25 @@ pub fn serve_one_gated<S: Read + Write>(
     spec: &HelperSpec,
     gate: Gate<'_>,
 ) -> Result<PushReply> {
-    let reply = fit_reply(match receive_and_publish(stream, spec, gate) {
+    serve_one_running(stream, spec, gate, &|command| Ok(command.output()?))
+}
+
+/// Runs a prepared Git command that contacts the remote and returns its
+/// output. A runner that ends the command early, or starts none, returns an
+/// error: the helper then takes the remote's state as not known.
+pub type RemoteGit<'a> = &'a dyn Fn(&mut Command) -> Result<Output>;
+
+/// As [`serve_one_gated`], running every Git command that contacts the
+/// remote through `remote_git`, so that a host that has to stop can end one
+/// that hangs. A push that is ended keeps its intent ([`unsettled_push`]),
+/// since it may have landed.
+pub fn serve_one_running<S: Read + Write>(
+    stream: &mut S,
+    spec: &HelperSpec,
+    gate: Gate<'_>,
+    remote_git: RemoteGit<'_>,
+) -> Result<PushReply> {
+    let reply = fit_reply(match receive_and_publish(stream, spec, gate, remote_git) {
         Ok(receipt) => PushReply::Accepted(receipt),
         Err(refusal) => PushReply::Refused(refusal),
     });
@@ -628,6 +653,22 @@ pub fn serve_one_gated<S: Read + Write>(
         .and_then(|()| stream.flush())
         .context("send candidate push reply")?;
     Ok(reply)
+}
+
+/// The candidate ref and commit of a push that the helper repository
+/// `work_dir` holds an intent for: it was begun, and what became of it at the
+/// remote is not known. `None` when there is none, or no such repository.
+pub fn unsettled_push(work_dir: &Path) -> Option<(String, String)> {
+    let format = "--format=%(objectname) %(refname)";
+    // Without the check Git would look for a repository further up.
+    if !work_dir.join("HEAD").is_file() {
+        return None;
+    }
+    let listed = git_text(work_dir, ["for-each-ref", "--count=1", format, INTENTS]).ok()?;
+    let (revision, name) = listed.split_once(' ')?;
+    let candidate = name.strip_prefix(INTENTS)?;
+    let reference = format!("{CANDIDATE_REF_PREFIX}{candidate}");
+    Some((reference, revision.to_owned()))
 }
 
 /// Keeps a reply within [`MAX_REPLY_LINE`] by replacing an oversized refusal
@@ -653,11 +694,12 @@ fn receive_and_publish<R: Read>(
     stream: &mut R,
     spec: &HelperSpec,
     gate: Gate<'_>,
+    remote_git: RemoteGit<'_>,
 ) -> Step<PushReceipt> {
     let request = read_request(stream)?;
     let length = read_length(stream, spec.max_bundle_bytes)?;
     gate()?;
-    let helper = Helper::open(spec)?;
+    let helper = Helper::open(spec, remote_git)?;
     if request.kind == PushKind::Candidate {
         helper.refuse_other_than_leased(&request)?;
     }
@@ -717,6 +759,7 @@ fn read_length<R: Read>(stream: &mut R, limit: u64) -> Step<u64> {
 struct Helper<'a> {
     spec: &'a HelperSpec,
     remote: OsString,
+    remote_git: RemoteGit<'a>,
 }
 
 /// A received bundle file in the work directory, removed on drop.
@@ -745,7 +788,7 @@ impl Drop for Quarantine<'_> {
 impl<'a> Helper<'a> {
     /// Creates (or reopens) the private bare repository, without template
     /// hooks, and resolves the remote argument.
-    fn open(spec: &'a HelperSpec) -> Step<Self> {
+    fn open(spec: &'a HelperSpec, remote_git: RemoteGit<'a>) -> Step<Self> {
         const FAILED: &str = "helper could not prepare its private repository";
         fs::create_dir_all(&spec.work_dir).refuse(RefusalCode::Internal, FAILED)?;
         crate::private_directory::protect(&spec.work_dir).refuse(RefusalCode::Internal, FAILED)?;
@@ -756,7 +799,20 @@ impl<'a> Helper<'a> {
         .refuse(RefusalCode::Internal, FAILED)?;
         let remote = git_remote_argument(&spec.work_dir, &spec.remote)
             .refuse(RefusalCode::Internal, FAILED)?;
-        Ok(Self { spec, remote })
+        Ok(Self {
+            spec,
+            remote,
+            remote_git,
+        })
+    }
+
+    /// Runs Git with `arguments` and the remote's environment through the
+    /// host's runner.
+    fn at_remote(&self, arguments: impl IntoIterator<Item = OsString>) -> Result<Output> {
+        let environment = self.spec.environment();
+        let mut command = git_command(&self.spec.work_dir, arguments, &environment)?;
+        command.stdin(Stdio::null());
+        (self.remote_git)(&mut command)
     }
 
     /// Refuses a request for any commit other than this helper's recorded
@@ -832,13 +888,7 @@ impl<'a> Helper<'a> {
             .iter()
             .map(|oid| OsString::from(format!("{oid}:refs/agent-coordinator/prerequisites/{oid}")));
         let arguments = fetch_arguments(self.remote.clone()).chain(refspecs);
-        let fetched = git_raw(
-            &self.spec.work_dir,
-            arguments,
-            None,
-            &self.spec.environment(),
-        );
-        match fetched {
+        match self.at_remote(arguments) {
             Ok(output) if output.status.success() => Ok(()),
             _ => Err(refusal(
                 RefusalCode::BundleInvalid,
@@ -1058,12 +1108,7 @@ impl<'a> Helper<'a> {
             self.remote.clone(),
             OsString::from(format!("{revision}:{reference}")),
         ];
-        let pushed = git_raw(
-            &self.spec.work_dir,
-            arguments,
-            None,
-            &self.spec.environment(),
-        );
+        let pushed = self.at_remote(arguments);
         matches!(&pushed, Ok(output) if output.status.success())
     }
 
@@ -1083,13 +1128,9 @@ impl<'a> Helper<'a> {
 
     /// The commit the remote advertises for `reference`, if any.
     fn observe_ref(&self, reference: &str) -> Step<Option<String>> {
-        observe_remote_reference_with(
-            &self.spec.work_dir,
-            self.remote.clone(),
-            reference,
-            &self.spec.environment(),
-        )
-        .refuse(
+        let answer = self.at_remote(observation(self.remote.clone(), reference));
+        let observed = answer.and_then(|output| observed_reference(output, reference));
+        observed.refuse(
             RefusalCode::PushFailed,
             "helper could not observe the candidate ref",
         )

@@ -1,4 +1,5 @@
 use super::*;
+use crate::git_workflow::observe_remote_reference_with;
 use sha2::{Digest, Sha256};
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;

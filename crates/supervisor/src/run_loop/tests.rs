@@ -1,11 +1,15 @@
+use super::review::ReviewClaim;
 use super::*;
 use crate::host_runtime::{LaunchIdentity, Observation, Recovery, Removed, StartIntent};
+use coordinator_core::workflow::ReviewInput;
 use std::fs;
 
 /// A coordinator and host stand-in with a fake clock: one queued `next`,
 /// steps recorded, and a launch that marks its run started at spawn and
 /// terminal when it exits at `exit_at` (or on a signal).
 struct Fake {
+    /// The reviewer side, when a test gives one.
+    reviews: Option<Left>,
     next: Value,
     free: u64,
     steps: Vec<String>,
@@ -14,6 +18,9 @@ struct Fake {
     fail_register: bool,
     fail_start: bool,
     fail_release: bool,
+    /// How many releases the service gives no answer to before it can be
+    /// reached again.
+    unanswered_releases: usize,
     now: i64,
     /// When the running launch exits; `None` until it is told to.
     exit_at: Option<i64>,
@@ -84,6 +91,7 @@ impl Fake {
     /// launch exits after a minute.
     fn new() -> Self {
         Self {
+            reviews: None,
             next: json!({"action": {"kind": "claim_task", "title": "Fix it",
                 "call": {"body": {"task_id": "t1", "expected_task_revision": 7}}}}),
             free: u64::MAX,
@@ -93,6 +101,7 @@ impl Fake {
             fail_register: false,
             fail_start: false,
             fail_release: false,
+            unanswered_releases: 0,
             now: 0,
             exit_at: Some(60_000),
             running: None,
@@ -157,6 +166,10 @@ impl Fake {
 }
 
 impl Driver for Fake {
+    fn reviewer(&mut self) -> Option<&mut dyn review::ReviewDriver> {
+        let reviews = self.reviews.as_mut();
+        reviews.map(|reviews| reviews as &mut dyn review::ReviewDriver)
+    }
     fn report_costs(&mut self, _config: &Config) {
         self.cost_reports += 1;
     }
@@ -266,7 +279,11 @@ impl Driver for Fake {
     fn release(&mut self, _launch: &Launch, lease: &Lease, summary: &str) -> Result<()> {
         self.steps.push("release".into());
         self.released_in.push(self.selected);
-        anyhow::ensure!(!self.fail_release, "service unavailable");
+        if self.unanswered_releases > 0 {
+            self.unanswered_releases -= 1;
+            return Err(unanswered::Unanswered("transport_failure".into()).into());
+        }
+        anyhow::ensure!(!self.fail_release, "validation_failed");
         self.releases.push(format!("{}: {summary}", lease.attempt));
         Ok(())
     }
@@ -516,6 +533,49 @@ fn a_reviewer_over_its_daily_cap_takes_no_review() {
         "{:?}",
         fake.steps
     );
+}
+
+/// A reviewer side that only knows whether an earlier launch of it may
+/// still run, and why.
+struct Left(Option<String>, review::Strikes);
+
+impl review::ReviewDriver for Left {
+    fn next_review(&mut self, _exclude: &[String]) -> Result<Value> {
+        anyhow::bail!("no review is offered")
+    }
+    fn claim_review(&mut self, _: &review::Review, _: &select::Choice) -> Result<ReviewClaim> {
+        unreachable!("nothing is offered")
+    }
+    fn run_reviewer(&mut self, _: &review::Review, _: &ReviewClaim) -> Result<String> {
+        unreachable!("nothing is claimed")
+    }
+    fn decide(&mut self, _: &review::Review, _: &ReviewClaim, _: &ReviewInput) -> Result<()> {
+        unreachable!("nothing is claimed")
+    }
+    fn release_review(&mut self, _: &review::Review, _: &ReviewClaim, _: &str) -> Result<()> {
+        unreachable!("nothing is claimed")
+    }
+    fn recover(&mut self) -> Option<String> {
+        self.0.clone()
+    }
+    fn strikes(&mut self) -> &mut review::Strikes {
+        &mut self.1
+    }
+}
+
+#[test]
+fn a_reviewer_launch_that_may_still_run_holds_every_other_launch_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut settings = config(dir.path());
+    settings.run.reviewer = true;
+    let mut fake = Fake::new();
+    let why = "review launch r1 may still run".to_owned();
+    fake.reviews = Some(Left(Some(why.clone()), review::Strikes::default()));
+    assert_eq!(iterate(&mut fake, &settings), Outcome::Refused(why));
+    assert_eq!(fake.steps, Vec::<String>::new(), "something was asked for");
+    fake.reviews = Some(Left(None, review::Strikes::default()));
+    iterate(&mut fake, &settings);
+    assert!(fake.steps.contains(&"start".to_owned()), "{:?}", fake.steps);
 }
 
 #[test]
@@ -952,6 +1012,42 @@ fn releases_are_retried_a_bounded_number_of_times_until_a_restart() {
     fake.fail_release = false;
     run(&mut fake, &settings, true).unwrap();
     assert!(LaunchRecord::load_all(&settings).is_empty());
+}
+
+#[test]
+fn a_release_without_an_answer_is_tried_until_the_network_is_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let settings = config(dir.path());
+    crashed(dir.path(), "boot-0");
+    let mut fake = Fake::new();
+    let polls = 3 * record::MAX_RELEASE_TRIES as usize;
+    (fake.unanswered_releases, fake.fail_claim) = (polls, true);
+    for _ in 0..polls {
+        iterate(&mut fake, &settings);
+    }
+    let kept = LaunchRecord::load_all(&settings);
+    assert_eq!((kept.len(), kept[0].release_failures), (1, 0));
+    // The same loop, not restarted, releases it and claims again.
+    fake.fail_claim = false;
+    let outcome = iterate(&mut fake, &settings);
+    assert!(matches!(outcome, Outcome::Launched { .. }), "{outcome:?}");
+    assert!(LaunchRecord::load_all(&settings).is_empty());
+}
+
+#[test]
+fn a_network_loss_does_not_reset_or_add_to_the_refused_tries() {
+    let dir = tempfile::tempdir().unwrap();
+    let settings = config(dir.path());
+    crashed(dir.path(), "boot-0");
+    let mut fake = Fake::new();
+    (fake.fail_release, fake.next) = (true, json!({"action": null}));
+    for lost in [0, 2, 0] {
+        fake.unanswered_releases = lost;
+        for _ in 0..=lost {
+            iterate(&mut fake, &settings);
+        }
+    }
+    assert_eq!(LaunchRecord::load_all(&settings)[0].release_failures, 3);
 }
 
 #[test]

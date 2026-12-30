@@ -5,6 +5,7 @@ use crate::host_runtime::{LaunchIdentity, Recovery, Removed, StartIntent};
 use crate::run_loop::RunConfig;
 use crate::run_loop::record::LaunchRecord;
 use crate::run_loop::review::ReviewOutcome;
+use crate::run_loop::review_cost::ReviewLaunch;
 use crate::service::lifecycle::{Request, Signal};
 use std::cell::Cell;
 use std::sync::Mutex;
@@ -107,6 +108,11 @@ struct Scripted {
     removes: bool,
     /// The bounds its launch ran into.
     exceeded: Vec<String>,
+    /// How many times the host says an earlier launch may still run.
+    lingers: Cell<u32>,
+    started: Cell<bool>,
+    /// Where its launch is written down.
+    config: Config,
 }
 
 impl Scripted {
@@ -118,13 +124,19 @@ impl Scripted {
 }
 
 impl HostRuntime for Scripted {
+    /// The launch is written down before it is prepared.
     fn prepare(&mut self, launch: &Launch) -> Result<StartIntent> {
         self.note("prepare", launch);
-        Ok(StartIntent::default())
+        assert_eq!(ReviewLaunch::load_all(&self.config).len(), 1);
+        Ok(StartIntent {
+            job: Some("runner:10:500".into()),
+            ..StartIntent::default()
+        })
     }
 
     fn start(&mut self, launch: &Launch) -> Result<LaunchIdentity> {
         self.note("start", launch);
+        self.started.set(true);
         Ok(LaunchIdentity {
             pid: 1,
             started: None,
@@ -132,6 +144,11 @@ impl HostRuntime for Scripted {
     }
 
     fn observe(&mut self, _launch: &Launch) -> Observation {
+        if self.started.get() {
+            let left = &ReviewLaunch::load_all(&self.config)[0];
+            assert_eq!(left.job.as_deref(), Some("runner:10:500"));
+            assert_eq!(left.root.as_ref().map(|root| root.pid), Some(1));
+        }
         if self.looks == 0 {
             return Observation::Exited { code: 0 };
         }
@@ -149,8 +166,16 @@ impl HostRuntime for Scripted {
         self.note("terminate", launch);
     }
 
-    fn recover(&self, _record: &LaunchRecord, _now_ms: i64) -> Recovery {
-        Recovery::Ended
+    fn recover(&self, record: &LaunchRecord, _now_ms: i64) -> Recovery {
+        // What the launch is judged by when its runner stays away.
+        assert_eq!(record.job.as_deref(), Some("runner:10:500"));
+        assert_eq!((record.pid, record.start_ticks), (Some(20), Some(700)));
+        let left = self.lingers.get();
+        self.lingers.set(left.saturating_sub(1));
+        match left {
+            0 => Recovery::Ended,
+            _ => Recovery::MayBeRunning,
+        }
     }
 
     fn cleanup(&mut self, launch: &Launch) -> Result<Removed> {
@@ -209,6 +234,8 @@ struct Case {
     removes: bool,
     /// The bounds the launch ran into.
     exceeded: Vec<String>,
+    /// How many times the host says an earlier launch may still run.
+    lingers: u32,
 }
 
 impl Default for Case {
@@ -224,6 +251,7 @@ impl Default for Case {
             loses_decision: false,
             removes: true,
             exceeded: Vec::new(),
+            lingers: 0,
             signal: Arc::default(),
         }
     }
@@ -244,12 +272,15 @@ fn reviewer(case: Case) -> (HostReviewer<Scripted, Recording>, Seen, tempfile::T
             reference: case.reference,
         }),
         checkouts: Box::new(Made(seen.clone())),
-        work: work.path().to_owned(),
+        work: work.path().join("clones"),
         workstation: "ws".into(),
         name,
         tick: Box::new(move || go_on),
         interrupt: Interrupt::by(case.signal),
-        config: Config::default(),
+        config: Config {
+            state_dir: work.path().join("state"),
+            ..Config::default()
+        },
     };
     let host = Scripted {
         seen: seen.clone(),
@@ -257,6 +288,9 @@ fn reviewer(case: Case) -> (HostReviewer<Scripted, Recording>, Seen, tempfile::T
         output: case.output,
         removes: case.removes,
         exceeded: case.exceeded,
+        lingers: Cell::new(case.lingers),
+        started: Cell::default(),
+        config: parts.config.clone(),
     };
     let cli = Recording {
         seen: seen.clone(),
@@ -325,7 +359,9 @@ fn a_review_is_claimed_in_a_clean_clone_run_at_the_host_and_decided() {
         "the CLI adds the submission: {decide}"
     );
     assert_eq!(
-        std::fs::read_dir(work.path()).unwrap().count(),
+        std::fs::read_dir(work.path().join("clones"))
+            .unwrap()
+            .count(),
         0,
         "a clone was left"
     );
@@ -534,5 +570,98 @@ fn a_clean_clone_that_an_ended_service_left_is_removed_with_the_next_claim() {
     std::fs::create_dir(&left).unwrap();
     std::fs::write(left.join("pack"), b"x").unwrap();
     review::review(&mut reviewer, &RunConfig::default());
-    assert_eq!(std::fs::read_dir(work.path()).unwrap().count(), 0);
+    assert_eq!(
+        std::fs::read_dir(work.path().join("clones"))
+            .unwrap()
+            .count(),
+        0
+    );
+}
+
+/// The reviewer of `case` whose earlier supervisor left the launch it
+/// answers too.
+fn left_with(case: Case) -> (HostReviewer<Scripted, Recording>, Seen, tempfile::TempDir) {
+    let (reviewer, seen, work) = reviewer(case);
+    let vendor = crate::run_loop::health::Vendor::primary(&RunConfig::default());
+    let launch = ReviewLaunch {
+        session: Uuid::new_v4(),
+        project: "p1".into(),
+        task: "t1".into(),
+        activity: "a1".into(),
+        attempt: "at1".into(),
+        vendor,
+        choice: None,
+        boot_id: String::new(),
+        recorded_ms: 1,
+        job: Some("runner:10:500".into()),
+        root: Some(LaunchIdentity {
+            pid: 20,
+            started: Some(700),
+        }),
+    };
+    launch.save(&reviewer.parts.config).unwrap();
+    (reviewer, seen, work)
+}
+
+/// The records and the cost rows the reviewer's state directory holds.
+fn kept(reviewer: &HostReviewer<Scripted, Recording>) -> (usize, usize) {
+    let config = &reviewer.parts.config;
+    let ledger = crate::run_loop::cost::ledger(config);
+    let rows = std::fs::read_to_string(ledger).unwrap_or_default();
+    (ReviewLaunch::load_all(config).len(), rows.lines().count())
+}
+
+#[test]
+fn a_finished_review_leaves_its_cost_and_no_record() {
+    let (mut reviewer, _seen, _work) = reviewer(Case::default());
+    review::review(&mut reviewer, &RunConfig::default());
+    assert_eq!(kept(&reviewer), (0, 1));
+    assert_eq!(reviewer.recover(), None);
+    assert_eq!(kept(&reviewer), (0, 1), "nothing is left to settle");
+}
+
+#[test]
+fn a_launch_that_ended_while_no_supervisor_ran_is_removed_and_paid_for_once() {
+    let (mut reviewer, seen, _work) = left_with(Case::default());
+    assert_eq!(reviewer.recover(), None);
+    assert_eq!(kept(&reviewer), (0, 1));
+    // No CLI call: its verdict is not sent, whatever its lease says.
+    assert_eq!(lines(&seen), ["host cleanup", "named None"]);
+}
+
+#[test]
+fn a_launch_that_still_runs_is_ended_before_it_is_removed() {
+    let (mut reviewer, seen, _work) = left_with(Case {
+        lingers: 3,
+        ..Case::default()
+    });
+    assert_eq!(reviewer.recover(), None);
+    assert_eq!(kept(&reviewer), (0, 1));
+    let ended = ["host terminate", "host cleanup", "named None"];
+    assert_eq!(lines(&seen), ended);
+}
+
+#[test]
+fn a_launch_that_may_still_run_is_kept_and_holds_every_other_launch_back() {
+    let (mut reviewer, seen, _work) = left_with(Case {
+        lingers: u32::MAX,
+        ..Case::default()
+    });
+    let reason = reviewer.recover().expect("a launch may start");
+    assert!(reason.contains("may still run"), "{reason}");
+    assert_eq!(kept(&reviewer), (1, 0));
+    assert_eq!(lines(&seen), ["host terminate"]);
+}
+
+#[test]
+fn a_launch_that_cannot_be_removed_is_tried_again_and_paid_for_once() {
+    let (mut reviewer, _seen, _work) = left_with(Case {
+        removes: false,
+        ..Case::default()
+    });
+    assert_eq!(reviewer.recover(), None, "it ended, so others may start");
+    assert_eq!(kept(&reviewer), (1, 1));
+    reviewer.host.removes = true;
+    reviewer.recover();
+    assert_eq!(kept(&reviewer), (0, 1));
 }

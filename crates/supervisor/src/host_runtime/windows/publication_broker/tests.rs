@@ -62,10 +62,24 @@ fn only_an_implementer_launch_with_a_task_may_publish() {
 fn the_gate_passes_only_a_current_launch_and_tells_it_no_reason() {
     let (current, asked) = broker(Verdict::Current);
     assert_eq!(current.gate("l", "t"), Ok(()));
-    let (lost, _) = broker(Verdict::Refused(r"pipe \\.\pipe\x is gone".into()));
-    let refusal = lost.gate("l", "t").unwrap_err();
-    assert_eq!(refusal.code, RefusalCode::NotAuthorized);
-    assert!(!refusal.message.contains("pipe"), "{}", refusal.message);
+    let why = || r"pipe \\.\pipe\x is gone".to_owned();
+    for (verdict, code, told) in [
+        (
+            Verdict::Refused(why()),
+            RefusalCode::NotAuthorized,
+            "does not authorize",
+        ),
+        (
+            Verdict::Unchecked(why()),
+            RefusalCode::Internal,
+            "could not check",
+        ),
+    ] {
+        let refusal = broker(verdict).0.gate("l", "t").unwrap_err();
+        assert_eq!(refusal.code, code);
+        assert!(refusal.message.contains(told), "{}", refusal.message);
+        assert!(!refusal.message.contains("pipe"), "{}", refusal.message);
+    }
     assert_eq!(asked.asked.load(Ordering::SeqCst), 1);
 }
 
@@ -241,7 +255,7 @@ fn served(sent: Vec<u8>) -> (PushReply, u32, u32) {
         written: Vec::new(),
     };
     let reply = publication
-        .serve_stream("l", "t", spec, &mut duplex)
+        .serve_stream(("l", "t"), spec, &mut duplex, &Interrupt::default())
         .unwrap();
     let (minted, revoked) = (
         counted.minted.load(Ordering::SeqCst),
@@ -354,4 +368,119 @@ fn a_sweep_empties_the_work_root_without_following_a_link() {
     let left: Vec<_> = std::fs::read_dir(&root).unwrap().flatten().collect();
     assert!(left.is_empty(), "the sweep left {left:?}");
     assert!(outside.join("kept").exists(), "the sweep followed a link");
+}
+
+/// Runs Git in `directory` and returns what it printed.
+fn told(directory: &std::path::Path, arguments: &[&str]) -> String {
+    let mut git = std::process::Command::new("git");
+    let output = git.current_dir(directory).args(arguments).output().unwrap();
+    assert!(output.status.success(), "git {arguments:?}: {output:?}");
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
+/// Makes a bare remote below `root` whose pushes take `seconds`, and the
+/// bytes a client sends to publish one new commit to it.
+fn slow_remote(root: &std::path::Path, seconds: u32) -> (PathBuf, Vec<u8>) {
+    let (remote, checkout) = (root.join("remote.git"), root.join("checkout"));
+    told(root, &["init", "--bare", "--quiet", "remote.git"]);
+    let hook = format!("#!/bin/sh\nsleep {seconds}\n");
+    std::fs::create_dir_all(remote.join("hooks")).unwrap();
+    std::fs::write(remote.join("hooks/pre-receive"), hook).unwrap();
+    told(root, &["init", "--quiet", "checkout"]);
+    let author = ["-c", "user.name=T", "-c", "user.email=t@example.invalid"];
+    let commit = ["commit", "--quiet", "--allow-empty", "-m", "candidate"];
+    told(&checkout, &[&author[..], &commit[..]].concat());
+    told(&checkout, &["bundle", "create", "--quiet", "b", "HEAD"]);
+    let [revision, tree] = ["HEAD", "HEAD^{tree}"].map(|of| told(&checkout, &["rev-parse", of]));
+    let line = serde_json::json!({"version": 1, "revision": revision, "tree": tree});
+    let bundle = std::fs::read(checkout.join("b")).unwrap();
+    let mut sent = format!("{line}\n").into_bytes();
+    sent.extend((bundle.len() as u64).to_be_bytes());
+    sent.extend(bundle);
+    (remote, sent)
+}
+
+/// A broker below `root` that pushes to `remote` and gives Git `grace`
+/// after a stop.
+fn stopping(root: &std::path::Path, remote: &std::path::Path, grace: Duration) -> Publication {
+    Publication {
+        remote: remote.to_str().unwrap().to_owned(),
+        remote_grace: grace,
+        ..rooted(&root.join("work"))
+    }
+}
+
+/// Serves `sent` for launch `l` and asks for a stop once its push began:
+/// the reply, and how long it took from the stop.
+fn stopped_during(publication: &Publication, sent: Vec<u8>) -> (PushReply, Duration) {
+    let halt = Halt::new().unwrap();
+    let repository = publication.work_root.join("l");
+    let spec = publication.spec(&grant(Role::Implementer, Some("t")), "t");
+    let mut duplex = Duplex {
+        sent: std::io::Cursor::new(sent),
+        written: Vec::new(),
+    };
+    std::thread::scope(|scope| {
+        let stop = scope.spawn(|| {
+            let began = Instant::now();
+            while unsettled_push(&repository).is_none() {
+                assert!(began.elapsed() < Duration::from_secs(60), "no push began");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            halt.ask().unwrap();
+            Instant::now()
+        });
+        let ends = halt.interrupt();
+        let reply = publication.serve_stream(("l", "t"), spec.unwrap(), &mut duplex, &ends);
+        let took = stop.join().unwrap().elapsed();
+        (reply.unwrap(), took)
+    })
+}
+
+#[test]
+fn a_push_that_never_ends_is_ended_after_a_stop_and_its_repository_is_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let (remote, sent) = slow_remote(dir.path(), 300);
+    let publication = stopping(dir.path(), &remote, Duration::from_secs(2));
+    let (reply, took) = stopped_during(&publication, sent.clone());
+    let refused = matches!(&reply, PushReply::Refused(r) if r.code == RefusalCode::PushFailed);
+    assert!(refused, "{reply:?}");
+    assert!(took < Duration::from_secs(20), "{took:?}");
+    Handler::closed(&publication, "l");
+    Handler::stopped(&publication);
+    let kept = unsettled_push(&publication.work_root.join("l"));
+    assert!(kept.is_some(), "the intent went with the repository");
+    // The launch's next push, once the remote answers, settles it.
+    std::fs::remove_file(remote.join("hooks/pre-receive")).unwrap();
+    let mut duplex = Duplex {
+        sent: std::io::Cursor::new(sent),
+        written: Vec::new(),
+    };
+    let spec = publication.spec(&grant(Role::Implementer, Some("t")), "t");
+    let going_on = Interrupt::default();
+    let reply = publication.serve_stream(("l", "t"), spec.unwrap(), &mut duplex, &going_on);
+    assert!(matches!(reply.unwrap(), PushReply::Accepted(_)));
+    Handler::closed(&publication, "l");
+    assert!(!publication.work_root.join("l").exists());
+}
+
+#[test]
+fn a_push_that_ends_in_time_after_a_stop_is_still_looked_at_and_answered() {
+    let dir = tempfile::tempdir().unwrap();
+    let (remote, sent) = slow_remote(dir.path(), 3);
+    let publication = stopping(dir.path(), &remote, Duration::from_secs(60));
+    let (reply, _) = stopped_during(&publication, sent);
+    assert!(matches!(reply, PushReply::Accepted(_)), "{reply:?}");
+    let shown = told(&remote, &["for-each-ref", "--format=%(refname)"]);
+    assert_eq!(shown, "refs/agent-coordinator/candidates/t/l");
+}
+
+#[test]
+fn a_push_asked_for_after_a_stop_is_refused_before_anything_is_begun() {
+    let halt = Halt::new().unwrap();
+    halt.ask().unwrap();
+    let (publication, fixed) = broker(Verdict::Current);
+    let refused = publication.open_gate(("l", "t"), &halt.interrupt());
+    assert_eq!(refused.unwrap_err().message, CLOSING);
+    assert_eq!(fixed.asked.load(Ordering::SeqCst), 0);
 }

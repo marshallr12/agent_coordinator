@@ -110,7 +110,7 @@ fn taken(error: &std::io::Error) -> bool {
 impl Receiving<'_> {
     /// Reads once into `buffer`, waiting up to `patience`.
     pub fn read(&mut self, buffer: &mut [u8], patience: Duration) -> Result<Got> {
-        self.port.read_into(self.event, buffer, patience)
+        self.port.read_into(self.event, buffer, (true, patience))
     }
 }
 

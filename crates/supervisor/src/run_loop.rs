@@ -34,6 +34,7 @@ pub mod review;
 pub mod review_cost;
 pub mod review_lease;
 pub mod select;
+pub mod unanswered;
 pub mod unsubmitted;
 pub mod usage;
 
@@ -251,7 +252,9 @@ pub trait Driver {
     /// from the task detail; `None` when it cannot be read.
     fn attempt_state(&mut self, launch: &Launch, lease: &Lease) -> Option<String>;
     /// Releases the attempt in the launch's session with a handoff
-    /// `summary`; an attempt that is no longer active counts as released.
+    /// `summary`; an attempt that is no longer active counts as released. It
+    /// fails with [`unanswered::Unanswered`] when the service gave no final
+    /// answer.
     fn release(&mut self, launch: &Launch, lease: &Lease, summary: &str) -> Result<()>;
     /// Whether the launch's `$RUN` holds the regular file `name` (a state
     /// marker), never following a symlink.
@@ -440,6 +443,9 @@ pub fn iterate_reporting(driver: &mut impl Driver, config: &Config) -> (Outcome,
         return (Outcome::Refused(reason), skipped);
     }
     driver.select(&main);
+    if let Some(reason) = recover_reviews(driver, config) {
+        return (Outcome::Refused(reason), skipped);
+    }
     if let Some(reason) = refusal(driver, &config.run) {
         return (Outcome::Refused(reason), skipped);
     }
@@ -545,13 +551,17 @@ pub fn refusal(driver: &impl Driver, settings: &RunConfig) -> Option<String> {
     }
 }
 
+/// Settles the reviewer launches an earlier supervisor left, when this host
+/// reviews; answers why no launch may start yet, if so.
+fn recover_reviews(driver: &mut impl Driver, config: &Config) -> Option<String> {
+    let reviewer = driver.reviewer().filter(|_| config.run.reviewer)?;
+    reviewer.recover()
+}
+
 /// Runs one review poll when the driver has a reviewer side and the
 /// reviewer's daily cap allows it; without a side it only reports reviewer
 /// work it cannot take.
 pub fn review_hook(driver: &mut impl Driver, config: &Config) {
-    if let Some(reviewer) = driver.reviewer() {
-        reviewer.recover();
-    }
     if let Err(reason) = health::capped(config, Role::Reviewer, driver.now_ms()) {
         eprintln!("agentc-supervisor run: no review: {reason}");
         return;

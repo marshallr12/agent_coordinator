@@ -1589,18 +1589,20 @@ pub(crate) fn observe_remote_reference_with(
     reference: &str,
     environment: &[(&str, &str)],
 ) -> Result<Option<String>> {
-    let output = git_raw(
-        checkout,
-        [
-            OsString::from("ls-remote"),
-            OsString::from("--exit-code"),
-            OsString::from("--refs"),
-            remote,
-            OsString::from(reference),
-        ],
-        None,
-        environment,
-    )?;
+    let arguments = observation(remote, reference);
+    let output = git_raw(checkout, arguments, None, environment)?;
+    observed_reference(output, reference)
+}
+
+/// The Git arguments that ask `remote` for `reference`.
+pub(crate) fn observation(remote: OsString, reference: &str) -> [OsString; 5] {
+    let [list, exit, refs] = ["ls-remote", "--exit-code", "--refs"].map(OsString::from);
+    [list, exit, refs, remote, OsString::from(reference)]
+}
+
+/// The commit that `output`, the answer to [`observation`], names for
+/// `reference`; `None` when the remote has no such ref.
+pub(crate) fn observed_reference(output: Output, reference: &str) -> Result<Option<String>> {
     match output.status.code() {
         Some(0) => {
             let text = String::from_utf8(output.stdout)
@@ -2006,7 +2008,11 @@ pub fn bounded_push_refusal(code: Option<i32>, stdout: &[u8], stderr: &[u8]) -> 
 /// A Git command in `checkout` with captured stdout, discarded stderr, the
 /// coordinator and repository-redirecting variables removed from its
 /// environment, and `environment` added.
-fn git_command<I>(checkout: &Path, arguments: I, environment: &[(&str, &str)]) -> Result<Command>
+pub(crate) fn git_command<I>(
+    checkout: &Path,
+    arguments: I,
+    environment: &[(&str, &str)],
+) -> Result<Command>
 where
     I: IntoIterator<Item = OsString>,
 {

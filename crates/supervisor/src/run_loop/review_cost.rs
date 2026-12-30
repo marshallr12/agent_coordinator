@@ -12,6 +12,7 @@ use super::cost;
 use super::health::Vendor;
 use super::review_lease::MAX_REVIEW;
 use crate::config::Config;
+use crate::host_runtime::LaunchIdentity;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -40,6 +41,13 @@ pub struct ReviewLaunch {
     pub boot_id: String,
     /// When the record was written (ms since the epoch).
     pub recorded_ms: i64,
+    /// Which process owns the launch's job, where the host has one: what the
+    /// launch is judged by when its runner stays away.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job: Option<String>,
+    /// Its root process, where the host knows it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root: Option<LaunchIdentity>,
 }
 
 /// The root-owned directory of reviewer launch records, `<state_dir>/reviews`.
@@ -153,6 +161,8 @@ mod tests {
             choice: None,
             boot_id: "boot-1".into(),
             recorded_ms,
+            job: None,
+            root: None,
         }
     }
 

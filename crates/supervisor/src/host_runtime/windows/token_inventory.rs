@@ -2,7 +2,7 @@
 //! privilege, as Windows reports them. A broker service logs this at start
 //! (phase 6, step 6d), because the account's name proves nothing about its
 //! privileges: the inventory is the evidence.
-use super::sys::{Handle, check, sid_text};
+use super::sys::{Handle, check, parse_sid, sid_text};
 use super::token::of_process;
 use anyhow::Result;
 use serde::Serialize;
@@ -180,6 +180,14 @@ fn privilege_name(luid: &LUID) -> Result<String> {
     Ok(String::from_utf16_lossy(&name[..length as usize]))
 }
 
+/// The service whose virtual account is `sid` (SID text); `None` for any
+/// other account.
+pub fn service_of(sid: &str) -> Option<String> {
+    let sid = parse_sid(sid).ok()?;
+    let account = account_name(sid.pointer())?;
+    account.strip_prefix(r"NT SERVICE\").map(str::to_owned)
+}
+
 /// `DOMAIN\name` of `sid`, or `None` when Windows cannot name it (a logon
 /// session SID, for one).
 fn account_name(sid: PSID) -> Option<String> {
@@ -219,6 +227,16 @@ fn qualified(name: &[u16], domain: &[u16]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_service_s_account_names_the_service_and_no_other_account_does() {
+        // TrustedInstaller's, the same on every Windows.
+        let sid = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
+        assert_eq!(service_of(sid).as_deref(), Some("TrustedInstaller"));
+        for other in ["S-1-5-18", "S-1-5-80-1-2-3-4-5", "no SID"] {
+            assert_eq!(service_of(other), None, "{other}");
+        }
+    }
 
     #[test]
     fn this_process_has_its_user_groups_and_named_privileges() {
