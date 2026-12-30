@@ -18,8 +18,9 @@
 //!   anything is read;
 //! - the supervisor is asked ([`Gatekeeper`]) once the request line is read
 //!   and before any bundle byte is, and again just before the remote is
-//!   written; a launch without current coordinator authority, and any
-//!   question that gets no answer, is refused with `not_authorized`;
+//!   written; a launch without current coordinator authority is refused
+//!   with `not_authorized`, and one about which the question gets no answer
+//!   with `internal` and a text that says so;
 //! - a second session of a launch while one of its pushes is under way is
 //!   refused, since one launch's pushes share one private repository.
 //!
@@ -87,12 +88,12 @@ const CLOSING: &str = "the broker is closing this launch; nothing was published"
 const BUSY: &str = "another push of this launch is under way";
 /// The refusal when no helper spec can be made for the launch.
 const UNPUBLISHABLE: &str = "the broker cannot publish this launch";
-/// The refusals when no token was minted, as the Linux helper words them.
 /// What a launch is told whose attempt is no longer its own.
 const UNAUTHORIZED: &str = "the coordinator does not authorize this launch to publish now";
 /// What a launch is told when nobody could say whether it may publish.
 const UNCHECKED: &str = "the host could not check now whether this launch still holds its \
     attempt; nothing was published, and the same push may be tried again";
+/// The refusals when no token was minted, as the Linux helper words them.
 const NO_CREDENTIALS: &str = "helper could not obtain push credentials";
 const RATE_LIMITED: &str = "push rate limit reached; retry later";
 
