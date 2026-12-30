@@ -711,7 +711,11 @@ impl<P: Planner, L: Link> HostRuntime for RemoteHost<P, L> {
     /// ([`Self::silent`]).
     fn recover(&self, record: &LaunchRecord, _now_ms: i64) -> Recovery {
         let id = record.session_id.to_string();
-        let ended = match self.standing(&id) {
+        let standing = self.standing(&id);
+        if standing.is_ok() {
+            self.unreached.borrow_mut().heard(record.session_id);
+        }
+        let ended = match standing {
             Ok(Standing::Absent | Standing::Ended) => true,
             Ok(Standing::Held { started }) => !started || self.root_exited(&id),
             Ok(Standing::MayRun) => false,
@@ -1364,6 +1368,27 @@ mod tests {
         // Held and never started: there is no root to run.
         let prepared = vec![journaled(&launch, "prepared", "held")];
         assert_eq!(judge(prepared, &[], "running"), Recovery::Ended);
+    }
+
+    #[test]
+    fn an_answer_to_the_recovery_starts_the_wait_for_a_silent_runner_again() {
+        let ((mut host, fake), launch) = (host(), launch());
+        host.prepare(&launch).unwrap();
+        host.start(&launch).unwrap();
+        let patience = std::time::Duration::from_millis(50);
+        let unreached = host.unreached.get_mut();
+        unreached.patience = patience;
+        unreached.lookup = |_| super::super::recovery::Lookup::Gone;
+        fake.0.borrow_mut().journal = vec![journaled(&launch, "started", "may_be_running")];
+        let judge = |broken: &[&'static str]| {
+            fake.0.borrow_mut().broken = broken.to_vec();
+            std::thread::sleep(patience);
+            host.recover(&record(&launch), 0)
+        };
+        assert_eq!(judge(&["recover"]), Recovery::MayBeRunning, "waited for");
+        assert_eq!(judge(&[]), Recovery::MayBeRunning, "it answers");
+        assert_eq!(judge(&["recover"]), Recovery::MayBeRunning, "a new wait");
+        assert_eq!(judge(&["recover"]), Recovery::Ended, "it stayed away");
     }
 
     #[test]
