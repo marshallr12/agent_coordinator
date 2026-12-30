@@ -298,8 +298,13 @@ impl Port {
     }
 
     /// Reads once from the connected client into `buffer`, waiting up to
-    /// `patience`; the wake event ends the wait.
-    fn read_into(&self, event: &Event, buffer: &mut [u8], patience: Duration) -> Result<Got> {
+    /// `patience`; with `interruptible` the wake event ends the wait too.
+    fn read_into(
+        &self,
+        event: &Event,
+        buffer: &mut [u8],
+        (interruptible, patience): (bool, Duration),
+    ) -> Result<Got> {
         let handle = self.handle.raw();
         let size = u32::try_from(buffer.len()).unwrap_or(u32::MAX);
         let pointer = buffer.as_mut_ptr();
@@ -308,7 +313,7 @@ impl Port {
         let read = |overlapped| unsafe {
             ReadFile(handle, pointer, size, std::ptr::null_mut(), overlapped)
         };
-        Ok(match self.run(event, read, patience, true)? {
+        Ok(match self.run(event, read, patience, interruptible)? {
             Io::Done(0) | Io::Closed => Got::Closed,
             Io::Done(count) => Got::Bytes(count as usize),
             Io::Timeout | Io::Woken => Got::Idle,
@@ -587,7 +592,10 @@ impl Pipe {
     /// up to `patience`. The bytes are only stored here, never parsed.
     fn fill(&mut self, patience: Duration) -> Result<Fill> {
         let mut chunk = [0_u8; CHUNK];
-        match self.port.read_into(&self.reads, &mut chunk, patience)? {
+        match self
+            .port
+            .read_into(&self.reads, &mut chunk, (true, patience))?
+        {
             Got::Bytes(count) => {
                 self.pending.extend_from_slice(&chunk[..count]);
                 Ok(Fill::Read)
@@ -728,6 +736,21 @@ impl Session<'_> {
         Ok(())
     }
 
+    /// As [`Session::await_leaving`] once the wake event is set, which ends
+    /// every other read at once: the client still gets `patience` to read
+    /// its answer and leave.
+    pub fn see_off(&mut self, patience: Duration) -> Result<()> {
+        let deadline = Instant::now() + patience;
+        let mut chunk = [0_u8; CHUNK];
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let (port, event) = (&self.pipe.port, &self.pipe.reads);
+            if left.is_zero() || port.read_into(event, &mut chunk, (false, left))? == Got::Closed {
+                return Ok(());
+            }
+        }
+    }
+
     /// Waits up to `patience` for bytes from the client and returns at most
     /// `max` of them, whatever they are: bytes already read and not yet
     /// taken come first, before anything is read from the pipe again.
@@ -773,7 +796,10 @@ impl Reader<'_> {
         }
         let mut buffer = vec![0_u8; max.min(MAX_REQUEST_BYTES)];
         Ok(
-            match self.port.read_into(self.event, &mut buffer, patience)? {
+            match self
+                .port
+                .read_into(self.event, &mut buffer, (true, patience))?
+            {
                 Got::Bytes(count) => {
                     buffer.truncate(count);
                     Received::Data(buffer)

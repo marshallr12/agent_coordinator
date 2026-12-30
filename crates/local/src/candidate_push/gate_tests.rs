@@ -4,7 +4,6 @@
 use super::*;
 use std::cell::Cell;
 use std::io::Cursor;
-use std::process::Command;
 
 /// Runs Git in `directory` and returns its trimmed output.
 fn git(directory: &Path, arguments: &[&str]) -> String {
@@ -130,6 +129,11 @@ impl Fixture {
     /// Serves the request through `gate`: the reply and how many request
     /// bytes the helper read.
     fn serve(&self, gate: Gate<'_>) -> (PushReply, u64) {
+        self.serve_running(gate, &|git| Ok(git.output()?))
+    }
+
+    /// As [`Fixture::serve`], Git at the remote run by `remote_git`.
+    fn serve_running(&self, gate: Gate<'_>, remote_git: RemoteGit<'_>) -> (PushReply, u64) {
         let spec = HelperSpec::new(
             self.remote.to_str().unwrap(),
             "task-1",
@@ -141,7 +145,7 @@ impl Fixture {
             input,
             output: Vec::new(),
         };
-        let reply = serve_one_gated(&mut stream, &spec.unwrap(), gate).unwrap();
+        let reply = serve_one_running(&mut stream, &spec.unwrap(), gate, remote_git).unwrap();
         (reply, stream.input.position())
     }
 
@@ -251,4 +255,53 @@ fn at_the_second_gate_the_commit_is_already_imported() {
     };
     let (reply, _) = fixture.serve(&gate);
     assert!(matches!(reply, PushReply::Accepted(_)), "{reply:?}");
+}
+
+/// Whether `git` is a push.
+fn pushes(git: &Command) -> bool {
+    git.get_args().any(|argument| argument == "push")
+}
+
+/// The candidate of `fixture`'s request.
+fn candidate(fixture: &Fixture) -> String {
+    let line = fixture.request.split(|byte| *byte == b'\n').next();
+    let line: serde_json::Value = serde_json::from_slice(line.unwrap()).unwrap();
+    line["revision"].as_str().unwrap().to_owned()
+}
+
+#[test]
+fn a_push_cut_short_is_not_accepted_and_the_next_one_settles_it_from_the_remote() {
+    for landed in [false, true] {
+        let fixture = fixture();
+        let over = Cell::new(false);
+        // Ends the push, before or after it reached the remote, and starts
+        // nothing more, as a host that stops does.
+        let cut = |git: &mut Command| {
+            if pushes(git) {
+                over.set(true);
+                if landed {
+                    git.output()?;
+                }
+            }
+            ensure!(!over.get(), "the host stops");
+            Ok(git.output()?)
+        };
+        let (reply, _) = fixture.serve_running(&|| Ok(()), &cut);
+        let refused = matches!(&reply, PushReply::Refused(r) if r.code == RefusalCode::PushFailed);
+        assert!(refused, "{reply:?}");
+        let reference = "refs/agent-coordinator/candidates/task-1/launch-1";
+        let unsettled = Some((reference.to_owned(), candidate(&fixture)));
+        assert_eq!(unsettled_push(&fixture.work), unsettled);
+        assert_eq!(fixture.refs().contains(reference), landed);
+        let (again, _) = fixture.serve(&|| Ok(()));
+        assert!(matches!(again, PushReply::Accepted(_)), "{again:?}");
+        assert_eq!(unsettled_push(&fixture.work), None, "settled");
+    }
+}
+
+#[test]
+fn a_directory_without_a_repository_holds_no_unsettled_push() {
+    let directory = tempfile::tempdir().unwrap();
+    assert_eq!(unsettled_push(directory.path()), None);
+    assert_eq!(unsettled_push(&directory.path().join("missing")), None);
 }

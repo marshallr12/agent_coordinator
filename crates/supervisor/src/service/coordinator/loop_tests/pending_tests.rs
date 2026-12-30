@@ -1,6 +1,7 @@
 //! What a checkpoint or release that was cut off leaves behind: a CLI that
 //! refuses every other change until the saved one was sent again.
 use super::*;
+use crate::run_loop::record::MAX_RELEASE_TRIES;
 use crate::service::interrupt::OVERDUE;
 
 /// The one request a session of the coordinator CLI holds between saving it
@@ -13,6 +14,8 @@ pub(super) struct Saved {
     over: bool,
     /// The service cannot be reached.
     offline: bool,
+    /// The attempt's lease ran out; the claim of its recovery ends that.
+    lapsed: bool,
     held: Option<(String, Vec<u8>)>,
     released: bool,
 }
@@ -27,6 +30,10 @@ impl Saved {
         match command {
             "retry" => Some(Ok(self.retry())),
             "checkpoint" | "release" => Some(self.send(command, input)),
+            "claim" => {
+                self.lapsed = false;
+                None
+            }
             _ => None,
         }
     }
@@ -61,7 +68,7 @@ impl Saved {
             return refused(7, "transport_failure");
         }
         let releases = (self.held.take()).is_some_and(|(command, _)| command == "release");
-        if self.released {
+        if self.released || self.lapsed {
             return refused(5, "lease_expired");
         }
         self.released = releases;
@@ -132,4 +139,59 @@ fn a_saved_request_the_service_never_gets_keeps_the_record_until_it_can_be_reach
     iterate(&mut driver, &config);
     assert!(saved.borrow().released);
     assert!(LaunchRecord::load_all(&config).is_empty());
+}
+
+/// A launch left behind whose renewal never got its answer, and whose
+/// lease runs out while the service cannot be reached.
+fn lost_renewal() -> (tempfile::TempDir, Config, Commands) {
+    let (dir, config, cli) = stopped("release", false);
+    *cli.saved.as_ref().unwrap().borrow_mut() = Saved {
+        offline: true,
+        lapsed: true,
+        held: Some(("renew".to_owned(), Vec::new())),
+        ..Saved::default()
+    };
+    (dir, config, cli)
+}
+
+#[test]
+fn a_loss_that_outlasts_five_polls_and_the_lease_is_recovered_without_a_restart() {
+    let (dir, config, cli) = lost_renewal();
+    let (calls, saved) = (cli.calls.clone(), cli.saved.clone().unwrap());
+    let api = Queue {
+        // The task after the one the lost launch had, which is held.
+        tasks: vec!["t2".to_owned()],
+        asked: Mutex::default(),
+        attempt: "expired",
+    };
+    let host = scripted(Behaviour::Exits, Recovery::Ended);
+    let mut driver = driver_over(dir.path(), api, host, cli);
+    // The release that the stop cut off counted; a start would reset it.
+    let tries = |config| LaunchRecord::load_all(config)[0].release_failures;
+    let before = tries(&config);
+    for _ in 0..3 * MAX_RELEASE_TRIES {
+        let outcome = iterate(&mut driver, &config);
+        assert!(matches!(outcome, Outcome::Refused(_)), "{outcome:?}");
+    }
+    assert_eq!(
+        tries(&config),
+        before,
+        "an unanswered release used up a try"
+    );
+    saved.borrow_mut().offline = false;
+    calls.borrow_mut().clear();
+    let outcome = iterate(&mut driver, &config);
+    assert!(matches!(outcome, Outcome::Launched { .. }), "{outcome:?}");
+    let recovered = [
+        "checkpoint",
+        "retry",
+        "checkpoint",
+        "release",
+        "connect",
+        "claim",
+        "recovery",
+        "release",
+        "session",
+    ];
+    assert_eq!(calls.borrow()[..recovered.len()], recovered);
 }

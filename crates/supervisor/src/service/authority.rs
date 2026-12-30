@@ -13,16 +13,23 @@
 //! attempt is `active` at the recorded generation. A launch the supervisor
 //! does not hold (one of another supervisor, one from before a restart, or
 //! one whose attempt it released), a task that is not the launch's, an
-//! attempt in any other state or generation, and a read that fails are
-//! each refused: authority fails closed.
+//! attempt in any other state or generation are each refused. A read that
+//! fails says nothing about the attempt ([`Verdict::Unchecked`]), and the
+//! launch may not publish then either: authority fails closed.
 use super::stand_in::Ledger;
 use anyhow::Result;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 /// The only attempt state that lets a launch publish.
 pub const ACTIVE: &str = "active";
+
+/// How long one read of an attempt may take. A service that answers later
+/// is not waited for: the attempt then counts as not read. The broker waits
+/// for longer than this, so that it hears of it.
+pub const READ_PATIENCE: Duration = Duration::from_secs(10);
 
 /// What the supervisor holds for one launch it claimed an attempt for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,7 +49,8 @@ pub struct AttemptView {
 /// Reads an attempt from its coordinator, every time it is asked.
 pub trait AttemptReader: Send + Sync {
     /// `attempt` of `task` as it is now, or `None` when there is no such
-    /// attempt. An error means the attempt could not be read.
+    /// attempt. An error means the attempt could not be read, also when it
+    /// was not read within [`READ_PATIENCE`].
     fn read(&self, task: &str, attempt: &str) -> Result<Option<AttemptView>>;
 }
 
@@ -53,6 +61,9 @@ pub enum Verdict {
     Current,
     /// The launch may not publish, and why.
     Refused(String),
+    /// Whether it may could not be found out, and why. It may not now;
+    /// asking again later may give another answer.
+    Unchecked(String),
 }
 
 /// The launches a supervisor holds attempts for, and how it reads them.
@@ -104,7 +115,7 @@ impl Authority {
 /// The verdict on `held` given what reading its attempt gave.
 fn judged(held: &Held, read: Result<Option<AttemptView>>) -> Verdict {
     match read {
-        Err(error) => refused(&format!("the attempt could not be read: {error:#}")),
+        Err(error) => Verdict::Unchecked(format!("the attempt could not be read: {error:#}")),
         Ok(None) => refused("the coordinator has no such attempt"),
         Ok(Some(view)) if view.state != ACTIVE => {
             refused(&format!("the attempt is {}, not active", view.state))
@@ -220,7 +231,7 @@ mod tests {
     }
 
     #[test]
-    fn an_attempt_that_ended_moved_on_or_cannot_be_read_is_refused() {
+    fn an_attempt_that_ended_or_moved_on_is_refused_and_an_unread_one_is_not_current() {
         let (authority, fake) = holding();
         for state in ["submitted", "released", "expired", "recovery_required"] {
             fake.set(state, 2);
@@ -236,7 +247,10 @@ mod tests {
         fake.set(ACTIVE, 2);
         *fake.broken.lock().unwrap() = true;
         let unread = authority.judge("l", "t");
-        assert!(refused_for(&unread, "could not be read"), "{unread:?}");
+        assert!(
+            matches!(&unread, Verdict::Unchecked(why) if why.contains("could not be read")),
+            "{unread:?}"
+        );
     }
 
     #[test]

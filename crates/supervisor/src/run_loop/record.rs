@@ -6,7 +6,9 @@
 //! poll settles leftover records: a launch that may still run on this boot
 //! is never respawned and blocks new claims; any other has its attempt
 //! released and its clone and run removed. After [`MAX_RELEASE_TRIES`]
-//! failed releases a record is left alone until the loop restarts.
+//! failed releases a record is left alone until the loop restarts. A release
+//! the service gave no answer to ([`Unanswered`]) is not one of them: it is
+//! tried again at every poll for as long as the network is away.
 //!
 //! A record without a pid (the loop died between writing it and spawning,
 //! or the spawn failed and so did the release) counts as alive only for
@@ -16,6 +18,7 @@
 //! `impl/clones/` and `impl/runs/` directories.
 use super::health::Vendor;
 use super::lease::Lease;
+use super::unanswered::Unanswered;
 use super::{Driver, Launch, Suggestion};
 use crate::config::Config;
 use crate::host_runtime::{LaunchIdentity, Recovery, StartIntent};
@@ -29,7 +32,8 @@ use uuid::Uuid;
 /// How long a record without a pid may still belong to a launch being
 /// spawned.
 pub const NO_PID_GRACE_MS: i64 = 2 * 60 * 1000;
-/// Failed releases of one record before the loop stops retrying it.
+/// Failed releases of one record before the loop stops retrying it, not
+/// counting those the service gave no answer to.
 pub const MAX_RELEASE_TRIES: u32 = 5;
 
 /// The handoff a recovered launch's attempt is released with.
@@ -52,7 +56,7 @@ pub struct LaunchRecord {
     /// When the record was first written (ms since the epoch).
     #[serde(default)]
     pub recorded_ms: i64,
-    /// Failed releases since the loop started.
+    /// Failed releases since the loop started, but for [`Unanswered`] ones.
     #[serde(default)]
     pub release_failures: u32,
     /// The vendor the launch ran with (absent in older records: `[run]`).
@@ -238,8 +242,8 @@ pub fn may_be_alive(
 }
 
 /// Releases the recorded attempt with `summary` and marks the record
-/// released; a failure is counted on the record for the next poll to retry,
-/// up to [`MAX_RELEASE_TRIES`].
+/// released. A failure leaves it for the next poll to retry, and is counted
+/// ([`count_failure`]) unless the service gave no answer.
 pub fn release(
     driver: &mut impl Driver,
     config: &Config,
@@ -253,12 +257,8 @@ pub fn release(
             "agentc-supervisor run: release {}: {error:#}",
             record.attempt
         );
-        record.release_failures += 1;
-        if record.release_failures == MAX_RELEASE_TRIES {
-            eprintln!(
-                "agentc-supervisor run: ERROR: gave up releasing attempt {} of launch {} after {MAX_RELEASE_TRIES} tries; it is retried after a restart, or clear it by hand",
-                record.attempt, record.session_id
-            );
+        if !error.is::<Unanswered>() {
+            count_failure(record);
         }
     }
     record.released = released.is_ok();
@@ -266,6 +266,18 @@ pub fn release(
         eprintln!("agentc-supervisor run: {error:#}");
     }
     record.released
+}
+
+/// Counts a failed release on `record` and says so when it was the last of
+/// [`MAX_RELEASE_TRIES`].
+fn count_failure(record: &mut LaunchRecord) {
+    record.release_failures += 1;
+    if record.release_failures == MAX_RELEASE_TRIES {
+        eprintln!(
+            "agentc-supervisor run: ERROR: gave up releasing attempt {} of launch {} after {MAX_RELEASE_TRIES} tries; it is retried after a restart, or clear it by hand",
+            record.attempt, record.session_id
+        );
+    }
 }
 
 /// Marks a launch whose agent submitted its attempt as settled: the

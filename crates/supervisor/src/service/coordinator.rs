@@ -16,7 +16,7 @@
 //! closed at the service (step 8c). A launch holds no coordinator token:
 //! the calls it makes reach the coordinator through the host
 //! ([`launch_calls`]).
-use super::authority::{AttemptReader, AttemptView};
+use super::authority::{AttemptReader, AttemptView, READ_PATIENCE};
 use super::interrupt::{Interrupt, Limit};
 use super::stand_in::Ledger;
 use super::supervisor::Work;
@@ -24,6 +24,7 @@ use crate::run_loop::Launch;
 use crate::run_loop::binding::Binding;
 use crate::run_loop::lease::Lease;
 use crate::run_loop::renewal::{self, AttemptEnded, CliError};
+use crate::run_loop::unanswered::{self, LOCAL_EXIT, LOST_EXIT};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -161,6 +162,11 @@ pub trait Api: Send + Sync {
     fn next(&self, project: &str, exclude: &[String]) -> Result<Value>;
     /// The detail of `task` in `project`.
     fn task(&self, project: &str, task: &str) -> Result<Value>;
+    /// As [`Api::task`], an error when there is no answer within
+    /// `patience`. A client that answers at once needs no limit.
+    fn task_within(&self, project: &str, task: &str, _patience: Duration) -> Result<Value> {
+        self.task(project, task)
+    }
     /// `project` as the service lists it: its repository, target branch
     /// and policy revision. A client that reads none says so.
     fn project(&self, _project: &str) -> Result<Value> {
@@ -381,11 +387,9 @@ impl<A: Api, C: Cli> Work for CoordinatorWork<A, C> {
         let input = serde_json::to_vec(&json!({"summary": bounded(summary)}))?;
         let output = self.change(&limit, launch, lease, &args, &input)?;
         let ended = output.code == Some(CONFLICT_EXIT) || closed(&output);
-        ensure!(
-            output.succeeded() || ended,
-            "release failed: {}",
-            output.failure()
-        );
+        if !output.succeeded() && !ended {
+            return Err(unanswered::failed("release", &output.failure()));
+        }
         let lapsed = ended && output.failure().code == lapse::LAPSED;
         if lapsed {
             (self.interrupt.check()).context("leave the lapsed attempt to the next start")?;
@@ -445,12 +449,6 @@ fn reply(name: &str, output: &CliOutput) -> Result<Value> {
     serde_json::from_slice(&output.stdout).context("the CLI printed no JSON")
 }
 
-/// The CLI's exit code for a local failure, such as a session with no
-/// saved state.
-const LOCAL_EXIT: i32 = 2;
-/// The CLI's exit code for a transport failure, whose response may have
-/// been lost.
-const LOST_EXIT: i32 = 7;
 /// What `session close` reports for a session with no saved state.
 const SESSION_MISSING: &str = "local_session_missing";
 
@@ -530,7 +528,7 @@ impl<A: Api> AttemptReader for Reader<A> {
     /// The attempt as `task`'s detail describes it now; an unreadable
     /// detail is an error, so authority fails closed.
     fn read(&self, task: &str, attempt: &str) -> Result<Option<AttemptView>> {
-        let detail = self.api.task(&self.project, task)?;
+        let detail = (self.api).task_within(&self.project, task, READ_PATIENCE)?;
         Ok(view(&detail, attempt))
     }
 }
