@@ -4658,10 +4658,11 @@ so one that hung kept the service from stopping, and an update gave up after
 
 | What is under way | What happens |
 | --- | --- |
+| A push whose request or bundle is still being sent | The launch is told `bad_request` or `bundle_invalid`, as if it had stopped sending; nothing was published |
 | A push that has not begun to write | The launch is told `internal`: the broker is closing the launch, and nothing was published |
-| Git at the remote | All its commands of that push together have 20 seconds more (`REMOTE_GRACE`), from the first look at the remote for the secret scan on; then Git and everything it started is ended |
+| Git at the remote | All its commands of that push together have 20 seconds more (`REMOTE_GRACE`), from the fetch of the commits its bundle builds on; then Git and everything it started is ended |
 | A push that ends in that time | The remote is looked at as always, and the launch has 5 seconds to read the answer |
-| A command that was ended before the push | The launch is told `internal` or `push_failed`, by the step it was; nothing was published |
+| A command that was ended before the push | Nothing was published. The launch is told `bundle_invalid` for that fetch, `internal` for the secret scan's look at the remote and `push_failed` for the look at its ref. The text of the first blames the bundle or the remote, although the stop was the cause |
 | A push that was ended | The launch is told `push_failed`, never that it was accepted |
 | Git's work on the bundle in the broker's own repository | It is not cut short, but a stop does not wait for it beyond the limit below |
 
@@ -4672,11 +4673,12 @@ of the same limit; the runner is told that the close failed. The 90 seconds begi
 once the broker's control loop has seen the stop, which is normally at once. Two
 things can hold it: an answer that the runner does not read, for ten seconds, and
 the removal of the repository of a launch that has just closed, which is local
-work without a limit of its own. With the ten seconds it is 100 in all, less than
-the 120 Windows allows at preshutdown and the 150 an update waits. While no stop is asked for, a close still waits until the session
-has ended. A session of a
-hanging push normally needs about 25; revoking its token can add 30. If the
-process ends before a token was revoked, the token lapses by itself within an
+work without a limit of its own. With the ten seconds it is 100, less than the 120
+Windows allows at preshutdown and the 150 an update waits. The broker then removes
+the repositories it need not keep, which is local work without a limit too and is
+not in that sum. While no stop is asked for, a close still waits until the session
+has ended. A session of a hanging push normally needs about 25 seconds; revoking
+its token can add 30. If the process ends before a token was revoked, the token lapses by itself within an
 hour, as after a crash.
 
 A push that was ended may still have reached the remote. Its intent says so, and
@@ -4688,7 +4690,9 @@ removes the repository. A push of work in progress has no intent: its ref names
 the commit, so a second push of the same commit finds it there.
 
 The tests use a real Git push to a local repository whose hook does not return,
-or returns in time, and a remote that never answers Git's first question. This has not run on an installed host yet.
+or returns in time, and a remote that never answers Git's first question. No test
+reads the answer over a real pipe after a stop. This has not run on an installed
+host yet.
 
 **State directories.** A missing state directory is made with a protected
 access list for the broker's account, the system and administrators. Every
