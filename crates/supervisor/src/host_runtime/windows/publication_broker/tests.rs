@@ -62,10 +62,24 @@ fn only_an_implementer_launch_with_a_task_may_publish() {
 fn the_gate_passes_only_a_current_launch_and_tells_it_no_reason() {
     let (current, asked) = broker(Verdict::Current);
     assert_eq!(current.gate("l", "t"), Ok(()));
-    let (lost, _) = broker(Verdict::Refused(r"pipe \\.\pipe\x is gone".into()));
-    let refusal = lost.gate("l", "t").unwrap_err();
-    assert_eq!(refusal.code, RefusalCode::NotAuthorized);
-    assert!(!refusal.message.contains("pipe"), "{}", refusal.message);
+    let why = || r"pipe \\.\pipe\x is gone".to_owned();
+    for (verdict, code, told) in [
+        (
+            Verdict::Refused(why()),
+            RefusalCode::NotAuthorized,
+            "does not authorize",
+        ),
+        (
+            Verdict::Unchecked(why()),
+            RefusalCode::Internal,
+            "could not check",
+        ),
+    ] {
+        let refusal = broker(verdict).0.gate("l", "t").unwrap_err();
+        assert_eq!(refusal.code, code);
+        assert!(refusal.message.contains(told), "{}", refusal.message);
+        assert!(!refusal.message.contains("pipe"), "{}", refusal.message);
+    }
     assert_eq!(asked.asked.load(Ordering::SeqCst), 1);
 }
 

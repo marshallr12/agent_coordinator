@@ -680,6 +680,19 @@ fn a_stop_ends_a_read_for_new_work_that_is_never_answered() {
 }
 
 #[test]
+fn a_read_of_an_attempt_that_is_never_answered_ends_at_its_limit() {
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let api = ServiceApi::of_origin(&format!("https://{}", silent.local_addr().unwrap()));
+    let (began, patience) = (Instant::now(), Duration::from_millis(300));
+    let given_up = api.task_within("p1", "t1", patience).unwrap_err();
+    assert_eq!(
+        given_up.to_string(),
+        "the service did not answer within 300ms"
+    );
+    assert!(began.elapsed() < Duration::from_secs(5));
+}
+
+#[test]
 fn a_reviewer_credential_that_cannot_be_used_refuses_without_quoting_it() {
     let dir = tempfile::tempdir().unwrap();
     let settings = with_implementer(&dir);

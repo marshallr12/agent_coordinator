@@ -217,6 +217,17 @@ impl Api for ServiceApi {
         self.runtime.block_on(call)
     }
 
+    /// After a stop it has [`LATE_READ`] at most.
+    fn task_within(&self, project: &str, task: &str, patience: Duration) -> Result<Value> {
+        let path = format!("/api/v1/projects/{project}/tasks/{task}");
+        let call = async {
+            let read = crate::shadow::get_data(&self.client, &path, &[]);
+            let answer = tokio::time::timeout(patience, read).await;
+            answer.map_err(|_| anyhow!("the service did not answer within {patience:?}"))?
+        };
+        self.within(&self.interrupt.closing(LATE_READ), call)
+    }
+
     /// Looks through the pages of the service's projects for `project`.
     fn project(&self, project: &str) -> Result<Value> {
         let mut query = vec![("limit", "200".to_owned())];
