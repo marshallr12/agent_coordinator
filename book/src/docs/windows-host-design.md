@@ -5994,6 +5994,9 @@ host idle until someone restarted it (seen in
 [step 8j](#step-8j-the-blockers-of-step-8h-run-2026-12-29)). The change is
 tested with a stand-in for the CLI; it has not run on an installed host yet.
 
+A session file that the CLI cannot read or write for the moment is reported like a
+lost answer, so it is tried again at each poll too, and each try is in the log.
+
 Any other failure counts: after five of them the host claims nothing until it is
 restarted, and has five more tries then. A CLI of another build than the service
 wants is such a failure, since it sends nothing: the host goes on after its
