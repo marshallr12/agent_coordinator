@@ -7738,8 +7738,8 @@ async fn a_canceled_sent_back_revert_takes_no_retried_candidate() {
     let (status, v) = revert_candidate(&f, &i, &p, &revert, body.clone()).await;
     assert_eq!(status, StatusCode::OK, "{v}");
     let first = v["data"]["candidate_submission_id"].clone();
-    // Under review the revert is protected.
-    let (status, v) = revert_action(&f, &f.c, (&p, &revert), "cancel").await;
+    // Under review the revert cannot be archived; only cancel closes queued work.
+    let (status, v) = revert_action(&f, &f.admin, (&p, &revert), "archive").await;
     let expected = (StatusCode::CONFLICT, json!("task_workflow_protected"));
     assert_eq!(refusal(status, &v), expected, "{v}");
     let (status, v) = conflict_revise(&f, &i, &p, &first, None).await;
@@ -10285,5 +10285,415 @@ async fn input_observations_are_integrator_only_bounded_and_upserted_per_target(
     assert_eq!(
         (status, v["error"]["code"].clone()),
         (StatusCode::CONFLICT, json!("integration_owned_by_agents"))
+    );
+}
+
+// ---- Cancel closes queued review and integration work --------------------------------------------
+
+/// Cancels `t` as `c` at its current revision.
+async fn cancel(f: &Fixture, c: &Caller, p: &str, t: &Value) -> (StatusCode, Value) {
+    revert_action(f, c, (p, t), "cancel").await
+}
+
+/// A general task by `f.a` waiting for its agent review.
+async fn waiting_review(f: &Fixture, p: &str, title: &str) -> (Value, Value) {
+    let t = f.task(p, "general", title).await;
+    let owner = f.claim(&f.a, p, &t, 1).await;
+    let submitted = f
+        .submit(&f.a, p, &t, &owner, "general", 1, None, None, None, None)
+        .await;
+    assert_eq!(submitted["work_status"], "waiting_review");
+    (t, submitted)
+}
+
+/// Asserts canceling `t` is refused with `details.cause`, leaving the task open
+/// and its activities as they were.
+async fn assert_cancel_refused(f: &Fixture, p: &str, t: &Value, cause: &str) {
+    let before = activity_states(f, t).await;
+    let (status, v) = cancel(f, &f.admin, p, t).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{cause}: {v}");
+    assert_eq!(v["error"]["code"], "task_workflow_protected", "{v}");
+    assert_eq!(v["error"]["details"]["cause"], cause, "{v}");
+    assert_eq!(fresh_task(f, p, t).await["lifecycle"], "open");
+    assert_eq!(activity_states(f, t).await, before);
+}
+
+/// Each activity of subject `t`: kind, state, cancel code, cancel detail and the
+/// activity task's lifecycle.
+async fn activity_states(
+    f: &Fixture,
+    t: &Value,
+) -> Vec<(String, String, Option<String>, Option<String>, String)> {
+    sqlx::query_as("SELECT wa.kind,wa.state,wa.cancel_code,wa.cancel_detail,at.lifecycle FROM workflow_activities wa JOIN tasks at ON at.id=wa.activity_task_id WHERE wa.subject_task_id=? ORDER BY wa.kind,wa.slot")
+        .bind(t["id"].as_str().unwrap())
+        .fetch_all(&f.state.pool)
+        .await
+        .unwrap()
+}
+
+/// Asserts `t` was canceled in one step: every unfinished activity is canceled
+/// with the reason, nothing can be claimed, and the history can still be read.
+async fn assert_canceled_with_history(f: &Fixture, p: &str, t: &Value, submitted: &Value) {
+    let states = activity_states(f, t).await;
+    assert!(!states.is_empty());
+    for (kind, state, code, detail, lifecycle) in states {
+        if state == "completed" {
+            continue;
+        }
+        assert_eq!(state, "canceled", "{kind}");
+        assert_eq!(code.as_deref(), Some("task_canceled"), "{kind}");
+        assert_eq!(detail.as_deref(), Some("not needed"), "{kind}");
+        assert_eq!(lifecycle, "canceled", "{kind}");
+    }
+    assert_eq!(held_holds(f, p).await, 0);
+    for a in submitted["activities"].as_array().unwrap() {
+        let (status, v) = f.claim_activity(&f.b, p, a, 1, 0).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{v}");
+    }
+    let shown = fresh_task(f, p, t).await;
+    assert_eq!(shown["lifecycle"], "canceled", "{shown}");
+    assert_eq!(shown["work_status"], "canceled", "{shown}");
+    assert!(shown["archived_at"].is_string(), "{shown}");
+    assert_eq!(shown["eligible_to_claim"], false, "{shown}");
+    let event = &shown["lifecycle_events"][0];
+    assert_eq!(event["action"], "canceled", "{shown}");
+    assert_eq!(event["reason"], "not needed", "{shown}");
+
+    let path = format!("/api/v1/projects/{p}/tasks/{}", t["id"].as_str().unwrap());
+    let (status, v) = f
+        .call(&f.a, "GET", &format!("{path}/workflow"), json!({}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let workflow = &v["data"];
+    assert_eq!(workflow["submission"]["id"], submitted["submission"]["id"]);
+    assert_eq!(workflow["work_status"], "canceled", "{v}");
+    assert_eq!(workflow["next_actions"], json!([]), "{v}");
+    assert_eq!(
+        workflow["activities"].as_array().unwrap().len(),
+        submitted["activities"].as_array().unwrap().len()
+    );
+    for kind in ["submissions", "reviews", "events"] {
+        let (status, v) = f
+            .call(
+                &f.a,
+                "GET",
+                &format!("{path}/history?kind={kind}"),
+                json!({}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{kind}: {v}");
+    }
+}
+
+#[tokio::test]
+async fn cancel_closes_a_task_waiting_for_review_in_one_step() {
+    let f = Fixture::new().await;
+    for kind in ["general", "code"] {
+        let repo = format!("https://example.test/cancel-review-{kind}.git");
+        let p = f.project(&format!("cancel-review-{kind}"), &repo).await;
+        let (t, submitted) = if kind == "general" {
+            waiting_review(&f, &p, "Not wanted").await
+        } else {
+            f.workflow_policy(&p, &repo).await;
+            let t = f.task(&p, "code", "Not wanted").await;
+            let owner = f.claim(&f.a, &p, &t, 1).await;
+            f.checkout(&f.a, &p, &owner, BASE).await;
+            let submitted = f
+                .submit(
+                    &f.a,
+                    &p,
+                    &t,
+                    &owner,
+                    "code",
+                    1,
+                    Some(&repo),
+                    Some(BASE),
+                    Some(CANDIDATE),
+                    Some(TREE),
+                )
+                .await;
+            (t, submitted)
+        };
+        // Archive, delete and delivered-externally keep their guard.
+        for action in ["archive", "delete"] {
+            let (status, v) = revert_action(&f, &f.admin, (&p, &t), action).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{action}: {v}");
+            assert_eq!(v["error"]["code"], "task_workflow_protected", "{v}");
+        }
+        let revision = fresh_task(&f, &p, &t).await["revision"].clone();
+        let external = json!({"expected_revision":revision,"delivered_revision":RESULT,"target_branch":"main","reason":"shipped","checks":[{"identity":"workspace-tests","conclusion":"success"}]});
+        let path = format!(
+            "/api/v1/projects/{p}/tasks/{}/complete-external",
+            t["id"].as_str().unwrap()
+        );
+        let (status, v) = f.call(&f.admin, "POST", &path, external).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{v}");
+        assert_eq!(v["error"]["code"], "task_workflow_protected", "{v}");
+
+        let (status, v) = cancel(&f, &f.admin, &p, &t).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(v["data"]["lifecycle"], "canceled", "{v}");
+        assert_eq!(v["data"]["archived"], true, "{v}");
+        assert_canceled_with_history(&f, &p, &t, &submitted).await;
+    }
+}
+
+#[tokio::test]
+async fn cancel_closes_a_task_waiting_for_integration_in_one_step() {
+    let f = Fixture::new().await;
+    // An approved candidate whose integration is queued: the review stays readable.
+    let repo = "https://example.test/cancel-approved.git";
+    let p = f.project("cancel-approved", repo).await;
+    f.workflow_policy(&p, repo).await;
+    let t = f.task(&p, "code", "Approved and not wanted").await;
+    let owner = f.claim(&f.a, &p, &t, 1).await;
+    f.checkout(&f.a, &p, &owner, BASE).await;
+    let submitted = f
+        .submit(
+            &f.a,
+            &p,
+            &t,
+            &owner,
+            "code",
+            1,
+            Some(repo),
+            Some(BASE),
+            Some(CANDIDATE),
+            Some(TREE),
+        )
+        .await;
+    let review = activity(&submitted, "agent_review");
+    let (status, claimed) = f.claim_activity(&f.b, &p, review, 1, 1).await;
+    assert_eq!(status, StatusCode::OK, "{claimed}");
+    let body = json!({"generation":claimed["data"]["attempt"]["generation"],"submission_id":review["submission_id"],"decision":"approved","summary":"Reviewed exact evidence","findings":[]});
+    let path = activity_path(&p, review, "review");
+    let (status, approved) = f.call(&f.b, "POST", &path, body).await;
+    assert_eq!(status, StatusCode::OK, "{approved}");
+    assert_eq!(approved["data"]["work_status"], "waiting_integration");
+    let (status, v) = cancel(&f, &f.admin, &p, &t).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_canceled_with_history(&f, &p, &t, &approved["data"]).await;
+    let path = format!(
+        "/api/v1/projects/{p}/tasks/{}/workflow",
+        t["id"].as_str().unwrap()
+    );
+    let (_, v) = f.call(&f.a, "GET", &path, json!({})).await;
+    assert!(
+        v["data"]["activities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["review"]["decision"] == "approved"),
+        "{v}"
+    );
+
+    // The integrator's queue drops the candidate and refuses a result for it.
+    let (p, t, integration, i) = integrator_task(&f, "cancel-integrator").await;
+    let (status, v) = cancel(&f, &f.admin, &p, &t).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(integrator_queue(&f, &i, &p).await["items"], json!([]));
+    let body = result_body(integration["submission_id"].as_str().unwrap(), T0, R);
+    let (status, v) = integrator_post(&f, &i, &p, "results", body).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{v}");
+
+    // A publication reconciled as not published leaves a queued replacement that
+    // holds the target; cancel closes it and releases the hold.
+    let (p, t, submitted) = code_integration(&f, "cancel-reconciled", "cancel-reconciled").await;
+    let integration = activity(&submitted, "integration").clone();
+    publication_intent_for(&f, &p, &integration).await;
+    let body = json!({"submission_id":integration["submission_id"],"disposition":"not_published","observed_target_revision":BASE,"observed_target_tree":BASE_TREE,"evidence":"publisher stopped; target unchanged"});
+    let path = activity_path(&p, &integration, "publication-reconciliation");
+    let (status, v) = f.call(&f.admin, "POST", &path, body).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(held_holds(&f, &p).await, 1);
+    let (status, v) = cancel(&f, &f.admin, &p, &t).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(held_holds(&f, &p).await, 0);
+    assert!(
+        activity_states(&f, &t)
+            .await
+            .iter()
+            .all(|a| a.1 == "canceled")
+    );
+}
+
+/// Claims `integration` as `f.c` and records a publication intent; returns the
+/// attempt.
+async fn publication_intent_for(f: &Fixture, p: &str, integration: &Value) -> Value {
+    let (status, claimed) = f.claim_activity(&f.c, p, integration, 2, 1).await;
+    assert_eq!(status, StatusCode::OK, "{claimed}");
+    let attempt = claimed["data"]["attempt"].clone();
+    f.checkout(&f.c, p, &attempt, CANDIDATE).await;
+    let body = json!({"generation":attempt["generation"],"submission_id":integration["submission_id"],"observed_target_revision":BASE,"observed_target_tree":BASE_TREE,"result_revision":RESULT,"result_tree":RESULT_TREE});
+    let path = activity_path(p, integration, "publication-intent");
+    let (status, v) = f.call(&f.c, "POST", &path, body).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    attempt
+}
+
+#[tokio::test]
+async fn cancel_is_refused_while_review_work_is_held_and_names_the_cause() {
+    let f = Fixture::new().await;
+    let p = f
+        .project("cancel-held", "https://example.test/cancel-held.git")
+        .await;
+    // A live attempt.
+    let t = f.task(&p, "general", "Being worked on").await;
+    f.claim(&f.a, &p, &t, 1).await;
+    let (status, v) = cancel(&f, &f.admin, &p, &t).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{v}");
+    assert_eq!(v["error"]["code"], "task_attempt_protected", "{v}");
+
+    // A review activity is canceled only with its task.
+    let (t, submitted) = waiting_review(&f, &p, "Held review").await;
+    let review = activity(&submitted, "agent_review");
+    let activity_task = json!({"id":review["activity_task_id"]});
+    let (status, v) = cancel(&f, &f.admin, &p, &activity_task).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{v}");
+    assert_eq!(v["error"]["details"]["cause"], "workflow_activity", "{v}");
+
+    // A claimed review, and then the same one with its lease lapsed.
+    let (status, v) = f.claim_activity(&f.b, &p, review, 1, 0).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_cancel_refused(&f, &p, &t, "activity_claimed").await;
+    f.clock.0.fetch_add(600_000, Ordering::SeqCst);
+    assert_cancel_refused(&f, &p, &t, "activity_needs_recovery").await;
+}
+
+#[tokio::test]
+async fn cancel_is_refused_once_a_publication_may_have_happened() {
+    let f = Fixture::new().await;
+    // A claimed integration, then its publication intent.
+    let (p, t, submitted) = code_integration(&f, "cancel-intent", "cancel-intent").await;
+    let integration = activity(&submitted, "integration").clone();
+    let (status, claimed) = f.claim_activity(&f.c, &p, &integration, 2, 1).await;
+    assert_eq!(status, StatusCode::OK, "{claimed}");
+    assert_cancel_refused(&f, &p, &t, "activity_claimed").await;
+
+    let (p, t, submitted) = code_integration(&f, "cancel-intended", "cancel-intended").await;
+    let integration = activity(&submitted, "integration").clone();
+    let attempt = publication_intent_for(&f, &p, &integration).await;
+    assert_cancel_refused(&f, &p, &t, "publication_intent").await;
+    // The publisher reports that it does not know what happened.
+    let body = json!({"generation":attempt["generation"],"submission_id":integration["submission_id"],"publication_state":"uncertain","observed_target_revision":BASE,"result_revision":RESULT,"result_tree":RESULT_TREE,"check_job_ids":[],"summary":"connection lost during push"});
+    let path = activity_path(&p, &integration, "integration-result");
+    let (status, v) = f.call(&f.c, "POST", &path, body).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_cancel_refused(&f, &p, &t, "publication_unknown").await;
+    // A moved target does not settle whether the change landed.
+    let body = json!({"submission_id":integration["submission_id"],"disposition":"target_moved","observed_target_revision":CANDIDATE,"observed_target_tree":TREE,"evidence":"target holds another commit"});
+    let path = activity_path(&p, &integration, "publication-reconciliation");
+    let (status, v) = f.call(&f.admin, "POST", &path, body).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_cancel_refused(&f, &p, &t, "publication_unknown").await;
+
+    // The integrator holds push authority, also after a human reopen.
+    let (p, t, integration, i) = integrator_task(&f, "cancel-authority").await;
+    let submission = integration["submission_id"].clone();
+    let result = authorized(&f, &i, &p, &submission, T0).await;
+    assert_cancel_refused(&f, &p, &t, "publication_unknown").await;
+    let path = format!(
+        "/api/v1/projects/{p}/tasks/{}/workflow/reopen",
+        t["id"].as_str().unwrap()
+    );
+    let body = json!({"submission_id":submission,"reason":"Stop this"});
+    let (status, v) = f.call(&f.admin, "POST", &path, body).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_cancel_refused(&f, &p, &t, "publication_unknown").await;
+    let (status, v) = observe(&f, &i, &p, &result, T0, "equal_t0").await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let (status, v) = cancel(&f, &f.admin, &p, &t).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+}
+
+#[tokio::test]
+async fn a_review_claim_racing_a_cancel_has_exactly_one_winner() {
+    let f = Fixture::new().await;
+    let p = f
+        .project("cancel-race", "https://example.test/cancel-race.git")
+        .await;
+    f.ack(&f.b, &p, 1).await;
+    for round in 0..8 {
+        let (t, submitted) = waiting_review(&f, &p, &format!("Race {round}")).await;
+        let review = activity(&submitted, "agent_review");
+        let revision = fresh_task(&f, &p, &t).await["revision"].clone();
+        let claim_path = activity_path(&p, review, "claim");
+        let claim_body = json!({"expected_submission_id":review["submission_id"],"expected_project_policy_revision":1,"expected_workflow_policy_revision":0});
+        let cancel_path = format!(
+            "/api/v1/projects/{p}/tasks/{}/cancel",
+            t["id"].as_str().unwrap()
+        );
+        let cancel_body = json!({"expected_revision":revision,"reason":"not needed"});
+        let ((claimed, claim), (canceled, cancel)) = tokio::join!(
+            f.call(&f.b, "POST", &claim_path, claim_body),
+            f.call(&f.admin, "POST", &cancel_path, cancel_body),
+        );
+        let states = activity_states(&f, &t).await;
+        if claimed == StatusCode::OK {
+            assert_eq!(canceled, StatusCode::CONFLICT, "{cancel}");
+            assert_eq!(cancel["error"]["details"]["cause"], "activity_claimed");
+            assert_eq!(states[0].1, "active");
+        } else {
+            assert_eq!(claimed, StatusCode::CONFLICT, "{claim}");
+            assert_eq!(canceled, StatusCode::OK, "{cancel}");
+            assert_eq!(states[0].1, "canceled");
+        }
+    }
+}
+
+#[tokio::test]
+async fn cancel_of_a_waiting_task_keeps_the_actor_rules() {
+    let f = Fixture::new().await;
+    let p = f
+        .project("cancel-actors", "https://example.test/cancel-actors.git")
+        .await;
+    // An agent may cancel an agent-origin task, the author's included.
+    let (t, _) = waiting_review(&f, &p, "Agent origin").await;
+    sqlx::query("UPDATE tasks SET origin='agent' WHERE id=?")
+        .bind(t["id"].as_str().unwrap())
+        .execute(&f.state.pool)
+        .await
+        .unwrap();
+    let (status, v) = cancel(&f, &f.c, &p, &t).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+
+    // A human-origin task needs the human, or the delegation.
+    let (t, _) = waiting_review(&f, &p, "Human origin").await;
+    let (status, v) = cancel(&f, &f.c, &p, &t).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{v}");
+    assert_eq!(v["error"]["details"]["gate"], "task_cancel", "{v}");
+    assert_eq!(activity_states(&f, &t).await[0].1, "queued");
+    let change = json!({"expected_revision":1,"review_mode":"agent","recovery_mode":"agent","lease_seconds":600,"rules":"","agent_rule_editing":true,"automatic_integration":true});
+    let path = format!("/api/v1/projects/{p}/policy");
+    let (status, v) = f.call(&f.admin, "PATCH", &path, change).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let (status, v) = cancel(&f, &f.c, &p, &t).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+
+    // A revert under review: the reverted work's author is not independent;
+    // another agent cancels it.
+    let (p, t, result, i) = published_subject(&f, "cancel-revert").await;
+    let revert = reverted(&f, &f.b, &p, &result, ("defect", json!("tip fails"))).await;
+    let body = candidate_body(R, &candidate(0xfeed));
+    let (status, v) = revert_candidate(&f, &i, &p, &revert, body).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let (status, v) = cancel(&f, &f.a, &p, &revert).await;
+    let expected = (StatusCode::CONFLICT, json!("revert_author_conflict"));
+    assert_eq!(refusal(status, &v), expected, "{v}");
+    assert!(
+        activity_states(&f, &revert)
+            .await
+            .iter()
+            .all(|a| a.1 == "queued")
+    );
+    let (status, v) = cancel(&f, &f.c, &p, &revert).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(fresh_task(&f, &p, &t).await["reverted_by"], Value::Null);
+    assert_eq!(integrator_queue(&f, &i, &p).await["reverts"], json!([]));
+    assert!(
+        activity_states(&f, &revert)
+            .await
+            .iter()
+            .all(|a| a.1 == "canceled")
     );
 }

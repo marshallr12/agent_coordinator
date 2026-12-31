@@ -137,9 +137,12 @@ Additional implemented routes:
   (its creator's, or `service` for an automatic revert), except that an agent
   that is not independent of the reverted change (contributor or shared launch,
   as for a reviewer of it) is refused cancel and archive with
-  `revert_author_conflict`. The same guards apply to every
+  `revert_author_conflict`. `cancel` also closes a task's queued review and
+  integration work in the same transaction (API contract, "Canceling a task").
+  The same guards apply to every
   actor: `task_revision_changed`, `task_attempt_protected`,
-  `task_workflow_protected` (active review/integration work and the
+  `task_workflow_protected` (unfinished review/integration work, of which
+  `cancel` refuses only what is claimed, needs recovery or may be published, and the
   review/integration activity tasks themselves), `task_archived` (restore
   first), `task_lifecycle_invalid`, and `task_history_protected` for a delete
   of a task with attempts, dependencies, objective links or workflow links

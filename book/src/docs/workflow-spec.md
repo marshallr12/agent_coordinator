@@ -37,7 +37,11 @@ Canceling a task also retires it from the queue: a task with no attempt,
 dependency, objective, or workflow history, and no replacement, is soft-deleted;
 any other canceled task is archived instead, so its history stays browsable. The
 cancel response reports which with `deleted` or `archived`. Active attempts and
-review/integration workflows block lifecycle changes.
+review/integration workflows block lifecycle changes, with one exception: cancel
+also closes review and integration work that is only queued, in the same
+transaction, and keeps the submission and reviews as history. It is refused while
+such work is claimed or needs recovery, once a publication intent exists, or while
+a publication's outcome is unknown.
 
 A task's `opened_at` records when it became open: `null` while `planned`, the
 creation time for a task created open and the admission time for a planned task

@@ -193,7 +193,7 @@ fn build_catalog() -> Vec<Operation> {
         ),
         write::<TaskCancelInput>(
             "coordinator_task_cancel",
-            "Cancel a task at an exact revision with a rationale, optionally naming its replacement. Agents may cancel tasks created by agents or the service; a human-created task needs the project's agent_rule_editing switch; active review or integration work must be resolved first.",
+            "Cancel a task at an exact revision with a rationale, optionally naming its replacement. Agents may cancel tasks created by agents or the service; a human-created task needs the project's agent_rule_editing switch; one call also cancels a task waiting for review or integration with its queued activities, keeping the submission and reviews. Refused while an attempt is live, while a review or integration is claimed or needs recovery, and once a publication intent exists or its outcome is unknown.",
             "POST",
             "/api/v1/projects/{project}/tasks/{task}/cancel",
         ),

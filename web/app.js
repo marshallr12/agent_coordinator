@@ -4320,6 +4320,7 @@
     const completionPending = data.workflow?.submission && data.workflow.phase !== 'revision_needed';
     const ownAttempt = (data.attempts || []).find(item => item.id === task.current_attempt_id);
     // Eligible only when nothing could still change the task: the service refuses the rest with task_attempt_protected, task_workflow_protected or task_lifecycle_invalid.
+    // Cancel is the exception: it closes review and integration work that is only queued.
     const activeWorkflow = (data.workflow?.activities || []).some(activity => ['queued','active','recovery_required'].includes(activity.status)) || ['review','integration'].includes(data.workflow?.phase);
     // Every button closes over the task, so they are rebuilt together, and only when something they use changed.
     const context = sig(pick(task, TASK_ACTION_FIELDS), pick(data, ['depends_on', 'dependencies']), Boolean(completionPending), activeWorkflow, ownAttempt && pick(ownAttempt, ['id', 'owner_id', 'session_id', 'state', 'mode', 'generation']), state.actor?.kind, actorId(), state.actor?.session_id);
@@ -4328,7 +4329,7 @@
       if (task.archived_at) push('restore', () => actionButton('Restore archived task', () => taskLifecycle(task,'restore','Restore this task to the main task queue? Its lifecycle state and history will be preserved.')));
       else {
         if (['open','planned','canceled'].includes(task.lifecycle)) push('archive', () => taskIconButton('Archive task', 'archive', () => taskLifecycle(task,'archive','Archive this task? It will leave the main task queue and remain available in Archived tasks.')));
-        if (['open','planned'].includes(task.lifecycle)) push('cancel', () => taskIconButton('Cancel task', 'cancel', () => taskLifecycle(task,'cancel','Cancel this task? It will be deleted from the task queue, or archived if it has attempt, workflow, objective, or dependency history or a replacement.')));
+        if (['open','planned'].includes(task.lifecycle)) push('cancel', () => taskIconButton('Cancel task', 'cancel', () => taskLifecycle(task,'cancel',`Cancel this task? It will be deleted from the task queue, or archived if it has attempt, workflow, objective, or dependency history or a replacement.${completionPending ? ' Its queued review and integration work is canceled with your reason, and the submission and reviews stay in its history. This is refused while a review or integration is claimed or needs recovery, once a publication intent exists, or while a publication outcome is unknown.' : ''}`)));
         if (['planned','canceled'].includes(task.lifecycle)) push('delete', () => actionButton('Delete task', () => taskLifecycle(task,'delete','Remove this task from task views? This is a soft delete that retains task and audit history. The service refuses if attempts, workflow, objective, or dependency history exist.')));
       }
     }

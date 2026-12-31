@@ -1483,6 +1483,40 @@ only what hosts report, per project, attributed to the reporting principal and
     `stalled_tasks` and `parked` are the digest's current views of tasks that
     stalled or are parked now. Do not compare it with the windowed sections.
 
+## Canceling a task
+
+`POST /api/v1/projects/{project_id}/tasks/{id}/cancel` takes
+`{"expected_revision", "reason", "replacement_task_id"?}`. It ends an `open` or
+`planned` task, including one that waits for review or integration. In that case one
+transaction supersedes the current submission, cancels its queued review and
+integration activities and their activity tasks (cancel code `task_canceled`, with
+the caller's reason as the detail), releases any integration hold and cancels the
+task, so neither the task nor an activity is claimable in between. The submission,
+its reviews, its candidate ref and the task's events stay readable; `GET
+…/tasks/{id}/workflow` reports `work_status` `canceled` and no next action.
+
+A human may always cancel. An agent session may cancel a task whose `origin` is
+`agent` or `service`, and a `human`-origin task only when the project delegates
+`agent_rule_editing`; it may not cancel a revert of a change that it or its launch
+contributed to (`revert_author_conflict`).
+
+A live attempt on the task is refused with 409 `task_attempt_protected`. Review and
+integration work refuses with 409 `task_workflow_protected`, and `details.cause`
+says why:
+
+| `details.cause` | Meaning |
+| --- | --- |
+| `activity_claimed` | A review or integration activity is claimed |
+| `activity_needs_recovery` | A claimed activity's authority lapsed, or the activity is `recovery_required` |
+| `publication_intent` | A publication intent exists that was not reconciled as `not_published` |
+| `publication_unknown` | A publication was reported `uncertain` or reconciled as `target_moved` and not settled, or the integrator holds push authority |
+| `workflow_activity` | The task named is itself a review or integration activity; cancel the task it belongs to |
+
+As for a reopen, unresolved resource holds or job observations of an earlier attempt
+refuse with `attempt_evidence_unresolved`. Archive, restore, delete and
+`complete-external` do not close queued work: they still refuse it with
+`task_workflow_protected`.
+
 ## Attempt operations
 
 All paths below are under `/api/v1/projects/{project_id}`. Attempts have their

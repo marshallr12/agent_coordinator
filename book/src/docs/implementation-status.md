@@ -904,7 +904,8 @@ service-origin revert may be canceled, archived, restored and deleted by an
 agent). Instruction version 12 adds that an agent that contributed to the
 reverted change, or shares a launch with a contributor, is refused canceling or
 archiving the revert (`revert_author_conflict`); an independent agent or a human
-does it. Existing
+does it. Instruction version 13 adds that `cancel` also closes a task's queued
+review and integration work in one step, and when it refuses. Existing
 sessions must fetch and acknowledge the new instructions before new claims.
 
 JSON requests default to 1 MiB and can be configured lower; artifact bytes use a

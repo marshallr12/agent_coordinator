@@ -1293,7 +1293,12 @@ pub async fn workflow_snapshot(
         .iter()
         .filter(|a| a["kind"] == "integration")
         .max_by_key(|a| a["slot"].as_i64().unwrap_or(0));
+    let canceled: bool = sqlx::query_scalar("SELECT lifecycle='canceled' FROM tasks WHERE id=?")
+        .bind(task_id)
+        .fetch_one(&mut *c)
+        .await?;
     let work_status = match phase.as_str() {
+        _ if canceled => "canceled",
         "review" => "waiting_review",
         "revision_needed" => "ready",
         "done" => "done",
@@ -1323,6 +1328,7 @@ pub async fn workflow_snapshot(
     let integration_exemptions =
         crate::integrator_fix::submission_exemptions(c, project, &submission_id).await?;
     let next_actions = match phase.as_str() {
+        _ if canceled => Vec::new(),
         "review" => vec!["Claim and decide each required review activity.".to_owned()],
         "integration" => match integration_blocked["action"].as_str() {
             Some(action) => vec![action.to_owned()],
@@ -1674,6 +1680,133 @@ pub(crate) async fn supersede_submission(
         .await?;
     crate::integrator_reports::close_stale_rerun_reports(c, r.project, r.actor, now).await?;
     crate::revert_rules::restore_awaiting(c, r.task).await
+}
+
+/// A refusal to close a task's review and integration work, naming the cause in
+/// `details.cause`.
+fn cancel_refused(cause: &str, message: &str) -> AppError {
+    AppError::conflict("task_workflow_protected", message).with_details(json!({"cause": cause}))
+}
+
+/// Closes the review and integration work of an open or planned task that is
+/// being canceled, inside the caller's transaction: its current submission is
+/// superseded and the queued activities are canceled with `task_canceled` and
+/// the caller's reason. The submission and its reviews stay as history.
+///
+/// Refused once a publication intent exists or a publication's outcome is not
+/// known, and while an activity is claimed or needs recovery. A review or
+/// integration activity is not canceled by itself, only with its task.
+pub(crate) async fn close_for_cancel(
+    c: &mut SqliteConnection,
+    (project, task): (&str, &str),
+    actor: &str,
+    reason: &str,
+    now: i64,
+) -> Result<(), AppError> {
+    let is_activity: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM workflow_activities WHERE activity_task_id=?")
+            .bind(task)
+            .fetch_one(&mut *c)
+            .await?;
+    if is_activity > 0 {
+        return Err(cancel_refused(
+            "workflow_activity",
+            "This is a review or integration activity. Cancel the task it belongs to.",
+        ));
+    }
+    ensure_nothing_published(c, task).await?;
+    ensure_activities_unclaimed(c, project, task, now).await?;
+    let submission: Option<String> = sqlx::query_scalar("SELECT current_submission_id FROM workflow_subjects WHERE project_id=? AND task_id=? AND phase IN ('review','integration')")
+        .bind(project)
+        .bind(task)
+        .fetch_optional(&mut *c)
+        .await?;
+    let Some(submission) = submission else {
+        return Ok(());
+    };
+    let superseded = Supersede {
+        project,
+        task,
+        submission: &submission,
+        actor,
+        reason,
+        code: Some("task_canceled"),
+        moved_by: None,
+        evidence: None,
+    };
+    supersede_submission(c, &superseded, now).await
+}
+
+/// Refuses closing a task's work once a publication of it may have happened: a
+/// publication intent that was not reconciled as `not_published`, or push
+/// authority the integrator still holds.
+async fn ensure_nothing_published(c: &mut SqliteConnection, task: &str) -> Result<(), AppError> {
+    let intents = sqlx::query("SELECT pr.disposition,r.publication_state FROM workflow_activities wa JOIN publication_intents pi ON pi.activity_id=wa.id LEFT JOIN publication_reconciliations pr ON pr.activity_id=wa.id LEFT JOIN integration_results r ON r.activity_id=wa.id WHERE wa.subject_task_id=? AND (pr.activity_id IS NULL OR pr.disposition!='not_published')")
+        .bind(task)
+        .fetch_all(&mut *c)
+        .await?;
+    let uncertain = intents.iter().any(|intent| {
+        match intent.get::<Option<String>, _>("disposition").as_deref() {
+            Some(disposition) => disposition == "target_moved",
+            None => {
+                intent
+                    .get::<Option<String>, _>("publication_state")
+                    .as_deref()
+                    == Some("uncertain")
+            }
+        }
+    });
+    let pushing: i64 = sqlx::query_scalar("SELECT count(*) FROM integrator_results r JOIN submissions s ON s.id=r.submission_id WHERE s.task_id=? AND r.authority_issued_at IS NOT NULL")
+        .bind(task)
+        .fetch_one(&mut *c)
+        .await?;
+    if uncertain || pushing > 0 {
+        return Err(cancel_refused(
+            "publication_unknown",
+            "The outcome of a publication of this task is not known. It cannot be canceled until the publication is observed or reconciled.",
+        ));
+    }
+    if !intents.is_empty() {
+        return Err(cancel_refused(
+            "publication_intent",
+            "A publication intent exists for this task, so its change may reach the target branch. Finish or reconcile that publication.",
+        ));
+    }
+    Ok(())
+}
+
+/// Refuses closing a task's work while a review or integration activity of it
+/// is claimed or needs recovery.
+async fn ensure_activities_unclaimed(
+    c: &mut SqliteConnection,
+    project: &str,
+    task: &str,
+    now: i64,
+) -> Result<(), AppError> {
+    let rows = sqlx::query("SELECT id,state FROM workflow_activities WHERE subject_task_id=? AND state IN ('active','recovery_required')")
+        .bind(task)
+        .fetch_all(&mut *c)
+        .await?;
+    let mut claimed = false;
+    for row in rows {
+        let lost = row.get::<String, _>("state") == "recovery_required"
+            || activity_value(c, project, &row.get::<String, _>("id"), now).await?["status"]
+                == "recovery_required";
+        if lost {
+            return Err(cancel_refused(
+                "activity_needs_recovery",
+                "A review or integration activity of this task needs recovery. Resolve it before canceling the task.",
+            ));
+        }
+        claimed = true;
+    }
+    if claimed {
+        return Err(cancel_refused(
+            "activity_claimed",
+            "A review or integration activity of this task is claimed. Wait for its owner to finish or release it.",
+        ));
+    }
+    Ok(())
 }
 
 /// Defers an agent revise while the integrator holds push authority for the

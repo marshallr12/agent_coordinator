@@ -193,7 +193,7 @@ pub(crate) fn refusal_hint(code: &str) -> Option<&'static str> {
             "a live attempt owns the task; release or resolve the attempt first"
         }
         "task_workflow_protected" => {
-            "review or integration work is active on this task; resolve it first"
+            "review or integration work holds this task; `cancel` closes work that is only queued (its refusal says whether work is claimed, needs recovery or may be published), other actions need it resolved first"
         }
         "task_archived" => "the task is archived; run `restore` before any other action",
         "task_lifecycle_invalid" => "the task's lifecycle state does not permit this action",

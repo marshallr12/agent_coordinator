@@ -204,8 +204,14 @@ enum Command {
     /// needs the project's agent_rule_editing delegation. A revert task follows
     /// the same rule by its own origin (its creator's, or `service` for an
     /// automatic revert), but an agent that contributed to the reverted change
-    /// is refused with `revert_author_conflict`. Refused while an attempt or
-    /// review/integration work is active.
+    /// is refused with `revert_author_conflict`.
+    ///
+    /// A task waiting for review or integration is canceled in one step: the
+    /// queued activities are canceled with the reason, and the submission and
+    /// reviews stay as history. Refused while an attempt is live
+    /// (`task_attempt_protected`), and with `task_workflow_protected` while a
+    /// review or integration is claimed or needs recovery, once a publication
+    /// intent exists or while a publication's outcome is unknown.
     Cancel(lifecycle::CancelArgs),
     /// Archive a task so it leaves the queue but keeps its records.
     ///

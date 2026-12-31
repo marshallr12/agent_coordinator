@@ -1194,11 +1194,20 @@ refused `cancel` and `archive` of the revert with `revert_author_conflict`: an
 independent agent or a human must do it. Humans may use all four on any task.
 The service also refuses, for every actor: `task_revision_changed` (reload with
 `tasks show`), `task_attempt_protected` (a live attempt owns the task),
-`task_workflow_protected` (review or integration work is active),
+`task_workflow_protected` (review or integration work holds the task),
 `task_archived` (restore the task first), `task_lifecycle_invalid` (the state
 does not permit the action) and `task_history_protected` (`delete` of a task
 with attempts, dependencies, objective links or workflow links: archive it
 instead). The human output adds a one-line hint for each of these codes.
+
+`cancel` also ends a task that waits for review or integration, in one step: the
+queued activities are canceled with your reason, the submission is superseded, and
+the submission, reviews and events stay readable. There is no need to reopen or
+withdraw the submission first, which would make the task claimable in between.
+`cancel` is still refused while a review or integration is claimed or needs
+recovery, once a publication intent exists, or while a publication's outcome is
+unknown; the refusal's message and `details.cause` say which (see the API contract,
+"Canceling a task"). `archive` and `delete` still refuse queued work.
 
 A refusal that only a human can clear carries `details.required_actor: "human"`
 and a `details.gate` name: report it instead of retrying.
