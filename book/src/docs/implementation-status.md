@@ -293,6 +293,14 @@ defined by [PLAN.md](../PLAN.md); this document records current behavior.
   admitted**, the host was uninstalled afterwards, and the parent task stays
   incomplete. See [step 8j](windows-host-design.md#step-8j-the-blockers-of-step-8h-run-2026-12-29).
 
+- Phase 8 step 8k ran what was left of blockers 6, 8 and 9, and the fixes of step
+  8j's findings, on MiniAir on 2026-12-31, on a host installed from `1dbb147`, with
+  30 Claude Code launches. Blocker 9 is shown, and blocker 6 but for two hook events
+  that the owner accepts as not shown. Of blocker 8 twelve cells are left, each with a
+  sign-out, a restart or a power cut, which need the owner there. **No Windows host is
+  admitted**, the host is still installed with its services stopped, and the parent
+  task stays incomplete. See [step 8k](windows-host-design.md#step-8k-blockers-6-8-and-9-and-the-fixes-since-step-8j-2026-12-31).
+
 - Reviewer candidate shells accept both flat harness cwd files and the bounded
   `tmp/claude-UID/cwd-ID` layout. The nested directory is recreated inside the
   isolated tmpfs; the host harness directory stays hidden. Invalid paths,
