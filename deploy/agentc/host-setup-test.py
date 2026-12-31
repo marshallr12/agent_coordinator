@@ -615,10 +615,13 @@ class SysvEgressScript(unittest.TestCase):
 
     def elf_proxy(self, d):
         """A real binary named like the proxy (a copy of sleep), so that its
-        comm is agentc-supervis and /proc/PID/exe names this file."""
+        comm is agentc-supervis and /proc/PID/exe names this file. GNU's sleep
+        is preferred: uutils' (Ubuntu 26.04's sleep) picks its utility by the
+        name it runs as, so a renamed copy exits at once."""
         (d / "bin").mkdir()
         binary = d / "bin" / "agentc-supervisor"
-        shutil.copy(shutil.which("sleep"), binary)
+        shutil.copy(shutil.which("gnusleep") or shutil.which("sleep"), binary)
+        subprocess.run([binary, "0"], check=True)  # the copy still sleeps under this name
         return binary
 
     def simulated_init_script(self, d, start, retry="5"):
