@@ -14,7 +14,7 @@ coordinator loop, first with a probe fixture and then with native Claude
 Code in both roles. The [step 8h report](#step-8h-host-acceptance-report-2026-12-27)
 says, row by row, what the installed host has demonstrated, and
 [step 8j](#step-8j-the-blockers-of-step-8h-run-2026-12-29) what has become of the
-blockers it named; the [step 7d gap report](#step-7d-host-acceptance-gap-report-2026-11-25)
+blockers it named, with [step 8k](#step-8k-blockers-6-8-and-9-and-the-fixes-since-step-8j-2026-12-31) for what was run since; the [step 7d gap report](#step-7d-host-acceptance-gap-report-2026-11-25)
 is the same account from before phase 8. This chapter does
 not claim that a production Windows sandbox is implemented. The
 [current implementation](implementation-status.md) remains authoritative. The
@@ -4075,7 +4075,8 @@ second run worked as expected after it.
 | 8. A full acceptance report | **Not met: this is a blocker report** | Every open row |
 
 **What blocks the parent.** [Step 8j](#step-8j-the-blockers-of-step-8h-run-2026-12-29) ran these on
-2026-12-29 and says what is left of each. As this step left them, each needs a
+2026-12-29 and says what is left of each, and [step 8k](#step-8k-blockers-6-8-and-9-and-the-fixes-since-step-8j-2026-12-31) says what blocks the
+parent now. As this step left them, each needs a
 new run with the host installed, or an owner's decision to accept the row as it
 is:
 
@@ -4221,7 +4222,8 @@ unsupported. Separate Windows service accounts alone do not meet this condition.
 This step runs what [step 8h](#step-8h-host-acceptance-report-2026-12-27) left
 open, on a host installed on MiniAir from one commit. **What is shown here is
 shown at that commit only**; what step 8h showed was shown at `f6b3724`. No
-Windows host is admitted by it.
+Windows host is admitted by it. What it left open of blockers 6, 8 and 9, and the
+fixes of its findings, were run in [step 8k](#step-8k-blockers-6-8-and-9-and-the-fixes-since-step-8j-2026-12-31); the tables below say how things stood here.
 
 **The host.** Release build of `eb4e64b8d7b77533d3a43aad1154903cc40d3b91`,
 SHA-256 `0722eba2e29ebf74d20e9f306d21769536dde87948cd155937b374add6bcc871`,
@@ -4276,7 +4278,8 @@ installed host takes a new approval.
 while the thing it was aimed at was open: a provider request (inferred from the
 launch's last event, a tool's result, and the broker's open connection), the
 broker's `git push`, the CLI's hand-in or the CLI's verdict, the last three held
-still for the strike. In none was a task claimed before the
+still for the strike. **For seven crashes the open request is not borne out** by the
+launch's own events, see [step 8k](#step-8k-blockers-6-8-and-9-and-the-fixes-since-step-8j-2026-12-31). In none was a task claimed before the
 attempt before it was released (every claim in the ledger was held against the
 release before it), and the service holds one submission and one decision for
 each canary task that was handed in. The canary repository's `main` never moved.
@@ -4304,7 +4307,7 @@ each canary task that was handed in. The canary repository's `main` never moved.
 pipe was the old broker's. It spends its retries, about three minutes, and ends.
 This fails closed and costs the launch. After the publication broker's crash the
 open hand-in failed, and the launch ended 46 seconds before the broker was back,
-so for that broker it was not seen.
+so for that broker it was not seen here; [step 8k](#step-8k-blockers-6-8-and-9-and-the-fixes-since-step-8j-2026-12-31) shows the same for it.
 
 **Windows restarts each service twice in 24 hours and then leaves it
 stopped**, as the installer sets it. The rounds used that up: from the third
@@ -4325,12 +4328,12 @@ Windows' own restart is shown for at most the first two crashes of a service.
 
 | Finding | Task |
 | --- | --- |
-| The runner's own messages reach no file, and the release of a launch that a limit ended says only that it exited with code 1. The supervisor's ledger names the limit | `d50b8d1f`, changed since; not yet run on an installed host |
-| While a runner stays stopped, the supervisor renews the lease of the launch that died with it, 15 minutes here, until someone starts the runner or the budget is spent | `f1347402`, [changed since](#a-runner-that-stays-stopped-2026-12-29); not yet run on an installed host |
-| A reviewer's launch that outlives a supervisor crash runs on unwatched and without a budget; its verdict is lost and its directories stay until the runner starts again, more than a second after its stop. [Step 8d](#step-8d-the-provider-harness-driver-2026-12-12) lists this as open; it was seen here for the first time | `766582d1`, [changed since](#a-reviewers-launch-that-was-left-2026-12-29); not yet run on an installed host |
-| A release that never reached the service uses up one of the five tries. When a launch ends during a longer loss, the host gives up within two minutes and does nothing more until someone restarts it, also when the network is back | `fd3697fa`, changed since; not yet run on an installed host |
-| A push that hangs keeps the publication broker from stopping. An update and its undo then give up after 150 s each, with the other services stopped, until they are run again after the push has ended. The hang was the kit's doing | `63fe317c`, [changed since](#a-push-that-hangs-at-a-stop-2026-12-29); not yet run on an installed host |
-| The publication broker waits one second for the supervisor to confirm an attempt, and the supervisor asks the coordinator first. Three hand-ins of one launch were refused so while the attempt was current, and its finished work was lost to the next launch | `5d26be38`, changed since; not yet run on an installed host |
+| The runner's own messages reach no file, and the release of a launch that a limit ended says only that it exited with code 1. The supervisor's ledger names the limit | `d50b8d1f`, changed since; run on an installed host in [step 8k](#step-8k-blockers-6-8-and-9-and-the-fixes-since-step-8j-2026-12-31), in part |
+| While a runner stays stopped, the supervisor renews the lease of the launch that died with it, 15 minutes here, until someone starts the runner or the budget is spent | `f1347402`, [changed since](#a-runner-that-stays-stopped-2026-12-29); run on an installed host in [step 8k](#step-8k-blockers-6-8-and-9-and-the-fixes-since-step-8j-2026-12-31), in part |
+| A reviewer's launch that outlives a supervisor crash runs on unwatched and without a budget; its verdict is lost and its directories stay until the runner starts again, more than a second after its stop. [Step 8d](#step-8d-the-provider-harness-driver-2026-12-12) lists this as open; it was seen here for the first time | `766582d1`, [changed since](#a-reviewers-launch-that-was-left-2026-12-29); run on an installed host in [step 8k](#step-8k-blockers-6-8-and-9-and-the-fixes-since-step-8j-2026-12-31), in part |
+| A release that never reached the service uses up one of the five tries. When a launch ends during a longer loss, the host gives up within two minutes and does nothing more until someone restarts it, also when the network is back | `fd3697fa`, changed since; run on an installed host in [step 8k](#step-8k-blockers-6-8-and-9-and-the-fixes-since-step-8j-2026-12-31), in part |
+| A push that hangs keeps the publication broker from stopping. An update and its undo then give up after 150 s each, with the other services stopped, until they are run again after the push has ended. The hang was the kit's doing | `63fe317c`, [changed since](#a-push-that-hangs-at-a-stop-2026-12-29); run on an installed host in [step 8k](#step-8k-blockers-6-8-and-9-and-the-fixes-since-step-8j-2026-12-31), in part |
+| The publication broker waits one second for the supervisor to confirm an attempt, and the supervisor asks the coordinator first. Three hand-ins of one launch were refused so while the attempt was current, and its finished work was lost to the next launch | `5d26be38`, changed since; run on an installed host in [step 8k](#step-8k-blockers-6-8-and-9-and-the-fixes-since-step-8j-2026-12-31), in part |
 | Before one reviewer's clone of a tool round the supervisor waited 8.6 minutes (`attack-2`); the same step took under 2 seconds elsewhere (`NOTE-delay.txt`). New Defender signatures had been installed at that time, and the wait ended about when another script of the kit asked the supervisor to stop. The cause was not found | None |
 
 **Faults of the kit.** Some logs say something that is not so, or end with a
@@ -4384,6 +4387,141 @@ sanitized copy: the owner's names are replaced and the programs left out (their
 SHA-256 are in `BINARIES.txt`). Kit and copy were searched for both coordinator
 credentials, both provider tokens and the push App's key: no match, and each
 control found its secret (`secret-scan.txt`).
+
+#### Step 8k: blockers 6, 8 and 9 and the fixes since step 8j (2026-12-31)
+
+This step runs what [step 8j](#step-8j-the-blockers-of-step-8h-run-2026-12-29)
+left open and could be run with nobody at the machine. **What its rounds show is
+shown at one commit only**, `1dbb147`. What rests on step 8j was shown at `eb4e64b`
+and was not run again: the other blockers, the reviewer's launch of blocker 6, and
+the cells of blocker 8 that only step 8j has. No Windows host is admitted by it.
+
+**The host.** Release build of `1dbb1475fb8a3c42d4b78cb1967f58bb138868a1`,
+SHA-256 `d7cbb6d1c35ad3e130296c7644f5b7d3fb37123d2e0f3aca7d1ef046ea1f2e4e`,
+installed once on MiniAir on 2026-12-31 at 2:01 am EST (07:01 UTC), with real
+coordinator credentials, provider tokens and the push App's key. The service
+profiles that the uninstall of 2026-12-29 had left were still loaded: Windows had
+not been restarted since. The install went through all the same, a second
+`install` changed nothing, and `pin-tools` and `check-tools` passed. The
+coordinator ran `efbd8ea`.
+
+**Launches.** 30 real Claude Code launches (2.1.326) of the 40 the owner had
+approved. Each row below names its round.
+
+**The owner's decisions.** On 2026-12-30: one run of Claude outside the host as a
+control for the hooks, and no event that needs somebody there. On 2026-12-31: the
+install above without a restart, updates, and candidate branches; **the hook events
+SubagentStop and Notification are accepted as not shown** (blocker 6); the twelve
+cells of blocker 8 with a sign-out, a restart or a power cut **wait until the owner
+is back on 2027-01-02**, and are neither shown nor accepted; the host stays
+installed, with its services stopped, until then.
+
+| Blocker | State | What was seen |
+| --- | --- | --- |
+| 6. The hooks | Shown for six events, the launch at `eb4e64b` only; two accepted as not shown | The control, on 2026-12-30: the same Claude build outside the host, with the settings file that round `candidate` of step 8j had planted and project settings on, left marks for SessionStart, UserPromptSubmit, PreToolUse, PostToolUse, SubagentStop, Stop and SessionEnd (`hook-control`). So these hooks work, and in the reviewer's launch of `candidate`, on the host at `eb4e64b`, which made tool calls and ended, none left a mark. No launch with planted hooks ran at `1dbb147`. That a launch of that role can write to the place of the marks comes from the attack rounds. The reviewer has no tool that starts a subagent; Notification occurred in neither |
+| 8. Crashes and interruptions with real work | **In part** | See the next two tables. Not run: a sign-out, a restart and a power cut, each during a request, a push and a hand-in and aimed at a reviewer's launch (twelve cells). Run by step 8j, but not shown to have hit an open request: seven crashes |
+| 9. A loss that the brokers' traffic meets | Shown | What step 8j lacked: the launch ended 646 s before the network was back. The host asked again at each poll, recovered its attempt 33 s after the network was back and claimed the task again 66 s later, by the supervisor that had run all the time (`lapse-4`) |
+
+**The interruptions.** The hand-in, the verdict and the push were held still for
+the strike, as in step 8j. For a provider request step 8j took the launch's last
+event, a tool's result, and the broker's open connection as the sign. **That is not
+enough**: a launch can call two tools at once, and in `publication-4`, `broker-4` and
+`update-4` its own events show that a second call was still under way; those strikes
+stand below as "while it worked". For "during a request" the harness was held still
+when every call had its result and no answer had reached it, and the strike came
+then (`publication-open-4`, `update-open-4`). Step 8j's strikes are looked at again
+below. In no round was a task
+claimed before the attempt before it was released or recovered, and the service
+holds one submission and one decision for each canary task. The canary repository's
+`main` never moved.
+
+| Struck | Implementer | Reviewer |
+| --- | --- | --- |
+| Egress broker | While the hand-in was open: it reached the service (`lapse-4`) | While the verdict was open: it reached the service (`lapse-4`) |
+| Publication broker | During a request: the launch went on, but its hand-in failed, for its push pipe was gone. Nothing was published; it saved a checkpoint and ended, and the next launch did the task (`publication-open-4`). While it worked: the same, once with the broker away until the launch had ended (`publication-4`), and once with the broker started again by hand after two seconds, where three hand-ins failed all the same, for the pipe was the old broker's (`broker-4`). While the hand-in was open, after its push: it reached the service (`publication-4`) | Has none |
+| An ordinary update, and the return from it | During a request, while it worked and during a push: the push and the hand-in got through while the supervisor was stopping, and then the program was replaced (`update-open-4`, `update-4`, `push-4`). During the hand-in, after the push had been accepted: the hand-in got through in the same way (`hand-in-4`). In `update-4` the harness was ended after its hand-in; in the others it ended by itself | While the verdict was open: it reached the service (`publication-4`). A review that was being prepared went back and was taken again (`update-4`, `push-4`, `hand-in-4`, `update-open-4`) |
+| An update during a push that never ends | The update went to its end in about 90 s with the push still held; the push was ended and answered `connection_failed`, the attempt was released, and the next launch did the task (`left-4`) | Has none |
+| No network for the supervisor and both brokers, 120 s, from the open hand-in or verdict on | The hand-in failed. The CLI kept the request, and refused the launch's later changes and the supervisor's renewals until it was settled. The launch ended and said that nothing was submitted. Then the host sent the kept request again, and the service holds one submission (`left-4`) | The verdict failed and was not sent again. The review was taken again when its lease had run out, and decided 8 minutes 20 s after the network was back, by a second launch (`verdict-4`) |
+
+**Step 8j's strikes "during a request", looked at again.** They used the sign that is
+not enough. Each launch's own events were read for what it had open at the strike
+(`step8j-moments.txt`). "Open" means that no call was under way and no whole answer
+had come, or that more of the same answer came after the strike. "Not shown" means
+that a tool call was under way and nothing more of that answer came: the request may
+have been open or over. What the host did after each strike stands as step 8j says.
+
+| Struck, at `eb4e64b` | Implementer | Reviewer |
+| --- | --- | --- |
+| Egress broker | Not shown (`request`) | Not shown (`review-2`) |
+| Its runner | Not shown (`request`) | Not shown (`review-2`) |
+| Supervisor | Open: the answer was still coming in (`request`) | Not shown (`review-2`) |
+| The harness | Not shown (`request`) | Not shown (`review-3`) |
+| A stop of the supervisor | Open (`request`) | Open (`review-3`) |
+| An update | Not run there; here `update-open-4` | Open (`review-3`) |
+| No network | A tool was running when the network went; the requests sent during the loss failed (`network-short`, `network-lapse`) | The same (`network-review`) |
+
+**A launch that outlives the publication broker's crash cannot use it again**, as
+step 8j found for the egress broker, also when the broker is back after two
+seconds. This fails closed and costs the launch.
+
+**The fixes since step 8j on an installed host.** What a row does not name was not
+run here and is shown by its tests only.
+
+| Task | Seen |
+| --- | --- |
+| `fd3697fa`, a loss longer than the lease | Blocker 9 above, for an implementer. Not run: a recovery that is cut off in the middle, and a project whose recovery is manual |
+| `63fe317c`, a push that hangs at a stop | The row above, with Git held still at the push itself. Not run: a push that ends within its 20 seconds more, and one that hangs before it writes |
+| `5d26be38`, a slow answer about an attempt | The supervisor was held still for 9 s from just before a push on. No push was answered in that time, and it was accepted 4 s after the supervisor went on (`limit-4b`). That the broker's question fell into the 9 s is **inferred**: no log has its time |
+| `766582d1`, `57a2a30d`, `ee5f6da1`, a review that was left | The supervisor was killed twice while a reviewer's launch was held still, the second time with the harness switched off before it was back. Each time Windows started it after a minute, it ended the launch and removed it at once, the record was gone and the cost was recorded once. The supervisor that had settled the first made the next review launch itself. That came about nine minutes after each restart, when the review's lease had run out (`left-4`). Not run: a runner that is away at that time |
+| `f1347402`, a runner that stays stopped | The implementer's runner was killed three times, and Windows left it stopped the third time. The attempt of the launch there was released once, 183 s after the crash, with the runner still stopped; the log says that an administrator has to start it. Once started by hand it removed what the launch had left (`limit-4b`). Not run: a launch that may still run |
+| `d50b8d1f`, a limit is named | A launch over its cap of 16 processes was ended; the runner's `service.log` and the release both name `processes` (`limit-4b`). Not run: the other limits, and a reviewer's launch |
+| `4c5e1968`, an open cost | The cost of the launch that died with its runner stayed open, and the next launch was started all the same, with a cap of one (`limit-4b`). It was then recorded once as not known, since the restarted runner had removed the output first (`settle-4`), as [described](#a-reviewers-launch-that-was-left-2026-12-29) |
+
+**Findings of the host.** None loses a hand-in or stops the host by itself; one
+loses a finished verdict. They are in task
+`f249e59b`.
+
+| Finding | What follows from it |
+| --- | --- |
+| A hand-in that the host delivers only after the launch has ended is still counted in `unsubmitted.json` as a launch without one, and the summary written with it repeats the agent's "nothing was submitted" (`left-4`) | The next launch that hands in resets the total. With the limits as set by default, losses at several hand-ins in a row could hold back claims although each hand-in arrived |
+| While a request of the launch is unanswered, the supervisor's renewals are refused as well, also when the network is back. Only the end of the launch settles it (`left-4`) | A launch that works on after such a loss could lose its lease. Here it ended 6 minutes before that |
+| A verdict that failed in a short loss is not sent again (`verdict-4`) | The review costs a second launch and the rest of its lease |
+| After a loss the release says that the launch ended "while no supervisor watched it (crash or restart)", although the supervisor had watched all the time (`lapse-4`) | The text misleads the next reader; nothing else |
+
+**Faults of the kit.** Each round's directory with one has a `CORRECTION.txt`.
+
+| Round | What its log says | What is so |
+| --- | --- | --- |
+| `lapse-4` | A finding: the first attempt ended twice | A recovery writes two lines, `lapse_recovery` and `release`, for the one end. The check was corrected afterwards |
+| `publication-4` | The launch ended "without a try to use" the publication broker again | It tried twice while the broker was away. The kit counted only what came after its last copy of the output |
+| `lapse-4` | The implementer's launch ended "without a try to use" the egress broker again | The same fault: it asked six times while that broker was away, and was ended by the drain after its hand-in |
+| `publication-4`, `broker-4`, `update-4` | A moment "request" | A tool of the launch was still running, see above. `publication-open-4` and `update-open-4` ran for it |
+| `update-4` | Stopped: the task is handed in already | The launch had handed in during the update's stop, so the round's later moments could not come. They were run as `verdict-4`, `push-4` and `hand-in-4` |
+| `push-4` | Stopped: `tasks show` failed | The service gave the kit no answer once, after every check of the strike. The task's end was read by hand, and the next round found `main` unmoved |
+| `limit-4` | Stopped: the host holds back new claims | It did not: the round has both limits switched off. Nothing was launched. Run again as `limit-4b` |
+| `limit-4b` | Nothing on the open cost | It stopped the supervisor before that came back to the launch. `settle-4` shows the rest |
+
+**After the runs.** The services were stopped by hand (`services-after.txt`); they
+start by hand only. The host is **still installed**. `cbc56c6f`, `cb2404dd`, `525ab969`, `7f1c6af6`,
+`e74a69a0`, `135cbdf9`, `e0aa399d`, `6cbe2381`, `e3feabb7` and `6676707c` (held until
+then) wait for an integration that must not happen,
+beside those of step 8j and `46b452bc`: the service at `efbd8ea` refuses to
+cancel an approved task. Task `f87f31de` changes that, once it is rolled out.
+
+**What blocks the parent now.** Nineteen cells of blocker 8: the twelve attended
+ones, and seven crashes during an open request, which need nobody there but a new
+run with the stricter moment. Blockers 4, 10 and 11 are closed with the parts that the owner accepted.
+
+**Evidence.** The kit's scripts and every round's logs, with the hook control and the
+install, are one zip of 668 879 bytes (362 files) with SHA-256
+`c6047dc605806af11e0e8c5273f34fe528bc6d5be3dad24dd59025d2f2152feb`, pinned as
+coordinator artifact `bd2bcfcd-0fcd-4a49-bf1e-5860e2650cdd` on this step's task
+`0af2d50d`. `run4/LAUNCHES.md` leads through the rounds. The raw logs behind
+`step8j-moments.txt` are in step 8j's artifact `f27f9375` on the parent. It is a sanitized copy: the
+owner's names are replaced. It was searched for the shapes of secrets (provider and
+GitHub tokens, signed tokens, private keys, authorization headers, assigned values),
+**not against the secret files themselves** as step 8j's was; no match, and each
+pattern found a made-up control (`secret-scan.txt`).
 
 ### Phase 6 steps
 
@@ -4566,8 +4704,9 @@ cost a launch its finished work ([step 8j](#step-8j-the-blockers-of-step-8h-run-
   try. The broker logs the reason as `authority_unchecked`. Nothing is published
   in either case.
 
-This is tested on the pipe with a stand-in coordinator; it has not run on an
-installed host yet.
+This is tested on the pipe with a stand-in coordinator. On an installed host a push
+was accepted after its supervisor had been held for nine seconds, which is
+consistent with it ([step 8k](#step-8k-blockers-6-8-and-9-and-the-fixes-since-step-8j-2026-12-31)); a refusal as `internal` has not been seen there.
 
 The runner admits implementer launches to a configured publication broker
 before they start, as with egress, sending the task the supervisor's
@@ -4691,8 +4830,9 @@ the commit, so a second push of the same commit finds it there.
 
 The tests use a real Git push to a local repository whose hook does not return,
 or returns in time, and a remote that never answers Git's first question. No test
-reads the answer over a real pipe after a stop. This has not run on an installed
-host yet.
+reads the answer over a real pipe after a stop. On an installed host an update
+ended a push whose Git was held still, and went to its end ([step 8k](#step-8k-blockers-6-8-and-9-and-the-fixes-since-step-8j-2026-12-31)); the other rows
+of the table have not run there.
 
 **State directories.** A missing state directory is made with a protected
 access list for the broker's account, the system and administrators. Every
@@ -5037,7 +5177,7 @@ suite with credentialed harness paths, same-role concurrency and SCM lifecycle.
 
 This table stops at step 8d and is history; the
 [step 8h report](#step-8h-host-acceptance-report-2026-12-27) and
-[step 8j](#step-8j-the-blockers-of-step-8h-run-2026-12-29) have the current state.
+[step 8j](#step-8j-the-blockers-of-step-8h-run-2026-12-29), with [step 8k](#step-8k-blockers-6-8-and-9-and-the-fixes-since-step-8j-2026-12-31), have the current state.
 
 Every entry below was observed with launches running as the owner on MiniAir.
 "Partial" means the rows named passed and the rest of that guarantee is still
@@ -5534,7 +5674,10 @@ task `766582d1`:
 
 This is tested with a launch that still runs, one that ended while no supervisor
 ran, a runner started again right after its stop and one that is stopped at the
-claim. It has not run on an installed host yet.
+claim. On an installed host two launches that the kit had held still when it killed the
+supervisor were settled so, one of them
+with the harness switched off, and the cost of an implementer's launch stayed open
+while the next one started ([step 8k](#step-8k-blockers-6-8-and-9-and-the-fixes-since-step-8j-2026-12-31)). The other cases have not run there.
 
 ### A runner that stays stopped, 2026-12-29
 
@@ -5561,7 +5704,8 @@ supervisor went on renewing that launch's attempt. Since task `f1347402`:
   stopped", and that an administrator has to start it if it stays so.
 
 This is tested with a runner that is back in time, one that stays away and one
-whose launch may still run. It has not run on an installed host yet.
+whose launch may still run. On an installed host only the second has run, for an
+implementer ([step 8k](#step-8k-blockers-6-8-and-9-and-the-fixes-since-step-8j-2026-12-31)).
 
 ### Settling a launch the runner no longer holds
 
@@ -6036,7 +6180,9 @@ when the network is back, however long it was away. Until task `fd3697fa` such a
 try was counted as well, and a launch that ended early in a longer loss left the
 host idle until someone restarted it (seen in
 [step 8j](#step-8j-the-blockers-of-step-8h-run-2026-12-29)). The change is
-tested with a stand-in for the CLI; it has not run on an installed host yet.
+tested with a stand-in for the CLI, and on an installed host the attempt of a launch
+that ended early in a loss was recovered without a person ([step 8k](#step-8k-blockers-6-8-and-9-and-the-fixes-since-step-8j-2026-12-31)). A recovery that is
+cut off, and a project whose recovery is manual, have not run there.
 
 A session file that the CLI cannot read or write for the moment is reported like a
 lost answer, so it is tried again at each poll too, and each try is in the log.
@@ -6830,7 +6976,7 @@ before it has passed; a blocked gate stops the phases behind it.
 | 5 | Reviewer candidate isolation on real native harness command paths | Phase 3 | **Steps 5a to 5f done**; the phase is complete when task `9cf04a5c`'s review and integration are. It first **closed at step 5c, blocked**, by task `61fe9ca2` on the owner's decision of 2026-11-15. The [command paths](#native-claude-code-command-paths-2026-11-14) of native Claude Code 2.1.325 are observed; the [candidate runner](#proposed-candidate-runner) is a proposal, built in [steps](#phase-5-steps). Steps 5a (command-form parser and capability record) and 5b (pipe admission by package) are implemented, and 5c (the candidate launch) is implemented. It was **blocked** because [Git Bash does not start in an AppContainer](#git-bash-does-not-start-in-an-appcontainer-2026-11-14). Task `d8ae17f5` on 2026-11-16 found that a pinned busybox-w32 shell [starts there](#a-posix-shell-that-starts-in-an-appcontainer-2026-11-16) and that native Claude Code 2.1.325 accepts it behind a shim-like prefix (observed uncontained); with it step 5c's native tests **pass**. Task `9cf04a5c` on 2026-11-17 implemented step 5d (the candidate pipe's threads and the shim) and step 5e (the readiness check and the fixture checks), whose native tests pass. In step 5f, an owner-attended run [inside a contained reviewer launch](#native-claude-code-in-a-contained-reviewer-launch-2026-11-17) sent a Bash command from native Claude Code 2.1.326 in the recorded form through the prefix and the shim into the candidate. The capability record now admits only that build. [Step 8d](#step-8d-the-provider-harness-driver-2026-12-12) added the driver that calls the record. The [items still open](#phase-5-steps) include the process a job still counts after the shell ends |
 | 6 | Egress and publication brokers | Phase 3 | Steps 6a, 6b and 6c implemented (task `13ae81c1`); step 6d implemented and run by the owner on MiniAir on 2026-11-20 (task `daa42f71`): both brokers served a launch as services under their own virtual accounts, and publication pushed to the real remote with a per-push token. Task `f71179f5` followed on 2026-11-22: the installed supervisor and runner services made a stand-in launch that both installed brokers admitted, launches made by the installed runner were refused the push key and the publication broker's directories, and a closed launch's repository is removed ([follow-up](#step-6d-follow-up-the-services-own-launches-2026-11-22)). No harness had used either broker then; since steps [8d](#step-8d-installed-run-2026-12-18) and [8h](#step-8h-host-acceptance-report-2026-12-27) real launches have used both; see [phase 6 steps](#phase-6-steps) |
 | 7 | Idempotent installer, update/rollback/uninstall, then a host acceptance gap report; the real coordinator loop, a harness driver, WFP, resource caps and quiet hours are a later phase 8 (owner decision of 2026-11-23) | Phases 4 to 6 | Step 7a implemented (task `ddeb5d76`): `agentc-supervisor windows-host install` and `status`, a desired-state model with a platform-neutral plan, and a Windows backend over the Service Control Manager. Step 7b implemented (task `2064cf54`): `update`, `rollback` and `uninstall`, each stage journaled, driven natively with the runner in the test process and once against four throwaway services Windows started. Step 7c (task `012ff9f2`) ran the owner-attended installer acceptance on MiniAir on 2026-11-24 from `1f4ecdc`: install and drift repair, a stand-in launch through both installed brokers with a candidate push, the stop, runner-stop, crash, logoff and reboot-without-logon rounds, the three updates and the uninstall **passed**, and the machine was left as the run found it; see [step 7c](#step-7c-owner-attended-installer-acceptance-on-miniair-2026-11-24). **No Windows host is admitted**: no coordinator loop or provider harness ran. Step 7d (task `748f6c3a`) wrote the [gap report](#step-7d-host-acceptance-gap-report-2026-11-25) on 2026-11-25: no parity row and no parent criterion is demonstrated in full. **Phase 7 is complete for the installer only**, when step 7d's review and integration are; see [phase 7 steps](#phase-7-steps) |
-| 8 | The real coordinator loop, the role-account question, coordinator credentials for launches, a provider harness driver, WFP, resource caps and quiet hours, pinned tool profiles with a hardened clone and the browser checks, the workspace build in a launch, and the full host acceptance | Phase 7 | **Run, not passed**: step 8a ran the coordinator loop on the installed host ([step 8a](#step-8a-the-coordinator-loop-on-the-installed-host-2026-11-27)); steps 8b to 8g and 8i followed, each with its own section, the latest [step 8i](#step-8i-the-workspace-built-and-tested-in-a-launch-2026-12-17); step 8h ran the acceptance rounds on MiniAir and is a **blocker report** ([step 8h](#step-8h-host-acceptance-report-2026-12-27)): of the 14 parity rows 1 is demonstrated in full, 2 are met by the owner's decisions and 11 are shown in part, with 12 blockers, and the parent stays incomplete; see [phase 8 steps](#phase-8-steps). Only a later full acceptance in which every row passes can admit a host |
+| 8 | The real coordinator loop, the role-account question, coordinator credentials for launches, a provider harness driver, WFP, resource caps and quiet hours, pinned tool profiles with a hardened clone and the browser checks, the workspace build in a launch, and the full host acceptance | Phase 7 | **Run, not passed**: step 8a ran the coordinator loop on the installed host ([step 8a](#step-8a-the-coordinator-loop-on-the-installed-host-2026-11-27)); steps 8b to 8g and 8i followed, each with its own section, the latest [step 8i](#step-8i-the-workspace-built-and-tested-in-a-launch-2026-12-17); step 8h ran the acceptance rounds on MiniAir and is a **blocker report** ([step 8h](#step-8h-host-acceptance-report-2026-12-27)): of the 14 parity rows 1 is demonstrated in full, 2 are met by the owner's decisions and 11 are shown in part, with 12 blockers; [step 8j](#step-8j-the-blockers-of-step-8h-run-2026-12-29) and [step 8k](#step-8k-blockers-6-8-and-9-and-the-fixes-since-step-8j-2026-12-31) ran those, and the parent stays incomplete; see [phase 8 steps](#phase-8-steps). Only a later full acceptance in which every row passes can admit a host |
 
 No intermediate phase is production acceptance. Independent review and guarded
 integration complete each task; only the final acceptance can admit a host.
