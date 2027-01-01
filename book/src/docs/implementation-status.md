@@ -297,11 +297,20 @@ defined by [PLAN.md](../PLAN.md); this document records current behavior.
   8j's findings, on MiniAir on 2026-12-31, on a host installed from `1dbb147`, with
   30 Claude Code launches. Blocker 9 is shown, and blocker 6 but for two hook events
   that the owner accepts as not shown, its launch at step 8j's commit only. Of blocker
-  8 nineteen cells are left: twelve with a sign-out, a restart or a power cut, which
+  8 nineteen cells were left then: twelve with a sign-out, a restart or a power cut, which
   need the owner there, and seven crashes of step 8j that are not shown to have hit an
   open provider request. **No Windows host is
   admitted**, the host is still installed with its services stopped, and the parent
   task stays incomplete. See [step 8k](windows-host-design.md#step-8k-blockers-6-8-and-9-and-the-fixes-since-step-8j-2026-12-31).
+
+- Phase 8 step 8l ran the seven crashes that step 8k had left of blocker 8, on
+  the same host on 2027-01-01, with 14 Claude Code launches. Each struck a launch
+  that had no tool call open and had written nothing of an answer; for five of them an
+  answer had likely reached the machine already. Of the twelve cells with a sign-out, a
+  restart or a power cut the owner accepts seven as not shown; the other five are to
+  be run with the owner there and had not been run on that day. **No Windows host is
+  admitted**, and the parent task stays incomplete. See
+  [step 8l](windows-host-design.md#step-8l-the-seven-crashes-at-an-open-request-2027-01-01).
 
 - Reviewer candidate shells accept both flat harness cwd files and the bounded
   `tmp/claude-UID/cwd-ID` layout. The nested directory is recreated inside the

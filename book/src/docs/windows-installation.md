@@ -14,7 +14,7 @@ and `uninstall` removes the host.
 acceptance of [step 8h](windows-host-design.md#step-8h-host-acceptance-report-2026-12-27)
 ended in a blocker report; [step 8j](windows-host-design.md#step-8j-the-blockers-of-step-8h-run-2026-12-29)
 ran those blockers, [step 8k](windows-host-design.md#step-8k-blockers-6-8-and-9-and-the-fixes-since-step-8j-2026-12-31)
-ran what was left of three of them, and neither admits a host. The installed supervisor service claims nothing unless the acceptance
+and [step 8l](windows-host-design.md#step-8l-the-seven-crashes-at-an-open-request-2027-01-01) ran what was left of three of them, and none admits a host. The installed supervisor service claims nothing unless the acceptance
 stand-in or a coordinator is enabled, and a coordinator's launches run only
 the fixture command `install` was given unless the owner turns the harness
 driver on by hand (`[windows_supervisor.harness]`, which `install` never
